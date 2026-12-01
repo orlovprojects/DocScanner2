@@ -2889,6 +2889,7 @@ class InvoiceWriteSerializer(serializers.ModelSerializer):
             "language",
             "pvm_tipas",
             "vat_percent",
+            "price_input_mode",
             "amount_wo_vat",
             "vat_amount",
             "amount_with_vat",
