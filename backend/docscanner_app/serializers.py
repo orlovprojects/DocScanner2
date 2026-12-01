@@ -17,6 +17,7 @@ from .models import Payments, MeasurementUnit, InvoiceSeries, Product, Recurring
 
 
 from .utils.lineitem_rules import normalize_lineitem_rules
+from .utils.invoice_math import apply_invoice_totals
 
 def _build_pardavimas_summary(obj):
     from django.db.models import Sum, Count
@@ -2427,12 +2428,14 @@ class InvoiceLineItemSerializer(serializers.ModelSerializer):
             "unit",
             "quantity",
             "price",
+            "price_with_vat",
             "subtotal",
             "vat",
             "vat_percent",
             "total",
             "discount_with_vat",
             "discount_wo_vat",
+            "discount_percent",
             "sort_order",
             "kredito_saskaita",
             "pvm_saskaita",
@@ -2648,11 +2651,13 @@ class InvoiceDetailSerializer(InvoiceScanPreviewMixin, serializers.ModelSerializ
             "language",
             "pvm_tipas",
             "vat_percent",
+            "price_input_mode",
             "amount_wo_vat",
             "vat_amount",
             "amount_with_vat",
             "invoice_discount_with_vat",
             "invoice_discount_wo_vat",
+            "invoice_discount_percent",
             "delivery_fee",
             "separate_vat",
             "doc_96_str",
@@ -2889,6 +2894,7 @@ class InvoiceWriteSerializer(serializers.ModelSerializer):
             "amount_with_vat",
             "invoice_discount_with_vat",
             "invoice_discount_wo_vat",
+            "invoice_discount_percent",
             "delivery_fee",
             "separate_vat",
             "doc_96_str",
@@ -2973,10 +2979,13 @@ class InvoiceWriteSerializer(serializers.ModelSerializer):
             errors['buyer_is_person'] = 'Privalomas laukas.'
 
         # ---- Line items ----
+        # Redaguojant esamą sąskaitą be eilučių pakeitimų frontas eilučių nesiunčia -
+        # eilutės ir sumos lieka kaip išsaugotos
+        lines_sent = 'line_items' in data or not self.instance
         line_items = data.get('line_items', [])
-        if not line_items:
+        if lines_sent and not line_items:
             errors['line_items'] = 'Turi būti bent viena eilutė.'
-        else:
+        elif line_items:
             line_errors = []
             for idx, li in enumerate(line_items):
                 li_err = {}
@@ -3095,6 +3104,8 @@ class InvoiceWriteSerializer(serializers.ModelSerializer):
                 **li_data,
             )
 
+        apply_invoice_totals(invoice)
+
         return invoice
 
     @transaction.atomic
@@ -3164,6 +3175,7 @@ class InvoiceWriteSerializer(serializers.ModelSerializer):
             instance.save(update_fields=[
                 "pvm_kodas", "amount_wo_vat", "vat_amount", "amount_with_vat",
             ])
+            apply_invoice_totals(instance)
 
             # Regeneruoti DK įrašą, jei sąskaita jau išrašyta
             if instance.status == "issued" and instance.invoice_type != "isankstine":
@@ -3358,7 +3370,9 @@ class RecurringInvoiceLineItemSerializer(serializers.ModelSerializer):
         fields = [
             "prekes_pavadinimas", "prekes_kodas", "prekes_barkodas",
             "preke_paslauga", "unit", "quantity", "price",
-            "vat_percent", "discount_wo_vat", "sort_order",
+            "price_with_vat", "total",
+            "vat_percent", "discount_wo_vat", "discount_with_vat",
+            "discount_percent", "sort_order",
         ]
 
 
@@ -3383,18 +3397,8 @@ class RecurringInvoiceListSerializer(serializers.ModelSerializer):
         return None
 
     def get_estimated_amount(self, obj):
-        total = Decimal("0")
-        for li in obj.line_items.all():
-            qty = li.quantity or Decimal("0")
-            price = li.price or Decimal("0")
-            discount = li.discount_wo_vat or Decimal("0")
-            subtotal = qty * price - discount
-            vat_pct = li.vat_percent if li.vat_percent is not None else (obj.vat_percent or Decimal("0"))
-            if obj.pvm_tipas == "taikoma":
-                total += subtotal + subtotal * vat_pct / Decimal("100")
-            else:
-                total += subtotal
-        return str(total.quantize(Decimal("0.01")))
+        from .utils.invoice_math import recurring_estimated_total
+        return str(recurring_estimated_total(obj))
 
 
 class RecurringInvoiceDetailSerializer(serializers.ModelSerializer):
@@ -3408,6 +3412,7 @@ class RecurringInvoiceDetailSerializer(serializers.ModelSerializer):
             "invoice_type", "document_series", "currency", "language",
             "pvm_tipas", "vat_percent", "note", "order_number",
             "public_link_enabled",
+            "price_input_mode", "invoice_discount_wo_vat", "invoice_discount_percent",
             # Расписание
             "start_date", "end_date", "frequency", "interval",
             "first_day_of_month", "last_day_of_month",
@@ -3453,6 +3458,7 @@ class RecurringInvoiceWriteSerializer(serializers.ModelSerializer):
             "invoice_type", "document_series", "currency", "language",
             "pvm_tipas", "vat_percent", "note", "order_number",
             "public_link_enabled",
+            "price_input_mode", "invoice_discount_wo_vat", "invoice_discount_percent",
             # Расписание
             "start_date", "end_date", "frequency", "interval",
             "first_day_of_month", "last_day_of_month",
@@ -4254,17 +4260,9 @@ class RecurringInvoiceAdminListSerializer(serializers.ModelSerializer):
         ]
  
     def get_estimated_amount(self, obj):
-        """Примерная сумма из line_items (как в обычном листинге)."""
-        from decimal import Decimal
-        total = Decimal("0")
-        for li in obj.line_items.all():
-            qty = li.quantity or Decimal("1")
-            price = li.price or Decimal("0")
-            vat_pct = li.vat_percent or Decimal("0")
-            subtotal = qty * price
-            vat = subtotal * vat_pct / Decimal("100")
-            total += subtotal + vat
-        return str(total.quantize(Decimal("0.01")))
+        """Būsimos sąskaitos suma su PVM, identiška sugeneruotai."""
+        from .utils.invoice_math import recurring_estimated_total
+        return str(recurring_estimated_total(obj))
 
 
 # ────────────────────────────────────────────────────────────

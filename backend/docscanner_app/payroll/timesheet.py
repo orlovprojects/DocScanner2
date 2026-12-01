@@ -10,7 +10,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from .taxes import ZERO
-from .work_calendar import STANDARD_WEEK, is_holiday, is_pre_holiday
+from .work_calendar import STANDARD_WEEK, is_holiday, is_pre_holiday, scheduled_hours
 
 # žymėjimai
 FD = "FD"   # faktiškai dirbtas laikas
@@ -47,6 +47,7 @@ class Event:
     end: date
     is_continuation: bool = False   # ligos tęsinys - darbdavys nemoka
     ref: object = None              # AbsenceEvent id
+    pay_pct: object = None          # liga: šiam nedarbingumui nustatytas % (None - pagal DU nustatymus)
 
 
 @dataclass
@@ -97,32 +98,55 @@ class Timesheet:
 
 
 def _scheduled(d, week, workload):
-    h = week[d.weekday()] * workload
-    if h <= 0 or is_holiday(d):
-        return ZERO
-    if is_pre_holiday(d):
-        h = max(h - Decimal("1"), ZERO)
-    return h
+    return scheduled_hours(d, week, workload)          # savaitės šablonas arba mėnesio dienų taisyklės
+
+
+def segment_on(segments, d):
+    """Sąlygų segmentas, galiojantis tą dieną (už ribų - artimiausias)."""
+    segs = sorted(segments, key=lambda s: s.valid_from)
+    for s in segs:
+        if s.valid_from <= d <= s.valid_to:
+            return s
+    return segs[0] if d < segs[0].valid_from else segs[-1]
+
+
+def roster_of(segments):
+    """Suminės apskaitos pamainų valandos {data: val.} (apply_roster jas priskiria segmentui)."""
+    return next((s.daily_hours for s in segments if getattr(s, "daily_hours", None) is not None), None)
 
 
 def generate(year, month, *, week=STANDARD_WEEK, workload=Decimal("1"),
              employed_from=None, employed_to=None, events=(), overrides=None,
-             daily_schedule=None, daily_extra=None):
+             daily_schedule=None, daily_extra=None, segments=None):
     """
     overrides: {date: {"code": ..., "hours": ..., "extra": {...}}} - rankiniai pakeitimai.
     daily_schedule: suminė apskaita - {data: valandos pagal pamainų grafiką} vietoj savaitės šablono.
     daily_extra: {data: {"night": .., "holiday": ..}} iš pamainų (taikoma tik dirbtoms dienoms).
+    segments: TermsSegment sąrašas - kiekviena diena pagal TĄ DIENĄ galiojusias sąlygas (pakeitimas vidury mėnesio).
+              Be segments - visas mėnuo pagal week / workload / daily_schedule.
     """
     overrides = overrides or {}
-    summed = daily_schedule is not None
+    roster = daily_schedule if daily_schedule is not None else (roster_of(segments) if segments else None)
+
+    def rules(d):
+        """(savaitė, etatas, pamainos arba None) tą dieną"""
+        if not segments:
+            return week, workload, daily_schedule
+        s = segment_on(segments, d)
+        return s.week, s.workload, (roster if getattr(s, "summed", False) and roster is not None else None)
+
+    any_summed = False
     first = date(year, month, 1)
     d = first
     days = []
     while d.month == month:
         employed = (employed_from is None or d >= employed_from) and (employed_to is None or d <= employed_to)
-        norm_h = _scheduled(d, week, workload) if employed else ZERO
+        w, wl, day_roster = rules(d)
+        summed = day_roster is not None
+        any_summed = any_summed or summed
+        norm_h = _scheduled(d, w, wl) if employed else ZERO
         if summed:
-            sched = daily_schedule.get(d, ZERO) if employed else ZERO
+            sched = day_roster.get(d, ZERO) if employed else ZERO
         else:
             sched = norm_h
 
@@ -149,6 +173,8 @@ def generate(year, month, *, week=STANDARD_WEEK, workload=Decimal("1"),
 
         if summed and daily_extra and day.code == FD and d in daily_extra:
             day.extra.update(daily_extra[d])
+        if not summed and day.code == FD and sched > 0 and is_holiday(d):
+            day.extra["holiday"] = sched        # mėnesio dienos „dirbti šventės dieną“: grafiko darbo diena, +100 %
 
         ov = overrides.get(d)
         if ov:
@@ -159,7 +185,7 @@ def generate(year, month, *, week=STANDARD_WEEK, workload=Decimal("1"),
 
         days.append(day)
         d += timedelta(days=1)
-    return Timesheet(days, summed=summed)
+    return Timesheet(days, summed=any_summed)
 
 
 def employer_sick_days(event, week=STANDARD_WEEK, workload=Decimal("1"), daily_schedule=None):

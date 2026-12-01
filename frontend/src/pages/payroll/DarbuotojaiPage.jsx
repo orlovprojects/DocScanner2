@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Alert, Autocomplete, Avatar, Box, Button, Checkbox, Chip, Collapse, Dialog, DialogActions, DialogContent, DialogTitle, Divider,
+  Alert, Autocomplete, Avatar, Box, Button, Checkbox, Chip, CircularProgress, Collapse, Dialog, DialogActions, DialogContent, DialogTitle, Divider,
   FormControl, FormControlLabel, IconButton, InputAdornment, InputLabel, Menu, MenuItem, Radio, Select, Skeleton, Stack,
   Switch, Tab, Tabs, TextField,
   ToggleButton, ToggleButtonGroup, Tooltip, Typography,
 } from "@mui/material";
 import AddIcon from "@mui/icons-material/Add";
+import LockOutlinedIcon from "@mui/icons-material/LockOutlined";
 import CloseIcon from "@mui/icons-material/Close";
 import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
 import SearchIcon from "@mui/icons-material/Search";
@@ -42,14 +43,17 @@ import "dayjs/locale/lt";
 import {
   ABSENCE_KINDS, CONTRACT_TYPES, apiError, days, money, payrollApi,
 } from "../../api/payroll";
-import NewEmployeeDialog from "./NewEmployeeDialog";
+import NewEmployeeDialog, { PositionPicker } from "./NewEmployeeDialog";
 import { parsePersonalCode } from "./personalCode";
 import ContractDocumentPanel from "./ContractDocumentPanel";
+import ContractAmendments from "./ContractAmendments";
 import PayrollSettingsDialog from "./PayrollSettingsDialog";
 import { anchorLabel, cap, norm, periodsFrom, iso } from "./SuminePeriodSection";
 import SavitarnaInvitePanel from "./SavitarnaInvitePanel";
 import EmployeePayItemsPanel from "./EmployeePayItemsPanel";
 import DeleteEmployeeDialog from "./DeleteEmployeeDialog";
+import { isMonthly, rulesLabel, rulesWeekly } from "./MonthDaysEditor";
+import WorkTimeBlock, { fromTerms, toTerms, workTimeErrors } from "./WorkTimeBlock";
 
 const MENU_PROPS = { disableScrollLock: true };
 const today = () => new Date().toISOString().slice(0, 10);
@@ -544,6 +548,11 @@ function PersonTab({ emp, onSaved, onReload }) {
           <TextField size="small" label="El. paštas" value={f.email || ""} onChange={(e) => set({ email: e.target.value.trim() })} />
           <TextField size="small" label="Telefonas" value={f.phone || ""} onChange={(e) => set({ phone: e.target.value })} />
           <SavitarnaInvitePanel emp={emp} onChanged={onReload} />
+          <ToggleRow label="Siųsti algalapius el. paštu" checked={f.payslip_email !== false}
+            tip="Patvirtinus atlyginimus, skiltyje „Atlyginimai“ → „Algalapiai“ šis darbuotojas bus pažymėtas siuntimui (PDF priede)."
+            disabled={!f.email} reason={!f.email ? "Pirmiausia įrašykite el. paštą" : ""}
+            hint="PDF lapelis priede – tinka darbuotojams be eSavitarnos"
+            onChange={(v) => set({ payslip_email: v })} />
         </Section>
 
         <Section title="Atlyginimo mokėjimas">
@@ -611,6 +620,12 @@ function TaxTab({ emp, contract, onSaved }) {
   const cur = [...(contract?.terms || [])].sort((a, b) => b.valid_from.localeCompare(a.valid_from))[0];
   const workload = Number(cur?.workload || 1);
   const partTime = workload < 1;
+  const under24 = (() => {                              // minimalių įmokų išimtis „Jaunesnis nei 24 m.“
+    if (!f.birth_date) return false;
+    const b = new Date(`${f.birth_date}T12:00:00`);
+    const lim = new Date(b.getFullYear() + 24, b.getMonth(), b.getDate());
+    return new Date() < lim;
+  })();
   const disNpd = isDisNpd(f.npd_mode);
 
   // Padidintas NPD = yra dalyvumo lygis -> automatiškai įjungiam ir atostogų / grindų požymius
@@ -678,6 +693,18 @@ function TaxTab({ emp, contract, onSaved }) {
                   Nustatytas dalyvumo lygis – galima išimtis
                 </Alert>
               )}
+              {under24 && !f.grindys_exempt_reason && !f.has_disability && (
+                <Alert severity="info" sx={{ mt: 1, py: 0 }}
+                  action={<Button size="small" color="inherit" onClick={() => set({ grindys_exempt_reason: "under_24" })}>Taikyti</Button>}>
+                  Darbuotojui dar nėra 24 m. – galima išimtis
+                </Alert>
+              )}
+              {f.grindys_exempt_reason === "other_employer" && (
+                <Typography sx={{ fontSize: 12, color: "#B54708", mt: .75 }}>
+                  Nuo 2027-01-01: jei bendros pajamos visose darbovietėse mažesnės už MMA, trūkstamas įmokas apskaičiuos Sodra
+                  ir atsiųs sąskaitą įmonei.
+                </Typography>
+              )}
             </Box>
           ) : (
             <InfoRow label="Minimalių įmokų išimtis" value="Netaikoma" reason="Aktualu tik dirbant ne visu etatu"
@@ -695,7 +722,7 @@ function TaxTab({ emp, contract, onSaved }) {
             onChange={(v) => set({ single_parent: v })} />
         </Section>
 
-        <OpeningVdu f={f} set={set} />
+        <VduHistoryBlock emp={emp} fallback={<OpeningVdu f={f} set={set} />} />
       </Box>
       <SaveBar dirty={dirty} busy={busy} error={error} onSave={save} onReset={reset} />
     </>
@@ -709,6 +736,104 @@ const GRINDYS_REASONS = [
   ["participation", "0–55 % dalyvumo lygis"],
   ["childcare", "Gauna motinystės / tėvystės / vaiko priežiūros išmoką"],
 ];
+
+// VDU iki DokSkenas: 3 mėn. prieš DU pradžią (skaičiuoti kitoje programoje) - kiekvieno mėnesio VDU,
+// automatiškai iš Sodros arba įvestas ranka; galima keisti, kol nepatvirtinti visi 3 nuo jų priklausantys mėnesiai.
+const VDU_MONTHS_LT = ["sausis", "vasaris", "kovas", "balandis", "gegužė", "birželis", "liepa", "rugpjūtis", "rugsėjis", "spalis", "lapkritis", "gruodis"];
+
+function VduHistoryBlock({ emp, fallback }) {
+  const [st, setSt] = useState(undefined);
+  const [busy, setBusy] = useState("");
+  const [err, setErr] = useState("");
+  const [draft, setDraft] = useState({});
+  useEffect(() => {
+    setSt(undefined); setDraft({}); setErr("");
+    payrollApi.employeeVduHistory(emp.id).then(setSt).catch(() => setSt(null));
+  }, [emp.id]);
+  if (st === undefined) return null;
+  if (!st) return fallback;
+  const unit = st.unit === "hour" ? "€/val." : "€/d.";
+  const ymLabel = (ym) => `${ym.slice(0, 4)} ${VDU_MONTHS_LT[Number(ym.slice(5, 7)) - 1]}`;
+  const send = async (key, data) => {
+    setBusy(key); setErr("");
+    try { setSt(await payrollApi.setEmployeeVduHistory(emp.id, data)); setDraft({}); }
+    catch (e) { setErr(apiError(e)); } finally { setBusy(""); }
+  };
+  const commit = (m) => {
+    const v = (draft[m.ym] ?? "").trim();
+    if (!v || v.replace(",", ".") === m.rate) { setDraft((d) => { const n = { ...d }; delete n[m.ym]; return n; }); return; }
+    send(m.ym, { ym: m.ym, rate: v.replace(",", ".") });
+  };
+  const checks = st.months.filter((m) => m.flag).length;
+  const manual = st.months.some((m) => m.source !== "auto");
+  const approved = st.dependent.filter((d) => d.approved);
+  const open = st.dependent.filter((d) => !d.approved);
+  const depRange = `${st.dependent[0].ym} – ${st.dependent[st.dependent.length - 1].ym}`;
+
+  if (st.locked) {
+    return (
+      <Section title="VDU iki DokSkenas" desc={`Buvo naudojamas ${depRange} – visi šie mėnesiai patvirtinti, todėl keisti nebereikia`}>
+        <Stack direction="row" alignItems="center" gap={1}>
+          <LockOutlinedIcon sx={{ fontSize: 16, color: "#98A2B3" }} />
+          <Typography sx={{ fontSize: 13, color: "#475467" }}>
+            {st.months.map((m) => `${ymLabel(m.ym)}: ${toComma(m.rate)}`).join(" · ")} {unit}
+          </Typography>
+        </Stack>
+      </Section>
+    );
+  }
+
+  return (
+    <Section title="VDU iki DokSkenas" desc={`Mėnesiai, skaičiuoti kitoje programoje · naudojami ${depRange} VDU`}
+      action={checks > 0 && <Chip size="small" label={`${checks} mėn. patikrinti`} sx={{ bgcolor: "#FFFAEB", color: "#B54708", fontWeight: 500 }} />}>
+      <Box sx={{ border: "1px solid #EAECF0", borderRadius: 2, overflow: "hidden" }}>
+        {st.months.map((m, i) => (
+          <Box key={m.ym} sx={{ px: 1.5, py: 1, borderTop: i ? "1px solid #EAECF0" : 0, bgcolor: m.flag ? "#FFFAEB" : "#FFFFFF" }}>
+            <Stack direction="row" alignItems="center" gap={1.5} flexWrap="wrap">
+              <Typography sx={{ fontSize: 13, fontWeight: 600, width: 120, color: m.flag ? "#B54708" : "#101828" }}>{ymLabel(m.ym)}</Typography>
+              <TextField size="small" value={draft[m.ym] ?? toComma(m.rate)} disabled={!!busy} sx={{ width: 140, bgcolor: "#FFFFFF" }}
+                inputProps={{ inputMode: "decimal", style: { fontWeight: m.source === "manual" ? 600 : 400 } }}
+                onChange={(e) => setDraft((d) => ({ ...d, [m.ym]: cleanNum(e.target.value) }))}
+                onBlur={() => commit(m)} onKeyDown={(e) => e.key === "Enter" && e.target.blur()}
+                InputProps={{ endAdornment: <InputAdornment position="end">{unit}</InputAdornment> }} />
+              <Typography sx={{ fontSize: 12, color: m.flag ? "#B54708" : m.source === "auto" ? "#667085" : "#175CD3", flex: 1, minWidth: 160 }}>
+                {m.flag ? `⚠ ${m.flag}`
+                  : m.source === "manual" ? `Įvesta ranka${m.sodra_rate ? ` · Sodra: ${toComma(m.sodra_rate)}` : ""}`
+                  : m.source === "legacy" ? `Vienas VDU iš perėjimo${m.sodra_rate ? ` · Sodra: ${toComma(m.sodra_rate)}` : ""}`
+                  : `Automatiškai iš Sodros${m.ok ? " · patikrinta" : ""}`}
+              </Typography>
+              {m.flag && (
+                <Button size="small" variant="outlined" disabled={!!busy} onClick={() => send(m.ym, { ym: m.ym, ok: true })}
+                  sx={{ textTransform: "none", borderRadius: 2, color: "#344054", borderColor: "#D0D5DD", bgcolor: "#FFFFFF" }}>
+                  {busy === m.ym ? <CircularProgress size={14} /> : "Patikrinau, tinka"}</Button>
+              )}
+              {m.source !== "auto" && m.sodra_rate && (
+                <Button size="small" variant="outlined" disabled={!!busy} onClick={() => send(m.ym, { ym: m.ym, reset: true })}
+                  sx={{ textTransform: "none", borderRadius: 2, color: "#344054", borderColor: "#D0D5DD" }}>
+                  {busy === m.ym ? <CircularProgress size={14} /> : "Grąžinti automatinį"}</Button>
+              )}
+            </Stack>
+          </Box>
+        ))}
+      </Box>
+      <Stack direction="row" alignItems="center" gap={1.5} flexWrap="wrap">
+        <Typography sx={{ fontSize: 13.5 }}>VDU 3 mėn.: <b>{st.effective ? `${toComma(st.effective)} ${unit}` : "–"}</b></Typography>
+        {manual && (
+          <Button size="small" disabled={!!busy} onClick={() => send("all", { reset_all: true })}
+            sx={{ textTransform: "none", ml: "auto", color: "#344054" }}>
+            {busy === "all" ? <CircularProgress size={14} /> : "Visus grąžinti į automatinį"}</Button>
+        )}
+      </Stack>
+      {err && <Alert severity="error" sx={{ py: 0 }}>{err}</Alert>}
+      {approved.length > 0 && (
+        <Alert severity="info" sx={{ py: 0, "& .MuiAlert-message": { fontSize: 12.5 } }}>
+          {approved.map((d) => d.ym).join(", ")} jau patvirtint{approved.length > 1 ? "i" : "as"} – pakeitimas ten atsispindės, jei
+          atrakinsite ir perskaičiuosite.{open.length > 0 && ` ${open.map((d) => d.ym).join(", ")} bus skaičiuojami su nauju VDU.`}
+        </Alert>
+      )}
+    </Section>
+  );
+}
 
 function OpeningVdu({ f, set }) {
   if (!f.opening_vdu && !f.opening_vdu_until) return null;
@@ -892,11 +1017,13 @@ function TagsField({ value, onChange }) {
 }
 
 const DAY_SHORT = ["Pr", "An", "Tr", "Kt", "Pn", "Š", "S"];
-const hoursOf = (t) => Number(t?.workload || 0) * Number(t?.full_time_hours || 40);
+// savaitės valandos: mėnesio dienoms - iš taisyklių (8 x 12 / 52 = 1,85), kitaip - etatas x visas etatas
+const hoursOf = (t) => (isMonthly(t?.day_rules) ? rulesWeekly(t.day_rules) : Number(t?.workload || 0) * Number(t?.full_time_hours || 40));
 const etatas = (w) => (Number(w) === 1 ? "visas etatas" : `${num(w, 3)} etato`);
 
 // „Pr–Pn po 8 val.“ iš week_hours (jei nėra - tolygiai Pr–Pn)
 function weekText(t) {
+  if (isMonthly(t?.day_rules)) return rulesLabel(t.day_rules);
   const wh = t?.week_hours?.length === 7 ? t.week_hours.map(Number) : null;
   if (!wh) return `Pr–Pn po ${num(hoursOf(t) / 5, 2)} val.`;
   const runs = [];
@@ -1028,6 +1155,18 @@ function ContractTab({ emp, contract, onChanged }) {
   useEffect(() => {
     payrollApi.settings().then((st) => setCo({ m: st.summed_period_months || 3, a: st.summed_period_anchor || 1 })).catch(() => {});
   }, []);
+  // „Kas pasikeis“: patvirtinti DU / tabeliai, pateiktos deklaracijos, grafikas, atostogos ir ligos nuo pakeitimo datos
+  const [impact, setImpact] = useState(null);
+  const impactKey = contract && change && !workTimeErrors(change).length
+    ? JSON.stringify({ c: contract.id, vf: change.valid_from, ...toTerms(change) }) : "";
+  useEffect(() => {
+    if (!impactKey) { setImpact(null); return undefined; }
+    const t = setTimeout(() => {
+      const k = JSON.parse(impactKey);
+      payrollApi.termsChangeCheck({ contract: k.c, valid_from: k.vf, ...k }).then((r) => setImpact(r.items || [])).catch(() => setImpact(null));
+    }, 400);
+    return () => clearTimeout(t);
+  }, [impactKey]);
   if (!contract) return <Box sx={CARD_SX}><Typography>Darbo sutarties nėra.</Typography></Box>;
   const terms = [...(contract.terms || [])].sort((a, b) => b.valid_from.localeCompare(a.valid_from));
   const current = terms[0];
@@ -1041,14 +1180,18 @@ function ContractTab({ emp, contract, onChanged }) {
   const pm = Number(contract.summed_period_months) || co.m;
 
   const saveChange = async () => {
-    const hours = Number(toDot(change.hours)) || 0;
-    const old = hoursOf(current);
-    const week = change.work_regime === "standard" && current?.week_hours?.length === 7 && old > 0
-      ? current.week_hours.map((h) => Math.round((Number(h) * hours / old) * 100) / 100) : null;
     try {
-      await payrollApi.createTerms({ contract: contract.id, valid_from: change.valid_from, position: current?.position,
-        pay_form: change.pay_form, base_amount: toDot(change.base_amount), workload: (hours / fullH).toFixed(3),
-        full_time_hours: fullH, work_regime: change.work_regime, week_hours: week });
+      let posId = change.position_id;
+      if (!posId) {
+        // pasirinkta profesija iš klasifikatoriaus - ieškoma įmonės pareigų, jei nėra - sukuriamos
+        const name = (change.custom_title || change.lpk_title).trim();
+        const list = await payrollApi.positions();
+        const found = (Array.isArray(list) ? list : list.results || [])
+          .find((p) => p.lpk_code === change.lpk_code && p.name.toLowerCase() === name.toLowerCase());
+        posId = (found || await payrollApi.createPosition({ name, lpk_code: change.lpk_code })).id;
+      }
+      await payrollApi.createTerms({ contract: contract.id, valid_from: change.valid_from, position: posId,
+        pay_form: change.pay_form, base_amount: toDot(change.base_amount), ...toTerms(change) });
       setChange(null); setError(""); onChanged("Naujos darbo sąlygos išsaugotos");
     } catch (e) { setError(apiError(e)); }
   };
@@ -1071,7 +1214,10 @@ function ContractTab({ emp, contract, onChanged }) {
       setMeta(null); setError(""); onChanged("Sutarties duomenys išsaugoti");
     } catch (e) { setError(apiError(e)); }
   };
-  const changeHours = Number(toDot(change?.hours)) || 0;
+  const changeErrors = change ? workTimeErrors(change) : [];
+  const impactBlock = (impact || []).some((x) => x.level === "block");
+  const changeFrom = contract?.start_date && contract.start_date > today() ? contract.start_date : today();   // ne anksčiau nei darbo pradžia
+  const posChanged = !!change && (change.position_id || null) !== (current?.position || null);
 
   return (
     <Stack gap={2}>
@@ -1170,9 +1316,9 @@ function ContractTab({ emp, contract, onChanged }) {
       <Section title="Darbo sąlygos" desc={current ? `Galioja nuo ${current.valid_from}` : ""}
         tip="Pakeitus atlyginimą, etatą ar apskaitą, sukuriamos naujos sąlygos nuo nurodytos datos – ankstesnės lieka istorijoje. Jei pakeitimas vidury mėnesio, tą mėnesį DU skaičiuojamas dviem dalimis."
         action={!terminated && !change && (
-          <Button size="small" variant="outlined" onClick={() => setChange({ valid_from: today(), pay_form: current?.pay_form || "monthly",
-            base_amount: toComma(current?.base_amount || ""), hours: toComma(String(Math.round(hoursOf(current) * 100) / 100 || fullH)),
-            work_regime: current?.work_regime || "standard" })}
+          <Button size="small" variant="outlined" onClick={() => setChange({ valid_from: changeFrom, pay_form: current?.pay_form || "monthly",
+            base_amount: toComma(current?.base_amount || ""), ...fromTerms(current),
+            position_id: current?.position || null, position_name: current?.position_name || "", lpk_code: "", lpk_title: "", custom_title: "" })}
             sx={{ ...BTN_SX, fontWeight: 500, color: "#344054", borderColor: "#D0D5DD" }}>Keisti sąlygas</Button>
         )}>
         <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr 1fr", sm: "repeat(4, minmax(0,1fr))" }, gap: 2 }}>
@@ -1188,30 +1334,60 @@ function ContractTab({ emp, contract, onChanged }) {
         {change && (
           <Box sx={{ p: 1.75, borderRadius: 2, bgcolor: "#F5F8FF", border: "1px solid #B2CCFF" }}>
             <Typography sx={{ fontSize: 13.5, fontWeight: 600, mb: 1.5 }}>Naujos sąlygos</Typography>
+            <Box sx={{ mb: 1.5, "& .MuiOutlinedInput-root": { bgcolor: "#FFFFFF" } }}>
+              <PositionPicker c={change} set={(v) => setChange((s) => ({ ...s, ...v }))} />
+              {posChanged && (
+                <Hint>Pasikeitus pareigoms, darbuotojas bus priskirtas naujų pareigų grupei (SDUP). Jei pareigos dar be grupės – grupė bus parinkta automatiškai.</Hint>
+              )}
+            </Box>
             <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" }, gap: 1.5 }}>
-              <DateF label="Galioja nuo" value={change.valid_from} fullWidth onChange={(v) => setChange({ ...change, valid_from: v })} />
+              <Box>
+                <DateF label="Galioja nuo" value={change.valid_from} fullWidth onChange={(v) => setChange({ ...change, valid_from: v })} />
+                <Typography sx={{ fontSize: 12, mt: .5, color: change.valid_from && change.valid_from < contract.start_date ? "#B42318" : "#667085" }}>
+                  {change.valid_from && change.valid_from < contract.start_date
+                    ? `Ne anksčiau nei darbo pradžia (${contract.start_date})`
+                    : change.valid_from === contract.start_date
+                      ? "Nuo darbo pradžios – pakeičiamos pradinės sąlygos"
+                      : change.valid_from && change.valid_from.slice(8) !== "01"
+                        ? "Vidury mėnesio – tą mėnesį DU skaičiuojamas dviem dalimis"
+                        : "Nuo šios dienos galios naujos sąlygos, ankstesnės liks istorijoje"}
+                </Typography>
+              </Box>
               <TextField size="small" fullWidth label={change.pay_form === "hourly" ? "Už valandą" : "Alga per mėnesį"} value={change.base_amount}
                 inputProps={{ inputMode: "decimal" }} sx={{ bgcolor: "#FFFFFF" }}
                 onChange={(e) => setChange({ ...change, base_amount: cleanNum(e.target.value) })}
                 InputProps={{ endAdornment: <InputAdornment position="end">€</InputAdornment> }} />
-              <TextField size="small" fullWidth label="Valandų per savaitę" value={change.hours} inputProps={{ inputMode: "decimal" }} sx={{ bgcolor: "#FFFFFF" }}
-                onChange={(e) => {
-                  const v = cleanNum(e.target.value);
-                  setChange({ ...change, hours: Number(toDot(v)) > fullH ? toComma(String(fullH)) : v });
-                }}
-                helperText={changeHours > 0 ? `= ${etatas(changeHours / fullH)} (daugiausia ${num(fullH)} val.)` : `Daugiausia ${num(fullH)} val. – 1 etatas`} />
-              <FormControl size="small" fullWidth sx={{ bgcolor: "#FFFFFF" }}>
-                <InputLabel>Darbo laiko apskaita</InputLabel>
-                <Select label="Darbo laiko apskaita" value={change.work_regime} MenuProps={MENU_PROPS}
-                  onChange={(e) => setChange({ ...change, work_regime: e.target.value })}>
-                  <MenuItem value="standard">Standartinė (darbo dienomis)</MenuItem>
-                  <MenuItem value="summed">Suminė (pagal pamainų grafiką)</MenuItem>
-                </Select>
-              </FormControl>
             </Box>
+            <Box sx={{ mt: 1.5 }}>
+              <WorkTimeBlock v={change} set={(v) => setChange((st) => ({ ...st, ...v }))} startDate={change.valid_from}
+                periodBox={(
+                  <Typography sx={{ fontSize: 12.5, color: "#667085", mt: 1.25 }}>
+                    Apskaitinis laikotarpis – {pm} mėn. (pagal sutartį). Pamainos sudaromos skiltyje „Grafikai“.
+                  </Typography>
+                )} />
+            </Box>
+            {impact && impact.length > 0 && (
+              <Box sx={{ mt: 1.5, p: 1.5, borderRadius: 2, bgcolor: "#FFFFFF", border: "1px solid #EAECF0" }}>
+                <Typography sx={{ fontSize: 13, fontWeight: 600, mb: .75 }}>Kas pasikeis</Typography>
+                {impact.map((x, i) => {
+                  const c = { block: ["#B42318", "#FEF3F2", "✕"], warn: ["#B54708", "#FFFAEB", "!"], info: ["#175CD3", "#EFF8FF", "i"] }[x.level] || ["#475467", "#F2F4F7", "•"];
+                  return (
+                    <Stack key={i} direction="row" gap={1} alignItems="flex-start" sx={{ py: .5 }}>
+                      <Box sx={{ width: 18, height: 18, mt: .15, borderRadius: "50%", bgcolor: c[1], color: c[0], fontSize: 11, fontWeight: 700,
+                        display: "grid", placeItems: "center", flexShrink: 0 }}>{c[2]}</Box>
+                      <Typography sx={{ fontSize: 12.5, color: x.level === "info" ? "#344054" : c[0], lineHeight: 1.45 }}>{x.text}</Typography>
+                    </Stack>
+                  );
+                })}
+              </Box>
+            )}
             <Stack direction="row" gap={1} mt={1.5}>
               <Button variant="contained" size="small" onClick={saveChange} sx={BTN_SX}
-                disabled={!change.base_amount || !change.valid_from || !(changeHours > 0)}>Išsaugoti</Button>
+                disabled={!change.base_amount || !change.valid_from || change.valid_from < contract.start_date || changeErrors.length > 0 || impactBlock
+                  || !(change.position_id || change.lpk_code)}>Išsaugoti</Button>
+              {changeErrors.length > 0 && (
+                <Typography sx={{ fontSize: 12.5, color: "#B42318", alignSelf: "center" }}>Trūksta: {changeErrors.join(", ")}</Typography>
+              )}
               <Button size="small" onClick={() => setChange(null)} sx={{ ...BTN_SX, fontWeight: 500 }}>Atšaukti</Button>
             </Stack>
           </Box>
@@ -1242,6 +1418,7 @@ function ContractTab({ emp, contract, onChanged }) {
             </Collapse>
           </Box>
         )}
+        <ContractAmendments contract={contract} terms={terms} />
       </Section>
 
       {error && <Alert severity="error">{error}</Alert>}
@@ -1276,7 +1453,10 @@ export function AbsenceForm({ employee, defaults, onSaved, onCancel }) {
 
   const over = vac?.balance != null && Number(vac.requested) > Number(vac.balance);
   const save = async () => {
-    try { await payrollApi.createAbsence({ employee, ...f, status: "approved" }); onSaved(); }
+    try {
+      const pct = f.kind === "sick" && f.sick_pay_pct != null ? String(f.sick_pay_pct).replace(",", ".") : null;
+      await payrollApi.createAbsence({ employee, ...f, sick_pay_pct: pct, status: "approved" }); onSaved();
+    }
     catch (e) { setError(apiError(e)); }
   };
   return (
@@ -1295,6 +1475,29 @@ export function AbsenceForm({ employee, defaults, onSaved, onCancel }) {
         <DateF label="Iki (imtinai)" value={f.end_date} fullWidth onChange={(v) => setF({ ...f, end_date: v })} />
       </Stack>
       {f.kind === "sick" && <Hint>Ligos pažymėjimus galima ir įkelti iš Sodros XML – tada nieko suvesti nereikia.</Hint>}
+      {f.kind === "sick" && (
+        <Box>
+          <FormControlLabel control={<Switch size="small" checked={f.sick_pay_pct != null}
+            onChange={(e) => setF({ ...f, sick_pay_pct: e.target.checked ? "100" : null })} />}
+            label={<Typography sx={{ fontSize: 13.5 }}>Kitas išmokos procentas šiam nedarbingumui</Typography>} />
+          {f.sick_pay_pct != null && (
+            <Stack direction="row" gap={1} alignItems="center" flexWrap="wrap" mt={.5}>
+              <TextField size="small" label="% VDU (pirmos 2 d.)" value={String(f.sick_pay_pct).replace(".", ",")} sx={{ width: 170 }}
+                inputProps={{ inputMode: "decimal" }}
+                error={!(Number(String(f.sick_pay_pct).replace(",", ".")) >= 62.06 && Number(String(f.sick_pay_pct).replace(",", ".")) <= 100)}
+                onChange={(e) => setF({ ...f, sick_pay_pct: e.target.value.replace(/[^\d.,]/g, "") })} />
+              {["62.06", "80", "100"].map((v) => (
+                <Chip key={v} size="small" label={`${v.replace(".", ",")} %`} clickable onClick={() => setF({ ...f, sick_pay_pct: v })}
+                  variant={Number(String(f.sick_pay_pct).replace(",", ".")) === Number(v) ? "filled" : "outlined"}
+                  color={Number(String(f.sick_pay_pct).replace(",", ".")) === Number(v) ? "primary" : "default"} />
+              ))}
+            </Stack>
+          )}
+          {f.sick_pay_pct == null && (
+            <Typography sx={{ fontSize: 12, color: "#667085", mt: .25 }}>Taikomas DU nustatymuose nurodytas procentas.</Typography>
+          )}
+        </Box>
+      )}
       {sd9 && (
         <FormControl fullWidth size="small">
           <InputLabel>Vaikas</InputLabel>

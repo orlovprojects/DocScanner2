@@ -194,6 +194,20 @@ class EmployeeViewSet(PayrollCompanyMixin, viewsets.ModelViewSet):
             raise ValidationError(str(e))
         return Response({"link": url, "sent": sent, "savitarna_status": payroll_services.savitarna_status(emp)})
 
+    @action(detail=True, methods=["get", "post"], url_path="vdu-history")
+    def vdu_history(self, request, pk=None):
+        """VDU iki DokSkenas: GET - mėnesiai; POST {ym, rate} / {ym, reset: true} / {ym, ok: true} / {reset_all: true}."""
+        emp = self.get_object()
+        if request.method == "GET":
+            return Response(payroll_services.vdu_history(emp))
+        d = request.data
+        try:
+            out = payroll_services.set_vdu_history(emp, ym=d.get("ym"), rate=d.get("rate"), reset=bool(d.get("reset")),
+                                                   ok=d.get("ok"), reset_all=bool(d.get("reset_all")))
+        except ValueError as e:
+            raise ValidationError(str(e))
+        return Response(out)
+
     @action(detail=True, methods=["get"])
     def reported(self, request, pk=None):
         """Pateiktos Sodros / VMI ataskaitos su šiuo darbuotoju (keičiant asmens kodą reikės tikslinti)."""
@@ -297,6 +311,46 @@ class ContractTermsViewSet(PayrollCompanyMixin, viewsets.ModelViewSet):
     def perform_create(self, serializer):
         self.check_employee(serializer.validated_data["contract"].employee)
         payroll_services.ensure_position_group(serializer.save())
+
+    @action(detail=True, methods=["post"])
+    def amendment(self, request, pk=None):
+        """POST -> susitarimas dėl sutarties pakeitimo šiai sąlygų versijai (sukuriamas / atnaujinamas nepasirašytas)."""
+        terms = self.get_object()
+        try:
+            doc, changes, warnings = payroll_services.generate_amendment_document(terms, request.user)
+        except ValueError as e:
+            raise ValidationError({"detail": str(e)})
+        return Response({"document": EmployeeDocumentSerializer(doc, context={"request": request}).data,
+                         "changes": [{"label": k, "old": a, "new": b} for k, a, b in changes], "warnings": warnings})
+
+    @action(detail=False, methods=["post"], url_path="change-check")
+    def change_check(self, request):
+        """POST {contract, valid_from, work_regime, day_rules, week_hours, workload, full_time_hours} -> kas pasikeis."""
+        contract = EmploymentContract.objects.filter(id=request.data.get("contract"),
+                                                     employee__company=self.get_company()).first()
+        if contract is None:
+            return Response({"items": [{"level": "block", "text": "Sutartis nerasta"}]})
+        return Response(payroll_services.terms_change_check(contract, request.data))
+
+    @action(detail=False, methods=["post"], url_path="day-rules-preview")
+    def day_rules_preview(self, request):
+        """POST {day_rules, from: "YYYY-MM-DD", months?, full_time_hours?} -> 3 mėn. darbo dienos, mėn. ir sav. valandos."""
+        from .day_rules import clean, month_hours, preview, weekly_hours
+        try:
+            cfg = clean(request.data.get("day_rules"))
+        except ValueError as e:
+            return Response({"error": str(e)})
+        if not cfg:
+            return Response({"error": "Pridėkite bent vieną darbo dieną"})
+        try:
+            start = _date.fromisoformat(str(request.data.get("from") or "")[:10])
+        except ValueError:
+            start = _date.today()
+        weekly = weekly_hours(cfg)
+        full = Decimal(str(request.data.get("full_time_hours") or 40))
+        return Response({"error": "", "month_hours": str(month_hours(cfg)), "weekly_hours": str(weekly),
+                         "workload": str((weekly / full).quantize(Decimal("0.001"))),
+                         "months": preview(cfg, start.year, start.month, min(int(request.data.get("months") or 3), 12))})
 
     def perform_update(self, serializer):
         payroll_services.ensure_position_group(serializer.save())
@@ -493,7 +547,10 @@ class PayrollRunViewSet(PayrollCompanyMixin, viewsets.ReadOnlyModelViewSet):
             year, month = int(request.data["year"]), int(request.data["month"])
         except (KeyError, ValueError):
             raise ValidationError("Nurodykite year ir month")
-        run = payroll_services.get_or_create_run(self.get_company(), year, month)
+        try:
+            run = payroll_services.get_or_create_run(self.get_company(), year, month)
+        except ValueError as e:           # pertraukos mėnuo - skaičiuota kitoje programoje
+            raise ValidationError(str(e))
         if run.status == "draft":
             try:
                 payroll_services.recalculate_run(run)
@@ -563,8 +620,52 @@ class PayrollRunViewSet(PayrollCompanyMixin, viewsets.ReadOnlyModelViewSet):
     @action(detail=True, methods=["get"])
     def results(self, request, pk=None):
         run = self.get_object()
-        qs = run.results.select_related("employee").order_by("employee__last_name")
+        qs = run.results.select_related("employee", "employee__account").order_by("employee__last_name")
         return Response(PayrollEmployeeResultSerializer(qs, many=True).data)
+
+    @staticmethod
+    def _employee_ids(raw):
+        if isinstance(raw, str):
+            raw = raw.split(",")
+        try:
+            return [int(x) for x in (raw or []) if str(x).strip()]
+        except (TypeError, ValueError):
+            raise ValidationError("Neteisingi darbuotojai")
+
+    @action(detail=True, methods=["post"])
+    def npd(self, request, pk=None):
+        """Šio mėnesio NPD darbuotojui: {employee, mode: auto|none|amount, amount}."""
+        run = self.get_object()
+        try:
+            payroll_services.set_npd_override(run, int(request.data.get("employee") or 0),
+                                              request.data.get("mode"), request.data.get("amount"))
+        except (TypeError, ValueError) as e:
+            raise ValidationError(str(e))
+        return Response({"ok": True})
+
+    @action(detail=True, methods=["get"], url_path="payslips-pdf")
+    def payslips_pdf(self, request, pk=None):
+        """Algalapiai PDF: ?employees=1,2 (be parametro - visi)."""
+        run = self.get_object()
+        try:
+            pdf, name = payroll_services.payslips_pdf(run, self._employee_ids(request.query_params.get("employees")))
+        except ValueError as e:
+            raise ValidationError(str(e))
+        resp = HttpResponse(pdf, content_type="application/pdf")
+        resp["Content-Disposition"] = f'inline; filename="{name}"'
+        return resp
+
+    @action(detail=True, methods=["post"], url_path="payslips-send")
+    def payslips_send(self, request, pk=None):
+        """Algalapiai el. paštu pažymėtiems: {employees: [id, ...]}."""
+        run = self.get_object()
+        try:
+            out = payroll_services.send_payslips(run, self._employee_ids(request.data.get("employees")))
+        except ValueError as e:
+            raise ValidationError(str(e))
+        out["results"] = PayrollEmployeeResultSerializer(
+            run.results.select_related("employee", "employee__account").order_by("employee__last_name"), many=True).data
+        return Response(out)
 
     @action(detail=True, methods=["get"])
     def sdup(self, request, pk=None):
@@ -961,8 +1062,14 @@ class DeclarationStatusView(PayrollCompanyMixin, APIView):
     def post(self, request, pk):
         d = PayrollDeclaration.objects.filter(id=pk, company=self.get_company()).first()
         st = request.data.get("status")
-        if d is None or st not in ("submitted", "accepted", "rejected", "ready"):
+        if d is None or st not in ("submitted", "accepted", "rejected"):
             raise ValidationError("Neteisinga užklausa")
+        if d.status == "submitted" and d.external_id and st != "accepted":
+            # išsiųsta tiesiogiai - būseną nustato Sodra / VMI; rankiniu būdu galima tik pažymėti priimta
+            raise ValidationError("Deklaracija išsiųsta tiesiogiai – jos būsena atnaujinama automatiškai")
+        from .declarations.direct import IN_FLIGHT
+        if d.submitting_at and d.submitting_at > timezone.now() - IN_FLIGHT:
+            raise ValidationError("Deklaracija šiuo metu siunčiama – palaukite")
         if st == "rejected":
             reason = (request.data.get("reason") or "").strip()
             d.errors = list(d.errors or []) + [f"Atmesta: {reason or 'priežastis nenurodyta'}"]
@@ -971,56 +1078,107 @@ class DeclarationStatusView(PayrollCompanyMixin, APIView):
             notify_admin(f"⚠ DokSkenas: {d.form} atmesta ({self.get_company()}, {d.year}-{d.month})\n"
                          f"Priežastis: {reason or '-'}\nDeklaracijos id: {d.id}")
         d.status = st
+        d.needs_signature = False
+        if not d.external_id:             # pažymėta rankiniu būdu - nutrūkusio tiesioginio siuntimo žyma nebeaktuali
+            d.send_unknown, d.external_status = False, ""
         if st == "submitted" and not d.submitted_at:
             from django.utils import timezone as _tz
             d.submitted_at = _tz.now()
-        d.save(update_fields=["status", "submitted_at", "updated_at"])
+        d.save(update_fields=["status", "needs_signature", "send_unknown", "external_status", "submitted_at", "updated_at"])
         return Response({"id": d.id, "status": d.status, "status_label": d.get_status_display()})
 
 
+def _declaration_or_404(view, pk):
+    d = PayrollDeclaration.objects.filter(id=pk, company=view.get_company()).first()
+    if d is None:
+        raise ValidationError("Deklaracija nerasta")
+    return d
+
+
+def _direct_error(e):
+    """
+    Tiesioginio teikimo klaida -> 400 atsakymas (ne išimtis): prieš klaidą įrašyta būsena (užklausų žurnalas,
+    atmestas slaptažodis, „rezultatas nežinomas“) turi išlikti DB net ir su ATOMIC_REQUESTS.
+    """
+    return Response({"detail": str(e), "kind": getattr(e, "kind", "")}, status=drf_status.HTTP_400_BAD_REQUEST)
+
+
 class DeclarationSubmitView(PayrollCompanyMixin, APIView):
-    """POST - pateikti tiesiogiai (dabar: GPM313 -> VMI EDS)."""
+    """POST {force?} - išsiųsti tiesiogiai: Sodra EDAS (ruošinys + pasirašymo nuoroda) arba VMI EDS."""
 
     def post(self, request, pk):
-        d = PayrollDeclaration.objects.filter(id=pk, company=self.get_company()).first()
-        if d is None:
-            raise ValidationError("Deklaracija nerasta")
+        from .declarations import direct
+        d = _declaration_or_404(self, pk)
         try:
-            payroll_services.submit_declaration(d)
+            d = payroll_services.submit_declaration(d, force=bool(request.data.get("force")))
         except ValueError as e:
-            raise ValidationError(str(e))
-        return Response({"id": d.id, "status": d.status, "external_status": d.external_status,
-                         "external_message": d.external_message})
+            return _direct_error(e)
+        return Response(direct.result_json(d))
 
 
 class DeclarationCheckView(PayrollCompanyMixin, APIView):
-    """POST - patikrinti būseną dabar."""
+    """POST - patikrinti būseną dabar (Sodra / VMI)."""
 
     def post(self, request, pk):
-        from .declarations.vmi_ws import VmiError
-        d = PayrollDeclaration.objects.filter(id=pk, company=self.get_company()).first()
-        if d is None:
-            raise ValidationError("Deklaracija nerasta")
+        from .declarations import direct
+        d = _declaration_or_404(self, pk)
         try:
-            payroll_services.check_declaration_state(d)
-        except (ValueError, VmiError) as e:
-            raise ValidationError(str(e))
-        return Response({"id": d.id, "status": d.status, "external_status": d.external_status})
+            d = payroll_services.check_declaration_state(d, manual=True)
+        except ValueError as e:
+            return _direct_error(e)
+        return Response(direct.result_json(d))
 
 
-class VmiConnectionTestView(PayrollCompanyMixin, APIView):
-    """POST - patikrinti VMI EDS prisijungimą (išsaugotą)."""
+class DeclarationCancelView(PayrollCompanyMixin, APIView):
+    """POST - atšaukti siuntimą (kol nepasirašyta / nepatvirtinta); ruošinį portale ištrina pats naudotojas."""
+
+    def post(self, request, pk):
+        from .declarations import direct
+        try:
+            d = direct.cancel(_declaration_or_404(self, pk))
+        except ValueError as e:
+            return _direct_error(e)
+        return Response(direct.result_json(d))
+
+
+class DeclarationSignLinkView(PayrollCompanyMixin, APIView):
+    """POST - galiojanti Sodros pasirašymo nuoroda (pasenusi atnaujinama)."""
+
+    def post(self, request, pk):
+        from .declarations import direct
+        try:
+            return Response({"url": direct.sign_link(_declaration_or_404(self, pk))})
+        except ValueError as e:
+            return _direct_error(e)
+
+
+class DeclarationsPendingView(PayrollCompanyMixin, APIView):
+    """GET - išsiųstos, bet dar nepasirašytos (Sodra) / nepatvirtintos (VMI) deklaracijos - priminimui."""
+
+    def get(self, request):
+        from .declarations import direct
+        return Response(direct.pending(self.get_company()))
+
+
+class _ConnectionTestView(PayrollCompanyMixin, APIView):
+    """POST - „Patikrinti ryšį“ išsaugotais prisijungimo duomenimis. -> {ok, message, status}"""
+    service = None
 
     def post(self, request):
-        from .declarations.vmi_ws import test_connection
+        from .declarations import direct
         try:
-            user, pw = payroll_services._vmi_credentials(self.get_company())
-            ok, msg = test_connection(user, pw)
-        except ValueError as e:
-            ok, msg = False, str(e)
+            return Response(direct.test_connection(self.get_company(), self.service))
         except Exception:  # noqa: BLE001
-            ok, msg = False, "VMI paslauga nepasiekiama"
-        return Response({"ok": ok, "message": msg})
+            logger.exception("Ryšio patikra: %s", self.service)
+            return Response({"ok": False, "message": "Paslauga nepasiekiama", "status": ""})
+
+
+class VmiConnectionTestView(_ConnectionTestView):
+    service = "vmi"
+
+
+class SodraConnectionTestView(_ConnectionTestView):
+    service = "sodra"
 
 
 # ============================================================
@@ -1466,11 +1624,11 @@ def _summed_default(m):
 
 def _migration_payload(m):
     from .lpk import all_clusters, all_professions
-    from .migration.services import vdu_auto
+    from .migration.services import _dok_months as ms_dok_months, vdu_state
     people = []
     for p in m.people.all():
         people.append({
-            "vdu_auto": vdu_auto(m, p),
+            "vdu_auto": vdu_state(m, p),
             "id": p.id, "person_code": p.person_code, "first_name": p.first_name, "last_name": p.last_name,
             "start_date": p.start_date, "end_date": p.end_date, "lpk4": p.lpk4, "lpk_code": p.lpk_code,
             "position_name": p.position_name, "contract_type": p.contract_type, "pension": p.pension,
@@ -1479,6 +1637,7 @@ def _migration_payload(m):
             "employed": p.employed, "pay_form": p.pay_form, "weekly_hours": p.weekly_hours,
             "work_time_mode": getattr(p, "work_time_mode", "01"),
             "has_disability": getattr(p, "has_disability", False), "vdu_override": getattr(p, "vdu_override", None),
+            "vdu_months": getattr(p, "vdu_months", None) or {},
             "children": getattr(p, "children", []) or [],
             "summed_period_months": getattr(p, "summed_period_months", None),
             "summed_period_start": getattr(p, "summed_period_start", None),
@@ -1493,6 +1652,7 @@ def _migration_payload(m):
             "gpm_ytd": getattr(p, "gpm_ytd", None),
             "transition_from": getattr(p, "transition_from", None),
             "week_hours": getattr(p, "week_hours", None),
+            "day_rules": getattr(p, "day_rules", None),
             "is_foreigner": getattr(p, "is_foreigner", False),
             "birth_date": getattr(p, "birth_date", None),
             "gender": getattr(p, "gender", ""),
@@ -1525,7 +1685,18 @@ def _migration_payload(m):
                "outdated": payroll_services.das_outdated(m.company) if last else False,
                "groups": PositionGroup.objects.filter(company=m.company).count()}
     summed_default = _summed_default(m)
+    hist = getattr(m, "history", None) or []
+    resume_min = None
+    if m.status == "confirmed":
+        dok = ms_dok_months(m.company)
+        if dok:
+            y, mo = max(dok)
+            y, mo = (y + 1, 1) if mo == 12 else (y, mo + 1)
+            resume_min = f"{y}-{mo:02d}-01"
     return {"id": m.id, "du_start": m.du_start, "status": m.status, "gap_mode": m.gap_mode, "mode": m.mode,
+            "kind": getattr(m, "kind", "initial") or "initial", "resume_min": resume_min,
+            "history": [{"du_start": h.get("du_start"), "kind": h.get("kind"), "gap": h.get("gap") or []} for h in hist],
+            "resume_gap": (m.summary or {}).get("resume_gap") or [],
             "summed_default": summed_default,
             "sdup_months": sdup_months, "das": das,
             "sodra_entries": sodra_entries(m) if m.status == "sdup_ready" else [],
@@ -1637,6 +1808,10 @@ class PayrollMigrationView(PayrollCompanyMixin, APIView):
                 ms.confirm(m, request.user)
             elif a == "reopen":
                 ms.reopen(m)
+            elif a == "resume":                         # naujas perėjimas po pertraukos
+                ms.start_resume(m, _date.fromisoformat(request.data["du_start"]))
+            elif a == "cancel_resume":
+                ms.cancel_resume(m)
             else:
                 raise ValidationError("Neteisingas veiksmas")
         except (ValueError, KeyError) as e:

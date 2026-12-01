@@ -28,11 +28,14 @@ import CheckCircleOutlineIcon from "@mui/icons-material/CheckCircleOutline";
 import ChevronLeftIcon from "@mui/icons-material/ChevronLeft";
 import ChevronRightIcon from "@mui/icons-material/ChevronRight";
 import CloudUploadOutlinedIcon from "@mui/icons-material/CloudUploadOutlined";
+import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import DownloadOutlinedIcon from "@mui/icons-material/DownloadOutlined";
+import DrawOutlinedIcon from "@mui/icons-material/DrawOutlined";
 import ErrorOutlineIcon from "@mui/icons-material/ErrorOutline";
 import EventBusyOutlinedIcon from "@mui/icons-material/EventBusyOutlined";
 import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 import MoreHorizIcon from "@mui/icons-material/MoreHoriz";
+import OpenInNewIcon from "@mui/icons-material/OpenInNew";
 import PeopleOutlineIcon from "@mui/icons-material/PeopleOutline";
 import RefreshIcon from "@mui/icons-material/Refresh";
 import ScheduleOutlinedIcon from "@mui/icons-material/ScheduleOutlined";
@@ -40,6 +43,7 @@ import WarningAmberRoundedIcon from "@mui/icons-material/WarningAmberRounded";
 
 import { MONTHS, apiError, payrollApi } from "../../api/payroll";
 import { MONTHS_GEN, isBeforeStart, monthAcc, parseYm, useDuStart, ymKey } from "./DuStart";
+import PayrollSettingsDialog from "./PayrollSettingsDialog";
 
 const G_FIELDS = [
   ["g8", "8. Su darbo santykiais nesusijusios A kl. išmokos (pvz. dividendai)"],
@@ -56,6 +60,13 @@ const STATUS = {
   error: { label: "Klaida", color: "#B42318", background: "#FEF3F2" },
   rejected: { label: "Atmesta", color: "#B42318", background: "#FEF3F2" },
   missing: { label: "Neparuošta", color: "#667085", background: "#F2F4F7" },
+  waiting: { label: "Laukia pasirašymo", color: "#C4320A", background: "#FFF4ED" },
+};
+
+// tiesioginis teikimas: it.service = "sodra" | "vmi" | null (SDUP ir kt. - tik failu)
+const SERVICE = {
+  sodra: { send: "Siųsti į Sodrą", sign: "Pasirašyti EDAS", portal: "EDAS", connect: "Sodrą", url: "https://draudejai.sodra.lt/edas" },
+  vmi: { send: "Siųsti į EDS", sign: "Patvirtinti EDS", portal: "EDS", connect: "VMI EDS", url: "https://deklaravimas.vmi.lt" },
 };
 
 const GROUPS = [
@@ -117,32 +128,35 @@ function isPrevSystem(it) {
   return Boolean(it.previous_system && !it.declaration);
 }
 
+// išsiųsta, bet dar nepasirašyta EDAS / nepatvirtinta EDS - teisiškai dar NEPATEIKTA
+function awaitsSignature(d) {
+  return Boolean(d && d.status === "submitted" && d.needs_signature);
+}
+
+function isSubmitted(it) {
+  return ["submitted", "accepted"].includes(it.declaration?.status) && !awaitsSignature(it.declaration);
+}
+
 function isOverdue(it, today) {
-  return Boolean(
-    !isPrevSystem(it) && it.deadline && it.deadline < today && !["submitted", "accepted"].includes(it.declaration?.status)
-  );
+  return Boolean(!isPrevSystem(it) && it.deadline && it.deadline < today && !isSubmitted(it));
 }
 
 function needsAction(it) {
   const d = it.declaration;
   if (isPrevSystem(it)) return false;
-  return (
-    !d ||
-    ["ready", "error", "rejected"].includes(d.status) ||
-    (d.status === "submitted" && d.external_status === "Laukia patvirtinimo EDS")
-  );
-}
-
-function isSubmitted(it) {
-  return ["submitted", "accepted"].includes(it.declaration?.status);
+  return !d || ["ready", "error", "rejected"].includes(d.status) || awaitsSignature(d);
 }
 
 function StatusChip({ declaration }) {
-  const definition = STATUS[declaration?.status] || STATUS.missing;
+  const waiting = awaitsSignature(declaration);
+  const definition = waiting ? STATUS.waiting : STATUS[declaration?.status] || STATUS.missing;
+  const label = waiting
+    ? (declaration.service === "vmi" ? "Laukia patvirtinimo" : "Laukia pasirašymo")
+    : declaration?.status_label || definition.label;
   return (
     <Chip
       size="small"
-      label={declaration?.status_label || definition.label}
+      label={label}
       sx={{
         height: 26,
         bgcolor: definition.background,
@@ -233,11 +247,14 @@ function PrevSystemCard({ it, start }) {
   );
 }
 
-function DeclarationCard({ it, today, busy, onGenerate, onDownload, onSubmitVmi, onCheck, onMark, onEditGpm }) {
+function DeclarationCard({ it, today, busy, onGenerate, onDownload, onSubmit, onResend, onConnect, onSign, onCancel, onCheck, onMark, onEditGpm }) {
   const d = it.declaration;
   const [menuAnchor, setMenuAnchor] = useState(null);
   const working = busy === itemKey(it);
   const overdue = isOverdue(it, today);
+  const svc = SERVICE[it.service];                       // tiesioginis teikimas (Sodra / VMI) arba undefined
+  const waiting = awaitsSignature(d);                    // išsiųsta, laukia pasirašymo / patvirtinimo
+  const inFlight = Boolean(d && d.status === "submitted" && d.sent_via_api);
   const fileExtension = it.format === "json" ? ".json" : ".ffdata";
   const canDownload = Boolean(d && d.status !== "error");
   const closeMenuAnd = (callback) => {
@@ -248,11 +265,15 @@ function DeclarationCard({ it, today, busy, onGenerate, onDownload, onSubmitVmi,
   let primary;
   if (!d || ["error", "rejected"].includes(d.status)) {
     primary = { label: d ? "Paruošti iš naujo" : "Paruošti deklaraciją", action: () => onGenerate(it, d?.manual_values) };
-  } else if (d.status === "ready" && it.form === "GPM313") {
-    primary = { label: "Pateikti VMI", icon: <CloudUploadOutlinedIcon />, action: () => onSubmitVmi(it) };
+  } else if (d.status === "ready" && svc && d.send_unknown) {
+    primary = { label: "Siųsti dar kartą", icon: <CloudUploadOutlinedIcon />, action: () => onResend(it) };
+  } else if (d.status === "ready" && svc) {
+    primary = { label: svc.send, icon: <CloudUploadOutlinedIcon />, action: () => (it.service_ready ? onSubmit(it) : onConnect(it)) };
   } else if (d.status === "ready") {
     primary = { label: `Atsisiųsti ${fileExtension}`, icon: <DownloadOutlinedIcon />, action: () => onDownload(it) };
-  } else if (d.status === "submitted" && it.form === "GPM313") {
+  } else if (waiting && svc) {
+    primary = { label: svc.sign, icon: it.service === "sodra" ? <DrawOutlinedIcon /> : <OpenInNewIcon />, action: () => onSign(it) };
+  } else if (inFlight) {
     primary = { label: "Tikrinti būseną", icon: <RefreshIcon />, action: () => onCheck(it) };
   } else if (d.status === "submitted") {
     primary = { label: "Pažymėti priimta", icon: <CheckCircleOutlineIcon />, action: () => onMark(it, "accepted") };
@@ -260,15 +281,19 @@ function DeclarationCard({ it, today, busy, onGenerate, onDownload, onSubmitVmi,
     primary = { label: `Atsisiųsti ${fileExtension}`, icon: <DownloadOutlinedIcon />, action: () => onDownload(it) };
   }
 
-  const primaryIsDownload = Boolean(d && ["ready", "accepted"].includes(d.status) && it.form !== "GPM313") || d?.status === "accepted";
+  const primaryIsDownload = Boolean(d && d.status === "ready" && !svc) || d?.status === "accepted";
   const menuOptions = [];
-  if (d && !["error", "rejected"].includes(d.status)) {
+  if (waiting) {
+    menuOptions.push({ label: "Tikrinti būseną", action: () => onCheck(it) });
+    menuOptions.push({ label: "Atšaukti siuntimą", action: () => onCancel(it) });
+  }
+  if (d && !["error", "rejected"].includes(d.status) && !inFlight) {     // išsiųstos ruošti iš naujo negalima - būtų dublikatas
     menuOptions.push({ label: "Paruošti iš naujo", action: () => onGenerate(it, d.manual_values) });
   }
   if (d?.status === "ready") {
     menuOptions.push({ label: "Pažymėti pateikta", action: () => onMark(it, "submitted") });
   }
-  if (d?.status === "submitted" && it.form === "GPM313") {
+  if (inFlight) {
     menuOptions.push({ label: "Pažymėti priimta", action: () => onMark(it, "accepted") });
   }
 
@@ -361,20 +386,44 @@ function DeclarationCard({ it, today, busy, onGenerate, onDownload, onSubmitVmi,
           </Alert>
         )}
 
-        {d?.status === "submitted" && d.external_status && (
-          <Alert severity="info" sx={{ borderRadius: 1.8, py: 0, ".MuiAlert-message": { py: .6 } }}>
-            <strong>{d.external_status}.</strong>{" "}
-            {d.external_status === "Laukia patvirtinimo EDS" && (
+        {waiting && (
+          <Alert severity="warning" sx={{ borderRadius: 1.8, py: 0, ".MuiAlert-message": { py: .6 } }}>
+            <strong>Dar nepateikta.</strong>{" "}
+            {it.service === "vmi" ? (
               <>
-                Patvirtinkite <Link href="https://deklaravimas.vmi.lt" target="_blank" rel="noopener noreferrer">EDS</Link>:
+                Failas nusiųstas į EDS – patvirtinkite jį{" "}
+                <Link href={SERVICE.vmi.url} target="_blank" rel="noopener noreferrer">EDS</Link>:
                 {" "}Deklaravimas → Patvirtinti užpildytą formą.{" "}
               </>
+            ) : (
+              <>Pranešimas įkeltas į Sodros EDAS kaip ruošinys – pateiktu jis laikomas tik pasirašius EDAS.{" "}</>
             )}
             {d.external_message}
           </Alert>
         )}
 
-        {d?.status === "ready" && it.form !== "GPM313" && (
+        {d?.status === "submitted" && !waiting && d.external_status && (
+          <Alert severity="info" sx={{ borderRadius: 1.8, py: 0, ".MuiAlert-message": { py: .6 } }}>
+            <strong>{d.external_status}.</strong> {d.external_message}
+          </Alert>
+        )}
+
+        {d?.status === "ready" && svc && d.send_unknown && (
+          <Alert severity="warning" sx={{ borderRadius: 1.8, py: 0, ".MuiAlert-message": { py: .6 } }}>
+            <strong>Siuntimo rezultatas nežinomas</strong> – siunčiant nutrūko ryšys. Patikrinkite {svc.portal} ruošinius:
+            jei deklaracija ten yra, ištrinkite ją ir siųskite dar kartą (arba pasirašykite ten ir pažymėkite pateikta).
+          </Alert>
+        )}
+
+        {d?.status === "ready" && svc && !it.service_ready && !d.send_unknown && (
+          <Box sx={{ px: 1.2, py: .9, borderRadius: 1.8, bgcolor: "#F8FAFC", border: "1px solid #EAECF0" }}>
+            <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.6 }}>
+              Prijunkite {svc.connect} ir siųskite tiesiogiai iš DokSkeno – arba atsisiųskite failą ir įkelkite jį į {svc.portal} patys.
+            </Typography>
+          </Box>
+        )}
+
+        {d?.status === "ready" && !svc && (
           <Box sx={{ px: 1.2, py: .9, borderRadius: 1.8, bgcolor: "#F8FAFC", border: "1px solid #EAECF0" }}>
             <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.6 }}>
               {it.form === "SDUP"
@@ -435,7 +484,7 @@ function DeclarationCard({ it, today, busy, onGenerate, onDownload, onSubmitVmi,
                     </IconButton>
                   </span>
                 </Tooltip>
-                <Menu anchorEl={menuAnchor} open={Boolean(menuAnchor)} onClose={() => setMenuAnchor(null)}>
+                <Menu anchorEl={menuAnchor} open={Boolean(menuAnchor)} onClose={() => setMenuAnchor(null)} disableScrollLock>
                   {menuOptions.map((option) => (
                     <MenuItem key={option.label} onClick={() => closeMenuAnd(option.action)} sx={{ fontSize: 14 }}>
                       {option.label}
@@ -448,6 +497,86 @@ function DeclarationCard({ it, today, busy, onGenerate, onDownload, onSubmitVmi,
         </Stack>
       </Stack>
     </Paper>
+  );
+}
+
+// Priminimas po išsiuntimo (ir kai naršyklė užblokavo naują langą): deklaraciją dar reikia pasirašyti / patvirtinti
+function SignDialog({ data, onClose, onOpened }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => { setCopied(false); }, [data]);
+  if (!data) return null;
+  const sodra = data.service === "sodra";
+  const svc = SERVICE[data.service] || SERVICE.sodra;
+  const url = (sodra && data.url) || svc.url;
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(url); setCopied(true); } catch { setCopied(false); }
+  };
+  return (
+    <Dialog open onClose={onClose} fullWidth maxWidth="sm" disableScrollLock PaperProps={{ sx: { borderRadius: 2.5 } }}>
+      <DialogTitle sx={{ fontWeight: 750, pb: 1 }}>
+        {data.justSent ? (sodra ? "Išsiųsta – liko pasirašyti" : "Išsiųsta – liko patvirtinti") : svc.sign}
+      </DialogTitle>
+      <DialogContent>
+        <Alert severity="warning" icon={<WarningAmberRoundedIcon />} sx={{ mt: .75, borderRadius: 1.5 }}>
+          {sodra ? (
+            <><b>{data.title}</b> įkeltas į Sodros EDAS kaip ruošinys. Jis <b>dar nepateiktas</b> – pateiktu laikomas tik pasirašius EDAS.</>
+          ) : (
+            <><b>{data.title}</b> nusiųsta į VMI EDS. Ji <b>dar nepateikta</b> – patvirtinkite EDS: Deklaravimas → Patvirtinti
+              užpildytą formą. Laiku nepatvirtintą failą VMI pašalina.</>
+          )}
+        </Alert>
+        {data.message && <Typography variant="body2" color="text.secondary" sx={{ mt: 1.5 }}>{data.message}</Typography>}
+        {sodra && (
+          <Typography variant="body2" color="text.secondary" sx={{ mt: 1.5 }}>
+            Pasirašyti gali įmonės vadovas arba jo įgaliotas asmuo. Jei pasirašote ne jūs – nukopijuokite nuorodą ir nusiųskite
+            pasirašančiam asmeniui (nuoroda galioja ribotą laiką; naują visada rasite čia, Deklaracijose).
+          </Typography>
+        )}
+      </DialogContent>
+      <DialogActions sx={{ px: 3, py: 2 }}>
+        <Button color="inherit" onClick={onClose} sx={{ textTransform: "none" }}>Vėliau</Button>
+        {sodra && data.url && (
+          <Button color="inherit" startIcon={<ContentCopyIcon />} onClick={copy} sx={{ textTransform: "none" }}>
+            {copied ? "Nukopijuota" : "Kopijuoti nuorodą"}
+          </Button>
+        )}
+        <Button variant="contained" component="a" href={url} target="_blank" rel="noopener noreferrer"
+          startIcon={sodra ? <DrawOutlinedIcon /> : <OpenInNewIcon />} onClick={() => { onOpened(data.id); onClose(); }}
+          sx={{ boxShadow: "none", textTransform: "none", fontWeight: 700 }}>
+          {sodra ? "Pasirašyti dabar" : "Atidaryti EDS"}
+        </Button>
+      </DialogActions>
+    </Dialog>
+  );
+}
+
+// Patvirtinimas: „Atšaukti siuntimą“ ir „Siųsti dar kartą“ (po nutrūkusio siuntimo)
+function ConfirmDialog({ data, onClose, onConfirm }) {
+  if (!data) return null;
+  const svc = SERVICE[data.it.service] || SERVICE.sodra;
+  const cancel = data.kind === "cancel";
+  return (
+    <Dialog open onClose={onClose} fullWidth maxWidth="xs" disableScrollLock PaperProps={{ sx: { borderRadius: 2.5 } }}>
+      <DialogTitle sx={{ fontWeight: 750, pb: 1 }}>{cancel ? "Atšaukti siuntimą?" : "Siųsti dar kartą?"}</DialogTitle>
+      <DialogContent>
+        <Typography variant="body2" color="text.secondary" sx={{ lineHeight: 1.7 }}>
+          {cancel ? (
+            <>Deklaraciją vėl bus galima paruošti ir išsiųsti iš naujo. DokSkenas negali ištrinti jau išsiųsto ruošinio –
+              <b> ištrinkite jį {svc.portal} patys</b>, kad jis nebūtų netyčia pasirašytas ar patvirtintas.</>
+          ) : (
+            <>Ankstesnio siuntimo metu nutrūko ryšys, todėl nežinoma, ar deklaracija pasiekė {svc.portal}.
+              <b> Pirmiausia patikrinkite {svc.portal} ruošinius</b> – jei ji ten yra, ištrinkite ją, kitaip atsiras dublikatas.</>
+          )}
+        </Typography>
+      </DialogContent>
+      <DialogActions sx={{ px: 3, py: 2 }}>
+        <Button color="inherit" onClick={onClose} sx={{ textTransform: "none" }}>Uždaryti</Button>
+        <Button variant="contained" color={cancel ? "error" : "primary"} onClick={() => { onClose(); onConfirm(data); }}
+          sx={{ boxShadow: "none", textTransform: "none", fontWeight: 700 }}>
+          {cancel ? "Atšaukti siuntimą" : "Patikrinau – siųsti"}
+        </Button>
+      </DialogActions>
+    </Dialog>
   );
 }
 
@@ -525,6 +654,11 @@ export default function DeklaracijosPage() {
   const [busy, setBusy] = useState(null);
   const [gpm, setGpm] = useState(null);
   const [filter, setFilter] = useState("all");
+  const [pending, setPending] = useState([]);          // išsiųstos, bet nepasirašytos / nepatvirtintos (visi laikotarpiai)
+  const [signInfo, setSignInfo] = useState(null);      // priminimo dialogas po išsiuntimo
+  const [confirm, setConfirm] = useState(null);        // { kind: "cancel" | "resend", it }
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const recheck = useRef(null);                        // deklaracija, kurią naudotojas nuėjo pasirašyti - grįžus tikrinama
   const requestId = useRef(0);
 
   const load = useCallback(async ({ reset = false } = {}) => {
@@ -536,6 +670,7 @@ export default function DeklaracijosPage() {
       if (thisRequest !== requestId.current) return;
       setItems(Array.isArray(result) ? result : []);
       setError("");
+      payrollApi.pendingDeclarations().then((list) => setPending(Array.isArray(list) ? list : [])).catch(() => {});
     } catch (e) {
       if (thisRequest !== requestId.current) return;
       setError(apiError(e));
@@ -563,6 +698,7 @@ export default function DeklaracijosPage() {
       await callback();
       if (reload) await load();
     } catch (e) {
+      if (reload) await load();          // po klaidos būsena galėjo pasikeisti (pvz. „siuntimo rezultatas nežinomas“)
       setError(apiError(e));
     } finally {
       setBusy(null);
@@ -592,8 +728,51 @@ export default function DeklaracijosPage() {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }, false);
 
-  const submitVmi = (it) => runAction(it, () => payrollApi.submitDeclaration(it.declaration.id));
+  // išsiųsti į Sodrą / EDS; pavykus - priminimas, kad deklaraciją dar reikia pasirašyti / patvirtinti
+  const submit = (it, force = false) => runAction(it, async () => {
+    const r = await payrollApi.submitDeclaration(it.declaration.id, force);
+    setSignInfo({ id: r.id, service: r.service, title: it.title, url: r.sign_url, message: r.external_message, justSent: true });
+  });
   const checkState = (it) => runAction(it, () => payrollApi.checkDeclaration(it.declaration.id));
+  const cancelSend = (it) => runAction(it, () => payrollApi.cancelDeclaration(it.declaration.id));
+  const onConfirmed = ({ kind, it }) => (kind === "cancel" ? cancelSend(it) : submit(it, true));
+
+  // atidaryti pasirašymą (Sodra - visada galiojanti nuoroda) arba EDS; target: { id, service, title }
+  const openSign = async (target) => {
+    recheck.current = target.id;
+    if (target.service !== "sodra") {
+      window.open(SERVICE.vmi.url, "_blank", "noopener");
+      return;
+    }
+    const tab = window.open("", "_blank");            // langas atidaromas iškart - kitaip naršyklė jį užblokuotų
+    try {
+      const { url } = await payrollApi.declarationSignLink(target.id);
+      if (tab) {
+        tab.opener = null;
+        tab.location.href = url;
+      } else {
+        setSignInfo({ id: target.id, service: "sodra", title: target.title, url });
+      }
+    } catch (e) {
+      if (tab) tab.close();
+      recheck.current = null;
+      setError(apiError(e));
+    }
+  };
+  const signItem = (it) => openSign({ id: it.declaration.id, service: it.service, title: it.title });
+
+  // grįžus iš EDAS / EDS - iškart patikrinama tos deklaracijos būsena
+  useEffect(() => {
+    const onFocus = () => {
+      const id = recheck.current;
+      if (!id) return;
+      recheck.current = null;
+      payrollApi.checkDeclaration(id).catch(() => {}).finally(() => load());
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [load]);
+
   const mark = (it, status) => runAction(it, () => payrollApi.declarationStatus(it.declaration.id, status));
   const editGpm = (it) => setGpm({
     it,
@@ -618,7 +797,11 @@ export default function DeklaracijosPage() {
   const handlers = {
     onGenerate: generate,
     onDownload: download,
-    onSubmitVmi: submitVmi,
+    onSubmit: (it) => submit(it),
+    onResend: (it) => setConfirm({ kind: "resend", it }),
+    onConnect: () => setSettingsOpen(true),
+    onSign: signItem,
+    onCancel: (it) => setConfirm({ kind: "cancel", it }),
     onCheck: checkState,
     onMark: mark,
     onEditGpm: editGpm,
@@ -661,6 +844,34 @@ export default function DeklaracijosPage() {
       </Stack>
 
       {error && <Alert severity="error" onClose={() => setError("")} sx={{ mb: 2.3, borderRadius: 2 }}>{error}</Alert>}
+
+      {pending.length > 0 && (
+        <Paper variant="outlined" sx={{ mb: 2.3, px: { xs: 1.6, md: 2 }, py: 1.6, borderRadius: 2.5, borderColor: "#FEC84B", bgcolor: "#FFFCF5" }}>
+          <Stack direction="row" gap={1.2} alignItems="flex-start">
+            <WarningAmberRoundedIcon sx={{ color: "#DC6803", mt: .15 }} />
+            <Box sx={{ flex: 1, minWidth: 0 }}>
+              <Typography sx={{ fontWeight: 750, color: "#93370D" }}>Išsiųsta, bet dar nepateikta: {pending.length}</Typography>
+              <Typography variant="body2" sx={{ color: "#B54708", mt: .2 }}>
+                Pranešimas Sodrai laikomas pateiktu tik pasirašius EDAS, deklaracija VMI – tik patvirtinus EDS.
+              </Typography>
+              <Stack gap={.8} mt={1.2}>
+                {pending.map((p) => (
+                  <Stack key={p.id} direction="row" alignItems="center" justifyContent="space-between" flexWrap="wrap" gap={1}>
+                    <Typography variant="body2" sx={{ minWidth: 0 }}>
+                      <b>{p.title}</b>{p.deadline ? ` · terminas ${formattedDate(p.deadline)}` : ""}
+                    </Typography>
+                    <Button size="small" variant="contained" color="warning" onClick={() => openSign(p)}
+                      startIcon={p.service === "sodra" ? <DrawOutlinedIcon /> : <OpenInNewIcon />}
+                      sx={{ boxShadow: "none", textTransform: "none", fontWeight: 700, whiteSpace: "nowrap", "&:hover": { boxShadow: "none" } }}>
+                      {(SERVICE[p.service] || SERVICE.sodra).sign}
+                    </Button>
+                  </Stack>
+                ))}
+              </Stack>
+            </Box>
+          </Stack>
+        </Paper>
+      )}
 
       {beforeStart && (
         <Alert severity="warning" icon={<WarningAmberRoundedIcon />} sx={{ mb: 2.3, borderRadius: 2, alignItems: "center" }}
@@ -773,6 +984,11 @@ export default function DeklaracijosPage() {
           </Button>
         </DialogActions>
       </Dialog>
+
+      <SignDialog data={signInfo} onClose={() => setSignInfo(null)} onOpened={(id) => { recheck.current = id; }} />
+      <ConfirmDialog data={confirm} onClose={() => setConfirm(null)} onConfirm={onConfirmed} />
+      <PayrollSettingsDialog open={settingsOpen} tab="integrations"
+        onClose={() => { setSettingsOpen(false); load(); }} />
     </Box>
   );
 }

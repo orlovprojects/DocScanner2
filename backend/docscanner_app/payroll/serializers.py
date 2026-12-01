@@ -2,7 +2,7 @@ from decimal import Decimal
 """
 DU modulio serializeriai.
 """
-from django.db.models import Sum
+from django.db.models import Q, Sum
 from rest_framework import serializers
 
 from ..models import (
@@ -22,6 +22,8 @@ class PayrollSettingsSerializer(serializers.ModelSerializer):
     class Meta:
         model = PayrollSettings
         exclude = ["company"]
+        read_only_fields = ["edas_status", "edas_checked_at", "edas_fail_count",
+                            "vmi_ws_status", "vmi_ws_checked_at", "vmi_ws_fail_count"]
 
     def get_edas_password_set(self, obj):
         return bool(obj.edas_password)
@@ -55,10 +57,15 @@ class PayrollSettingsSerializer(serializers.ModelSerializer):
 
     def update(self, instance, data):
         from .crypto import encrypt
-        for f in ("edas_password", "vmi_ws_password"):
-            pw = data.pop(f, None)
+        for prefix in ("edas", "vmi_ws"):
+            pw = data.pop(f"{prefix}_password", None)
+            new_user = data.get(f"{prefix}_username")
+            changed = bool(pw) or (new_user is not None and new_user != getattr(instance, f"{prefix}_username"))
             if pw:
-                setattr(instance, f, encrypt(pw))
+                setattr(instance, f"{prefix}_password", encrypt(pw))
+            if changed:      # nauji prisijungimo duomenys - būsena vėl „nepatikrinta“, atmetimų skaitiklis nuo nulio
+                setattr(instance, f"{prefix}_status", "")
+                setattr(instance, f"{prefix}_fail_count", 0)
         return super().update(instance, data)
 
 
@@ -108,7 +115,50 @@ class ContractTermsSerializer(serializers.ModelSerializer):
     class Meta:
         model = ContractTerms
         fields = ["id", "contract", "valid_from", "position", "position_name", "group_code", "group_name", "pay_form",
-                  "base_amount", "workload", "full_time_hours", "schedule", "work_regime", "week_hours"]
+                  "base_amount", "workload", "full_time_hours", "schedule", "work_regime", "week_hours", "day_rules"]
+
+    def validate_day_rules(self, v):
+        from .day_rules import clean
+        try:
+            return clean(v)
+        except ValueError as e:
+            raise serializers.ValidationError(str(e))
+
+    def validate(self, attrs):
+        """
+        Galioja nuo: ne anksčiau nei darbo pradžia ir ne patvirtintame DU mėnesyje (keičiant sąlygas).
+        Mėnesio dienos: tik standartinei apskaitai; etatas skaičiuojamas iš taisyklių (mėn. val. x 12 / 52).
+        """
+        contract = attrs.get("contract", getattr(self.instance, "contract", None))
+        vf = attrs.get("valid_from", getattr(self.instance, "valid_from", None))
+        if contract is not None and vf:
+            if contract.start_date and vf < contract.start_date:
+                raise serializers.ValidationError(
+                    {"valid_from": f"Sąlygos negali galioti anksčiau nei darbo pradžia ({contract.start_date})"})
+            others = contract.terms.exclude(id=getattr(self.instance, "id", None))
+            if others.exists():                   # keičiamos sąlygos (ne pirmosios sutarties sąlygos)
+                from .services import CLOSED_STATUSES
+                closed = (PayrollRun.objects.filter(company=contract.employee.company, status__in=CLOSED_STATUSES)
+                          .filter(Q(year__gt=vf.year) | Q(year=vf.year, month__gte=vf.month))
+                          .order_by("-year", "-month").first())
+                if closed:
+                    raise serializers.ValidationError({"valid_from": (
+                        f"DU už {closed.year}-{closed.month:02d} jau patvirtintas – sąlygas galima keisti nuo vėlesnio mėnesio "
+                        "arba pirmiausia atidarykite patvirtintą DU")})
+        rules = attrs.get("day_rules", getattr(self.instance, "day_rules", None))
+        regime = attrs.get("work_regime", getattr(self.instance, "work_regime", "standard"))
+        if rules and regime == "summed":
+            attrs["day_rules"] = None
+        elif rules:
+            from .day_rules import weekly_hours
+            full = Decimal(str(attrs.get("full_time_hours", getattr(self.instance, "full_time_hours", None)) or 40))
+            attrs["week_hours"] = None
+            attrs["workload"] = (weekly_hours(rules) / full).quantize(Decimal("0.001"))
+            if attrs["workload"] <= 0:
+                raise serializers.ValidationError({"day_rules": "Per mažai valandų"})
+            if attrs["workload"] > 1:
+                raise serializers.ValidationError({"day_rules": "Daugiau nei 1 etatas vienoje sutartyje"})
+        return attrs
 
     def validate_week_hours(self, v):
         if not v:
@@ -149,6 +199,17 @@ class EmploymentContractSerializer(serializers.ModelSerializer):
         if pa is not None and not 1 <= pa <= 12:
             raise serializers.ValidationError({"summed_period_anchor": "Mėnuo nuo 1 iki 12"})
         return attrs
+
+    def update(self, instance, data):
+        """Pakeitus darbo pradžią - pirmosios sąlygos „galioja nuo“ perkeliamos kartu (kad nebūtų sąlygų iki darbo pradžios)."""
+        old = instance.start_date
+        obj = super().update(instance, data)
+        if obj.start_date and old and obj.start_date != old:
+            first = obj.terms.order_by("valid_from").first()
+            if first and first.valid_from == old and not obj.terms.filter(valid_from=obj.start_date).exists():
+                first.valid_from = obj.start_date
+                first.save(update_fields=["valid_from"])
+        return obj
 
 
 class EmployeeListSerializer(serializers.ModelSerializer):
@@ -224,8 +285,13 @@ class AbsenceEventSerializer(serializers.ModelSerializer):
         model = AbsenceEvent
         fields = ["id", "employee", "employee_name", "kind", "start_date", "end_date", "work_days",
                   "source", "status", "sick_leave_number", "employer_pays_first_days",
-                  "parent_event", "child", "comment", "created_at", "sodra_reason"]
+                  "parent_event", "child", "comment", "created_at", "sodra_reason", "sick_pay_pct"]
         read_only_fields = ["work_days", "created_at"]
+
+    def validate_sick_pay_pct(self, v):
+        if v is not None and not (Decimal("62.06") <= v <= 100):
+            raise serializers.ValidationError("Ligos išmoka – nuo 62,06 iki 100 % VDU")
+        return v
 
     def validate(self, attrs):
         s = attrs.get("start_date", getattr(self.instance, "start_date", None))
@@ -249,11 +315,28 @@ class PayrollLineSerializer(serializers.ModelSerializer):
 
 class PayrollEmployeeResultSerializer(serializers.ModelSerializer):
     employee_name = serializers.CharField(source="employee.full_name", read_only=True)
+    employee_email = serializers.CharField(source="employee.email", read_only=True)
+    payslip_email = serializers.BooleanField(source="employee.payslip_email", read_only=True)
+    has_savitarna = serializers.SerializerMethodField()
+    npd_override = serializers.SerializerMethodField()
+    npd_auto = serializers.SerializerMethodField()
     work = serializers.SerializerMethodField()
 
     class Meta:
         model = PayrollEmployeeResult
         exclude = ["calc_snapshot"]
+
+    def get_npd_override(self, obj):
+        """{"mode": "none"|"amount", "amount"} - NPD šiam mėnesiui nustatytas ranka; None - pagal kortelę."""
+        return (obj.run.npd_overrides or {}).get(str(obj.employee_id))
+
+    def get_npd_auto(self, obj):
+        return (obj.calc_snapshot or {}).get("npd_auto")
+
+    def get_has_savitarna(self, obj):
+        """Darbuotojas jau prisijungęs prie esavitarna.lt - algalapį mato ten."""
+        e = obj.employee
+        return bool(e.account_id and getattr(e.account, "last_login", None))
 
     def get_work(self, obj):
         s = obj.calc_snapshot or {}

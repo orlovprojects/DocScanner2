@@ -289,6 +289,7 @@ from .payroll.views import (
     BusinessTripViewSet, TripPreviewView, PayrollMigrationView,
     PayrollMigrationExcelView, SodraReportsView,
     GarnishmentOrderViewSet, RecurringPayItemViewSet, PayrollOverviewView,
+    SodraConnectionTestView, DeclarationsPendingView, DeclarationCancelView, DeclarationSignLinkView,
 )
 from .payroll.billing_views import PayrollSubscriptionView, StripeDuWebhookView
 
@@ -796,6 +797,10 @@ urlpatterns = [
     path("payroll/declarations/<int:pk>/submit/", DeclarationSubmitView.as_view(), name="payroll-declaration-submit"),
     path("payroll/declarations/<int:pk>/check/", DeclarationCheckView.as_view(), name="payroll-declaration-check"),
     path("payroll/settings/test-vmi/", VmiConnectionTestView.as_view(), name="payroll-settings-test-vmi"),
+    path("payroll/settings/test-sodra/", SodraConnectionTestView.as_view(), name="payroll-settings-test-sodra"),
+    path("payroll/declarations/pending/", DeclarationsPendingView.as_view(), name="payroll-declarations-pending"),
+    path("payroll/declarations/<int:pk>/cancel/", DeclarationCancelView.as_view(), name="payroll-declaration-cancel"),
+    path("payroll/declarations/<int:pk>/sign-link/", DeclarationSignLinkView.as_view(), name="payroll-declaration-sign-link"),    
     path("payroll/payments/", PayrollPaymentsView.as_view(), name="payroll-payments"),
     path("payroll/payments/mark-paid/", PayrollPaymentMarkPaidView.as_view(), name="payroll-payments-mark-paid"),
     path("payroll/payments/advances/", PayrollAdvancesView.as_view(), name="payroll-advances"),

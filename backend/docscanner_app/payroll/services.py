@@ -77,6 +77,10 @@ def terms_week(t):
     """Savaitės grafikas: sutarties grafikas arba standartinis 5x8, perskaičiuotas sutrumpintai normai."""
     if t is None:
         return STANDARD_WEEK
+    rules = getattr(t, "day_rules", None)
+    if rules and getattr(t, "work_regime", "standard") != "summed":
+        from .day_rules import RuleWeek            # tam tikromis mėnesio dienomis (pvz. 1-ą pirmadienį)
+        return RuleWeek(rules, t.workload, t.full_time_hours)
     wh = getattr(t, "week_hours", None)
     if wh and len(wh) == 7 and t.workload:
         # week_hours - faktinės valandos; skaičiavimai (timesheet, norma) daugina iš workload, todėl grąžinam visam etatui
@@ -85,6 +89,16 @@ def terms_week(t):
         return t.schedule.week()
     k = (t.full_time_hours or Decimal("40")) / Decimal("40")
     return tuple(h * k for h in STANDARD_WEEK)
+
+
+def terms_weekly_hours(t, week=None):
+    """Savaitės norma val. (sutarčiai, SDUP): mėnesio dienoms - mėn. val. x 12 / 52 (tiksliau nei etatas x 40)."""
+    rules = getattr(t, "day_rules", None) if t is not None else None
+    if rules and getattr(t, "work_regime", "standard") != "summed":
+        from .day_rules import weekly_hours
+        return weekly_hours(rules)
+    week = week if week is not None else terms_week(t)
+    return sum(week, Decimal("0")) * (t.workload if t is not None else Decimal("1"))
 
 
 def _active_contract(employee, first, last):
@@ -124,11 +138,12 @@ def _events(employee, first, last):
         cont = e.parent_event_id is not None or not e.employer_pays_first_days
         if (e.kind == "sick" and not cont and _is_migrated(e) and e.start_date + timedelta(days=1) == first):
             # perėjimas: 1-a ligos diena - ankstesnėje programoje, 2-ą (DU pradžios dieną) apmoka DokSkenas
-            out.append(Event(e.kind, first, first, is_continuation=False, ref=e.id))
+            out.append(Event(e.kind, first, first, is_continuation=False, ref=e.id, pay_pct=getattr(e, "sick_pay_pct", None)))
             if e.end_date > first:
                 out.append(Event(e.kind, first + timedelta(days=1), e.end_date, is_continuation=True, ref=e.id))
             continue
-        out.append(Event(e.kind, e.start_date, e.end_date, is_continuation=cont, ref=e.id))
+        out.append(Event(e.kind, e.start_date, e.end_date, is_continuation=cont, ref=e.id,
+                         pay_pct=getattr(e, "sick_pay_pct", None) if e.kind == "sick" else None))
     return out
 
 
@@ -167,6 +182,7 @@ def _vdu_months(employee, first):
     """
     3 mėnesiai iki `first` VDU skaičiavimui.
     Mėnesiai iš ankstesnės programos (PayrollHistoryMonth):
+      - perėjime išsaugotas mėnesio VDU uždarbis (vdu_income, vdu_days, vdu_hours) - naudojamas tiesiogiai;
       - įvestas VDU iš senos programos -> uždarbis = VDU x dirbtos dienos (val.): perėjimo mėnesį VDU lygus įvestam,
         vėliau proporcingai įsimaišo DokSkene apskaičiuoti mėnesiai (pvz. lapkritį: rugpj., rugs. - sena, spalis - savas);
       - kitaip - Sodros pajamos / dienos pagal kalendorių (apytiksliai: į pajamas patenka atostoginiai, premijos).
@@ -184,7 +200,11 @@ def _vdu_months(employee, first):
         res = _closed_results(employee).filter(run__year=y, run__month=m).first()
         if not res:
             h = PayrollHistoryMonth.objects.filter(employee=employee, year=y, month=m).first()
-            if h and ov:
+            if h and getattr(h, "vdu_income", None) is not None:
+                # perėjime: VDU uždarbis ir dienos (val.) už tą mėnesį - iš Sodros duomenų arba pataisyta ranka
+                months.append(VduMonth(y, m, h.vdu_income, h.vdu_days or 0, h.vdu_hours or Decimal("0"),
+                                       h.worked_days))
+            elif h and ov:
                 base = h.worked_hours if hourly_unit else Decimal(h.worked_days)
                 months.append(VduMonth(y, m, (ov * base).quantize(Decimal("0.01")), h.worked_days, h.worked_hours,
                                        h.worked_days))
@@ -204,6 +224,125 @@ def _vdu_months(employee, first):
         months.append(VduMonth(y, m, earnings, int(snap.get("worked_days", 0)),
                                Decimal(str(snap.get("worked_hours", 0))), int(snap.get("scheduled_days", 0))))
     return months
+
+
+# ============================================================
+# Darbuotojo kortelė: VDU iki DokSkenas (mėnesiai, skaičiuoti kitoje programoje)
+# ============================================================
+
+def _du_start(company):
+    """Paskutinio patvirtinto perėjimo pradžia (po pertraukos - naujojo): VDU iki DokSkenas skaičiuojamas iki jos."""
+    from docscanner_app.models import PayrollMigration
+    m = PayrollMigration.objects.filter(company=company, status="confirmed").first()
+    return (m.du_start if m else None) or getattr(_settings(company), "du_start", None)
+
+
+def _vdu_units(h, hour):
+    """Dirbtos dienos / valandos VDU: perėjime išsaugotos (be ligos ir nebuvimų), kitaip - pagal kalendorių."""
+    if getattr(h, "vdu_days", None) is not None:
+        return Decimal(str(h.vdu_hours or 0)) if hour else Decimal(h.vdu_days)
+    return Decimal(str(h.worked_hours or 0)) if hour else Decimal(h.worked_days or 0)
+
+
+def vdu_history(employee):
+    """
+    3 mėn. prieš DU pradžią DokSkene: kiekvieno mėnesio VDU, iš kur jis (Sodra / įvestas ranka / vienas VDU iš perėjimo),
+    įspėjimai, priklausomi DokSkenas mėnesiai ir ar dar galima keisti. None - bloko nereikia.
+    """
+    from docscanner_app.models import PayrollHistoryMonth, PayrollRun
+    du = _du_start(employee.company)
+    if not du or not hasattr(PayrollHistoryMonth, "vdu_income"):
+        return None
+    hist = {(h.year, h.month): h for h in PayrollHistoryMonth.objects.filter(employee=employee)}
+    hour = getattr(employee, "opening_vdu_unit", "day") == "hour"
+    ov = getattr(employee, "opening_vdu", None)
+    rows, tot, units_sum = [], Decimal("0"), Decimal("0")
+    for y, mo in reversed(list(_months_back(du, 3))):
+        h = hist.get((y, mo))
+        if not h:
+            continue
+        units = _vdu_units(h, hour)
+        meta = getattr(h, "vdu_meta", None) or {}
+        sodra = (Decimal(str(h.income)) / units).quantize(Decimal("0.01")) if units > 0 and h.income else None
+        if h.vdu_income is not None and units > 0:
+            rate = (h.vdu_income / units).quantize(Decimal("0.01"))
+            source = "manual" if meta.get("manual") else "auto"
+        elif ov:
+            rate, source = Decimal(str(ov)), "legacy"
+        else:
+            rate, source = sodra, "auto"
+        flag = meta.get("flag") if source == "auto" and not meta.get("ok") else None
+        rows.append({"ym": f"{y}-{mo:02d}", "rate": str(rate) if rate is not None else None,
+                     "sodra_rate": str(sodra) if sodra is not None else None, "source": source,
+                     "flag": flag, "ok": bool(meta.get("ok")), "units": str(units)})
+        if rate is not None and units > 0:
+            tot += rate * units
+            units_sum += units
+    if not rows:
+        return None
+    runs = {(r.year, r.month): r.status for r in PayrollRun.objects.filter(company=employee.company)}
+    dependent = []
+    y, mo = du.year, du.month
+    for _ in range(3):
+        st = runs.get((y, mo))
+        dependent.append({"ym": f"{y}-{mo:02d}", "status": st or "none", "approved": st in CLOSED_STATUSES})
+        y, mo = (y + 1, 1) if mo == 12 else (y, mo + 1)
+    return {"unit": "hour" if hour else "day", "du_start": str(du), "months": rows,
+            "effective": str((tot / units_sum).quantize(Decimal("0.01"))) if units_sum else None,
+            "dependent": dependent, "locked": all(d["approved"] for d in dependent)}
+
+
+def set_vdu_history(employee, ym=None, rate=None, reset=False, ok=None, reset_all=False):
+    """
+    Pakeisti mėnesio VDU: rate - įvestas ranka (€/d. arba €/val.); reset - grąžinti automatinį (iš Sodros);
+    ok - patikrinta, tinka; reset_all - visus 3 mėn. grąžinti į automatinį. Po pakeitimo perskaičiuojami DU juodraščiai.
+    """
+    from docscanner_app.models import PayrollHistoryMonth, PayrollRun
+    st = vdu_history(employee)
+    if not st:
+        raise ValueError("Šiam darbuotojui VDU iki DokSkenas nenaudojamas")
+    if st["locked"]:
+        raise ValueError("Visi 3 mėnesiai, kuriems reikia šio VDU, jau patvirtinti – keisti nebėra prasmės")
+    targets = [m["ym"] for m in st["months"]] if reset_all else [ym]
+    if not reset_all and ym not in [m["ym"] for m in st["months"]]:
+        raise ValueError("Neteisingas mėnuo")
+    hour = st["unit"] == "hour"
+    for t in targets:
+        h = PayrollHistoryMonth.objects.filter(employee=employee, year=int(t[:4]), month=int(t[5:7])).first()
+        if not h:
+            continue
+        if getattr(h, "vdu_days", None) is None:              # senas perėjimas - dienos / valandos pagal kalendorių
+            h.vdu_days, h.vdu_hours = h.worked_days, h.worked_hours
+        units = _vdu_units(h, hour)
+        meta = dict(getattr(h, "vdu_meta", None) or {})
+        if reset or reset_all:
+            h.vdu_income = Decimal(str(h.income or 0))
+            meta.pop("manual", None)
+        elif rate not in (None, ""):
+            try:
+                r = Decimal(str(rate).replace(",", ".")).quantize(Decimal("0.01"))
+            except ArithmeticError:
+                raise ValueError("Neteisingas VDU")
+            if r <= 0 or r > Decimal("9999"):
+                raise ValueError("Neteisingas VDU")
+            h.vdu_income = (r * units).quantize(Decimal("0.01"))
+            meta["manual"] = str(r)
+        if ok is not None:
+            meta["ok"] = bool(ok)
+            if h.vdu_income is None:                           # patvirtina Sodros duomenis
+                h.vdu_income = Decimal(str(h.income or 0))
+        h.vdu_meta = meta
+        h.save(update_fields=["vdu_income", "vdu_days", "vdu_hours", "vdu_meta"])
+    for d in st["dependent"]:                                   # juodraščius perskaičiuojam iš karto
+        if d["status"] == "draft":
+            run = PayrollRun.objects.filter(company=employee.company, year=int(d["ym"][:4]),
+                                            month=int(d["ym"][5:7]), status="draft").first()
+            if run:
+                try:
+                    recalculate_run(run)
+                except Exception:                              # noqa: BLE001 - perskaičiuos atidarius mėnesį
+                    logger.warning("VDU pakeitimas: nepavyko perskaičiuoti %s", d["ym"], exc_info=True)
+    return vdu_history(employee)
 
 
 def _bonuses(employee, first):
@@ -469,6 +608,135 @@ def _vacation_settlement(employee, contract, employed_to):
 
 
 # ============================================================
+# Sąlygų keitimas: kas pasikeis (prieš išsaugant „Keisti sąlygas“)
+# ============================================================
+
+_KIND_LT = {
+    "vacation": "Atostogos", "parent_day": "Mamadienis / tėvadienis", "unpaid": "Nemokamos atostogos",
+    "downtime": "Prastova", "study": "Mokymosi atostogos", "business_trip": "Komandiruotė", "sick": "Liga",
+    "donor": "Donorystė", "civic": "Valstybinės pareigos", "truancy": "Pravaikšta", "suspension": "Nušalinimas",
+}
+
+
+def terms_change_check(contract, data):
+    """
+    data: {valid_from, work_regime, day_rules, week_hours, workload, full_time_hours} - siūlomos sąlygos.
+    -> {"items": [{"level": "block" | "warn" | "info", "text": ...}]}
+    block - išsaugoti negalima; warn - ką reikės padaryti po pakeitimo; info - kas pasikeis.
+    """
+    from types import SimpleNamespace
+    from docscanner_app.models import Roster, RosterShift, TimesheetMonth
+    from .timesheet import employer_sick_days
+    from .work_calendar import work_days_between
+    items = []
+    try:
+        vf = date.fromisoformat(str(data.get("valid_from") or "")[:10])
+    except ValueError:
+        return {"items": [{"level": "block", "text": "Nurodykite, nuo kada galioja naujos sąlygos"}]}
+    company = contract.employee.company
+    later = Q(year__gt=vf.year) | Q(year=vf.year, month__gte=vf.month)
+    has_other = contract.terms.exclude(valid_from=vf).exists()
+
+    if contract.start_date and vf < contract.start_date:
+        items.append({"level": "block", "text": f"Sąlygos negali galioti anksčiau nei darbo pradžia ({contract.start_date})"})
+        return {"items": items}
+    if has_other:
+        closed = (PayrollRun.objects.filter(company=company, status__in=CLOSED_STATUSES).filter(later)
+                  .order_by("-year", "-month").first())
+        if closed:
+            items.append({"level": "block", "text": (
+                f"DU už {closed.year}-{closed.month:02d} jau patvirtintas – sąlygas galima keisti nuo vėlesnio mėnesio "
+                "arba pirmiausia atidarykite patvirtintą DU")})
+            return {"items": items}
+
+    if vf.day != 1 and has_other:
+        prev = vf - timedelta(days=1)
+        items.append({"level": "info", "text": (
+            f"Pakeitimas vidury mėnesio – {vf.year}-{vf.month:02d} DU bus skaičiuojamas dviem dalimis: "
+            f"iki {prev} pagal ankstesnes, nuo {vf} – pagal naujas sąlygas.")})
+
+    # deklaracijos jau pateiktos
+    decl = {}
+    for d in PayrollDeclaration.objects.filter(company=company, form__in=("SAM", "GPM313", "SDUP"),
+                                               status__in=("submitted", "accepted")).filter(later):
+        decl.setdefault(f"{d.year}-{d.month:02d}", set()).add(d.form)
+    for m, forms in sorted(decl.items()):
+        items.append({"level": "warn", "text": (
+            f"Už {m} jau pateikta: {', '.join(sorted(forms))} – jei pasikeis DU, reikės pateikti patikslintas deklaracijas.")})
+
+    # tabelis patvirtintas
+    for tm in TimesheetMonth.objects.filter(company=company, status__in=("approved", "locked")).filter(later):
+        items.append({"level": "warn", "text": (
+            f"Tabelis už {tm.year}-{tm.month:02d} jau patvirtintas – nuo {vf} jis bus perskaičiuotas pagal naujas sąlygas "
+            "(rankiniai pakeitimai lieka). Peržiūrėkite ir patvirtinkite iš naujo.")})
+
+    # siūlomos ir dabartinės sąlygos
+    new_summed = data.get("work_regime") == "summed"
+    rules = None
+    if not new_summed and data.get("day_rules"):
+        from .day_rules import clean as _clean_rules
+        try:
+            rules = _clean_rules(data.get("day_rules"))
+        except ValueError as e:
+            return {"items": [{"level": "block", "text": str(e)}]}
+    fake = SimpleNamespace(
+        work_regime=data.get("work_regime") or "standard", day_rules=rules,
+        week_hours=None if new_summed else data.get("week_hours"), schedule=None,
+        workload=Decimal(str(data.get("workload") or 1)), full_time_hours=Decimal(str(data.get("full_time_hours") or 40)))
+    new_week = terms_week(fake)
+    old_terms = (contract.terms.filter(valid_from__lte=vf).order_by("-valid_from").first()
+                 or contract.terms.order_by("valid_from").first())
+    old_summed = getattr(old_terms, "work_regime", "standard") == "summed"
+
+    # pamainų grafikas
+    shifts = RosterShift.objects.filter(employee=contract.employee, date__gte=vf, roster__version__gte=1)
+    if old_summed and not new_summed and shifts.exists():
+        months = sorted({f"{x.year}-{x.month:02d}" for x in shifts.values_list("date", flat=True)})
+        items.append({"level": "warn", "text": (
+            f"Paskelbtame grafike ({', '.join(months)}) yra pamainų nuo {vf} – pagal standartinę apskaitą jos DU nebus "
+            "įskaitomos. Pašalinkite jas iš grafiko.")})
+    if new_summed and not old_summed:
+        r = Roster.objects.filter(company=company, year=vf.year, month=vf.month, version__gte=1).first()
+        if not r or not shifts.filter(date__year=vf.year, date__month=vf.month).exists():
+            items.append({"level": "warn", "text": (
+                f"Nuo {vf} – suminė apskaita: darbuotojui reikės pamainų grafiko ({vf.year}-{vf.month:02d}, skiltis „Grafikai“). "
+                "Kol grafiko nėra, dienos skaičiuojamos pagal savaitės normą.")})
+
+    # įvykiai nuo pakeitimo datos: dienų skaičius pagal senas ir naujas sąlygas
+    for ev in AbsenceEvent.objects.filter(employee=contract.employee, end_date__gte=vf).exclude(status="cancelled").order_by("start_date"):
+        a, b = max(ev.start_date, vf), ev.end_date
+        old_week = _week_on(contract, a)
+        label = f"{_KIND_LT.get(ev.kind, ev.kind)} {ev.start_date}–{ev.end_date}"
+        if ev.kind in ("vacation", "vacation_prepaid"):
+            o = used_days([VacationEvent("vacation", a, b)], old_week)
+            n = used_days([VacationEvent("vacation", a, b)], new_week)
+            if o != n:
+                items.append({"level": "info", "text": f"{label}: nuo {a} – {o} d. d. → {n} d. d. (pasikeis atostogų likutis ir atostoginiai)."})
+        elif ev.kind == "sick":
+            if ev.start_date >= vf:
+                o = employer_sick_days(Event("sick", ev.start_date, ev.end_date), old_week,
+                                       getattr(old_terms, "workload", Decimal("1")))
+                n = employer_sick_days(Event("sick", ev.start_date, ev.end_date), new_week, fake.workload)
+                if o != n:
+                    items.append({"level": "info", "text": f"{label}: darbdavio apmokamos ligos dienos {o} → {n}."})
+        else:
+            o, n = work_days_between(a, b, old_week), work_days_between(a, b, new_week)
+            if o != n:
+                tail = " – skaičiuojama kaip darbas pagal naujas sąlygas" if ev.kind == "business_trip" else ""
+                items.append({"level": "info", "text": f"{label}: nuo {a} – {o} → {n} darbo d.{tail}."})
+
+    # sutarties dokumentas
+    doc = EmployeeDocument.objects.filter(contract=contract, kind="contract").order_by("-created_at").first()
+    if doc and doc.employee_signed and doc.employer_signed:
+        items.append({"level": "warn", "text": (
+            "Darbo sutartis jau pasirašyta – sąlygų pakeitimą reikia įforminti raštišku susitarimu ir prieš įsigaliojant "
+            "įteikti pranešimą apie pakeistas darbo sąlygas (DK 44, 45 str.).")})
+    elif doc:
+        items.append({"level": "info", "text": "Sutartis dar nepasirašyta – po pakeitimo spauskite „Atnaujinti iš kortelės“."})
+    return {"items": items}
+
+
+# ============================================================
 # Įvestis vienam darbuotojui
 # ============================================================
 
@@ -500,7 +768,8 @@ def build_employee_input(run, employee, settings):
         employed_from=employed_from, employed_to=employed_to,
         vdu_months=_vdu_months(employee, first), bonuses=_bonuses(employee, first),
         extra_lines=extra, deductions=deductions, advance_paid=advance, garnishments=garnishments,
-        npd_mode=employee.npd_mode, pension_accumulation=employee.pension_accumulation,
+        npd_mode=employee.npd_mode, npd_override=npd_override_of(run, employee.id),
+        pension_accumulation=employee.pension_accumulation,
         progressive_request=employee.progressive_gpm_request,
         fixed_term=contract.is_fixed_term, na_rate=settings.na_rate,
         pays_gar_ilg=settings.pays_gar_ilg, sick_pay_pct=settings.sick_pay_pct,
@@ -527,10 +796,60 @@ def build_employee_input(run, employee, settings):
 
 
 # ============================================================
+# NPD ranka konkrečiam mėnesiui
+# ============================================================
+
+def npd_override_of(run, employee_id):
+    """run.npd_overrides = {"<employee_id>": {"mode": "none" | "amount", "amount": "123.45"}} -> Decimal / None."""
+    o = (getattr(run, "npd_overrides", None) or {}).get(str(employee_id))
+    if not o:
+        return None
+    if o.get("mode") == "none":
+        return Decimal("0")
+    try:
+        return max(Decimal(str(o.get("amount") or "0")).quantize(Decimal("0.01")), Decimal("0"))
+    except (ArithmeticError, ValueError):
+        return None
+
+
+def set_npd_override(run, employee_id, mode, amount=None):
+    """mode: auto (pagal kortelę) / none (netaikyti šį mėn.) / amount (suma ranka). Po pakeitimo DU perskaičiuojamas."""
+    if run.status in CLOSED_STATUSES:
+        raise ValueError("Patvirtinto DU keisti negalima – pirmiausia atrakinkite")
+    if not run.results.filter(employee_id=employee_id).exists():
+        raise ValueError("Darbuotojas šio mėnesio skaičiavime nerastas")
+    data = dict(run.npd_overrides or {})
+    key = str(employee_id)
+    if mode == "auto":
+        data.pop(key, None)
+    elif mode == "none":
+        data[key] = {"mode": "none"}
+    elif mode == "amount":
+        try:
+            a = Decimal(str(amount).replace(",", ".")).quantize(Decimal("0.01"))
+        except (ArithmeticError, ValueError):
+            raise ValueError("Neteisinga NPD suma")
+        P = get_params(month_bounds(run.year, run.month)[0])
+        top = max(P.npd_max, P.npd_30_55, P.npd_0_25)
+        if a < 0 or a > top:
+            raise ValueError(f"NPD turi būti nuo 0 iki {top} €")
+        data[key] = {"mode": "amount", "amount": str(a)}
+    else:
+        raise ValueError("Neteisingas NPD režimas")
+    run.npd_overrides = data
+    run.save(update_fields=["npd_overrides", "updated_at"])
+    return recalculate_run(run)
+
+
+# ============================================================
 # Run
 # ============================================================
 
 def get_or_create_run(company, year, month, kind="regular"):
+    from .readiness import external_months
+    if kind == "regular" and (year, month) in external_months(company) and \
+            not PayrollRun.objects.filter(company=company, year=year, month=month, kind=kind).exists():
+        raise ValueError(f"{year}-{month:02d} atlyginimai skaičiuoti kitoje programoje (pertrauka tarp perėjimų)")
     run, _ = PayrollRun.objects.get_or_create(company=company, year=year, month=month, kind=kind,
                                               defaults={"status": "draft"})
     return run
@@ -598,6 +917,11 @@ def _recalculate_run(run):
         if inp.employed_to and contract.termination_date:
             res.warnings.append(f"Galutinis atsiskaitymas – iki {contract.termination_date} (DK 146 str.); vėliau tik jei "
                                 f"atleidžiant raštu susitarta (iki 1 VDU – per 10 d. d., likusi dalis – per 3 mėn.)")
+        if (emp.grindys_exempt_reason == "other_employer" and run.year >= 2027
+                and res.taxes.gross < P.mma * inp.insured_fraction):
+            # nuo 2027-01-01: kai pajamos visose darbovietėse < MMA, trūkstamas įmokas skaičiuoja ir sąskaitą siunčia Sodra
+            res.warnings.append("Dirba keliose darbovietėse, alga mažesnė už MMA – jei bendros pajamos visose darbovietėse "
+                                "mažesnės už MMA, trūkstamas įmokas apskaičiuos Sodra ir atsiųs sąskaitą (nuo 2027 m.)")
         manual = [e for e in inp.extra_lines if getattr(e, "db_id", None)]
         auto_lines = [l for l in res.lines if all(l is not e for e in manual)] + tax_lines(res.taxes)
         new = []
@@ -638,6 +962,7 @@ def _recalculate_run(run):
                 "segments": [{"from": str(l.date_from), "amount": str(l.amount), "hours": str(l.quantity)}
                              for l in res.lines if hasattr(l, "date_from")],
                 "expense_account": _expense_account(contract, settings),
+                "npd_auto": str(res.npd_auto), "npd_manual": inp.npd_override is not None,
             },
         )
         run_warnings.extend(f"{emp.full_name}: {w}" for w in res.warnings)
@@ -837,7 +1162,7 @@ def timesheet_for(company, year, month, with_meta=False):
         end = contract.effective_end
         daily_schedule = daily_extra = None
         planned = {}
-        if primary.summed:            # ROS-05: tas pats šaltinis kaip DU skaičiavime - paskelbtas grafikas
+        if any(sg.summed for sg in segments):   # ROS-05: tas pats šaltinis kaip DU skaičiavime - paskelbtas grafikas
             from .roster.bridge import daily_extra as _dx, daily_hours as _dh
             from .roster.services import published_shifts
             shifts = published_shifts(emp, first, last)
@@ -860,6 +1185,7 @@ def timesheet_for(company, year, month, with_meta=False):
             employed_to=end if end and end < last else None,
             events=_events(emp, first, last), overrides=overrides,
             daily_schedule=daily_schedule, daily_extra=daily_extra,
+            segments=segments,                   # sąlygos gali keistis vidury mėnesio - kiekviena diena pagal savo
         )
         terms = _latest_terms(contract, last)
         period = None
@@ -1071,7 +1397,7 @@ def sdup_for_run(run):
         contract = next((l.contract for l in lines if l.contract_id), None) or _active_contract(emp, first, last)
         terms = _latest_terms(contract, last) if contract else None
         week = terms_week(terms)
-        weekly = sum(week, Decimal("0")) * (terms.workload if terms else Decimal("1"))
+        weekly = terms_weekly_hours(terms, week)
         group = terms.position.group.code if terms and terms.position and terms.position.group else ""
         brutto = sum((l.sodra_amount or Decimal("0") for l in lines if l.pay_code.sdup_total), Decimal("0"))
         extra = sum((l.sodra_amount or Decimal("0") for l in lines if l.pay_code.sdup_extra), Decimal("0"))
@@ -1084,7 +1410,7 @@ def sdup_for_run(run):
                 t = _latest_terms(contract, date.fromisoformat(sg["from"]))
                 gc = t.position.group.code if t and t.position and t.position.group else ""
                 wk = terms_week(t)
-                weekly_by[gc] = sum(wk, Decimal("0")) * t.workload if t else Decimal("40")
+                weekly_by[gc] = terms_weekly_hours(t, wk) if t else Decimal("40")
                 segs.append((gc, Decimal(sg["amount"]), Decimal(sg["hours"])))
             salaries = split_by_groups(segs, group, brutto, extra, hours, weekly_by,
                                        contract.work_time_mode)
@@ -1445,15 +1771,17 @@ def _company_attr(company, *names):
     return ""
 
 
-def contract_doc_data(contract):
+def contract_doc_data(contract, on_date=None):
+    """Sutarties duomenys pagal sąlygas, galiojančias on_date (numatyta - darbo pradžia; susitarimui - pakeitimo data)."""
     from .contract_doc import ContractDocData
     emp = contract.employee
     company = emp.company
     st = _settings(company)
-    terms = _latest_terms(contract, contract.start_date)
+    on_date = on_date or contract.start_date
+    terms = _latest_terms(contract, on_date)
     week = terms_week(terms)
-    weekly = sum(week, Decimal("0")) * (terms.workload if terms else Decimal("1"))
-    ent = leave_entitlement(emp, contract, contract.start_date, week)
+    weekly = terms_weekly_hours(terms, week)
+    ent = leave_entitlement(emp, contract, on_date, week)
     workload = terms.workload if terms else Decimal("1")
     pay_once = bool(getattr(emp, "pay_once_a_month", False))          # kortelėje „Mokėti kartą per mėnesį“ (DK 139 str. 2 d.)
     if pay_once:
@@ -1494,13 +1822,23 @@ def contract_doc_data(contract):
         leave_parts=list(ent.parts),
         summed=summed,
         summed_months=int(contract.summed_period_months or getattr(st, "summed_period_months", None) or 3),
-        day_hours=[h * workload for h in week],
+        day_hours=[] if getattr(terms, "day_rules", None) and not summed else [h * workload for h in week],
+        day_rules_text=_day_rules_text(terms, summed),
         pay_once=pay_once,
         collective_agreement=_clean_text(getattr(st, "collective_agreement", "")),
-        pay_items=_contract_pay_items(emp, contract.start_date),
+        pay_items=_contract_pay_items(emp, on_date),
         training=_clean_text(getattr(st, "training_info", "")),
         social_protection=_clean_text(getattr(st, "social_protection_info", "")),
     )
+
+
+def _day_rules_text(terms, summed):
+    """Sutarčiai / pranešimui: „Kas mėnesį: pirmą pirmadienį 8 val. (sutapus su švente – ...)“."""
+    rules = getattr(terms, "day_rules", None)
+    if not rules or summed:
+        return ""
+    from .day_rules import label
+    return label(rules, full=True)
 
 
 def _clean_text(v):
@@ -1541,7 +1879,8 @@ def contract_warnings(contract):
     if contract.start_date and contract.start_date >= today:
         head = getattr(contract, "is_company_head", False)
         deadline = contract.start_date if head else prev_work_day(contract.start_date)
-        sent = PayrollDeclaration.objects.filter(form="1-SD", contract=contract, status__in=SUBMITTED).exists()
+        sent = PayrollDeclaration.objects.filter(form="1-SD", contract=contract, status__in=SUBMITTED,
+                                                 needs_signature=False).exists()   # nepasirašytas ruošinys - dar nepateiktas
         if not sent and deadline <= today:
             out.append(("1-SD vadovui teikiamas ne vėliau kaip prieš 1 darbo valandą iki darbo pradžios. " if head else
                         f"1-SD turėjo būti pateiktas ne vėliau kaip {deadline} (1 darbo diena iki darbo pradžios). " if deadline < today else
@@ -1613,6 +1952,50 @@ def mark_document_signed(doc):
             changed.append("status")
         if changed:
             c.save(update_fields=changed)
+
+
+# ============================================================
+# Susitarimas dėl darbo sutarties pakeitimo (DK 45 str.) + pranešimas apie pakeistas sąlygas (DK 44 str. 3 d.)
+# ============================================================
+
+def amendment_title(contract, valid_from):
+    return f"Susitarimas dėl darbo sutarties Nr. {contract.number or contract.id} pakeitimo (nuo {valid_from})"
+
+
+@transaction.atomic
+def generate_amendment_document(terms, user=None):
+    """
+    Sąlygų versijai (ne pirmajai) sukuria / atnaujina nepasirašytą susitarimą.
+    -> (dokumentas, pakeitimai [(sąlyga, buvo, bus)], įspėjimai). Klaida - ValueError.
+    """
+    from .contract_doc import amendment_changes, render_amendment_html
+    contract = terms.contract
+    prev = contract.terms.filter(valid_from__lt=terms.valid_from).order_by("-valid_from").first()
+    if prev is None:
+        raise ValueError("Tai pirmosios sutarties sąlygos – keičiama pati sutartis („Atnaujinti iš kortelės“), susitarimo nereikia")
+    old = contract_doc_data(contract, prev.valid_from)
+    new = contract_doc_data(contract, terms.valid_from)
+    changes = amendment_changes(old, new)
+    if not changes:
+        raise ValueError("Sutarties sąlygos nepasikeitė – susitarimo nereikia")
+    title = amendment_title(contract, terms.valid_from)
+    qs = EmployeeDocument.objects.filter(contract=contract, kind="amendment")
+    doc = (qs.filter(title=title, employee_signed=False, employer_signed=False)
+           .filter(Q(file="") | Q(file__isnull=True)).order_by("-created_at").first())
+    if doc is None:
+        if qs.filter(title=title).exists():
+            raise ValueError("Šis susitarimas jau pasirašytas – jei sąlygos vėl keičiasi, įveskite naujas sąlygas")
+        doc = EmployeeDocument(employee=contract.employee, contract=contract, kind="amendment", created_by=user)
+        doc.number = f"{contract.number or contract.id}-{qs.count() + 1}"
+    sign_date = date.today()
+    doc.title = title
+    doc.html = render_amendment_html(old, new, changes, number=doc.number, sign_date=sign_date, valid_from=terms.valid_from)
+    doc.save()
+    warnings = []
+    if terms.valid_from < sign_date:
+        warnings.append(f"Pakeitimai įsigaliojo {terms.valid_from}, o susitarimas sudaromas {sign_date} – sąlygas keisti "
+                        "atgaline data galima tik abiem šalims sutikus; pranešimą DK 44 str. reikia įteikti iki pakeitimo.")
+    return doc, changes, warnings
 
 
 # ============================================================
@@ -2071,6 +2454,66 @@ def payslip_data(run, employee):
         worked_days=int(snap.get("worked_days", 0)), worked_hours=Decimal(str(snap.get("worked_hours", "0"))),
         employer=res.employer_vsd + res.gar + res.ilg + res.grindys_vsd + res.grindys_psd,
     )
+
+
+def _file_slug(text):
+    import unicodedata
+    t = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode()
+    return re.sub(r"[^A-Za-z0-9]+", "_", t).strip("_") or "darbuotojas"
+
+
+def payslip_results(run, employee_ids=None):
+    qs = run.results.select_related("employee", "employee__account").order_by("employee__last_name", "employee__first_name")
+    if employee_ids:
+        qs = qs.filter(employee_id__in=[int(x) for x in employee_ids])
+    return list(qs)
+
+
+def payslips_pdf(run, employee_ids=None):
+    """Vieno, pažymėtų arba visų darbuotojų algalapiai viename PDF -> (bytes, failo_vardas)."""
+    from .payslips import render_payslips_pdf
+    results = payslip_results(run, employee_ids)
+    items = [d for d in (payslip_data(run, r.employee) for r in results) if d]
+    if not items:
+        raise ValueError("Nėra apskaičiuotų atlyginimų")
+    ym = f"{run.year}-{run.month:02d}"
+    name = (f"Algalapis_{_file_slug(results[0].employee.full_name)}_{ym}.pdf" if len(items) == 1
+            else f"Algalapiai_{ym}.pdf")
+    return render_payslips_pdf(items, draft=run.status not in CLOSED_STATUSES), name
+
+
+def send_payslips(run, employee_ids):
+    """Algalapiai el. paštu (kiekvienam - jo PDF). Tik patvirtintas DU. -> {sent, failed:[{id, name, reason}]}"""
+    from .payslips import render_payslips_pdf
+    from .savitarna_emails import send_payslip_pdf
+    if run.status not in CLOSED_STATUSES:
+        raise ValueError("Algalapius siųsti galima tik patvirtinus DU")
+    if not employee_ids:
+        raise ValueError("Pažymėkite darbuotojus")
+    company = _company_name(run.company)
+    ym = f"{run.year}-{run.month:02d}"
+    sent, failed = 0, []
+    for res in payslip_results(run, employee_ids):
+        e = res.employee
+        fail = lambda reason: failed.append({"id": e.id, "name": e.full_name, "reason": reason})  # noqa: E731
+        if not (e.email or "").strip():
+            fail("Nėra el. pašto")
+            continue
+        d = payslip_data(run, e)
+        if d is None:
+            fail("Nėra apskaičiuoto atlyginimo")
+            continue
+        pdf = render_payslips_pdf([d])
+        if send_payslip_pdf(e, run.year, run.month, pdf, f"Algalapis_{_file_slug(e.full_name)}_{ym}.pdf",
+                            company_name=company):
+            res.payslip_sent_at = timezone.now()
+            res.payslip_sent_to = e.email.strip()[:254]
+            res.save(update_fields=["payslip_sent_at", "payslip_sent_to"])
+            sent += 1
+        else:
+            fail("Laiško išsiųsti nepavyko")
+    logger.info("Algalapiai el. paštu: run=%s, išsiųsta %s, nepavyko %s", run.id, sent, len(failed))
+    return {"sent": sent, "failed": failed}
 
 
 def pay_info_answer(employee, months=12):
@@ -2808,11 +3251,30 @@ def sdup_overview_item(company, year, month):
     return item
 
 
+def _existing_declaration(company, form, year, month, contract, absence_event, variant):
+    """Ta pati jau sukurta deklaracija (jei yra) - patikrai prieš ruošiant iš naujo."""
+    qs = PayrollDeclaration.objects.filter(company=company, form=form)
+    if form in ("1-SD", "2-SD"):
+        return qs.filter(contract=contract).first() if contract is not None else None
+    if form in ("9-SD", "12-SD", "NP-SD2"):
+        if absence_event is None:
+            return None
+        ev = npsd2_episode(absence_event)[0] if form == "NP-SD2" else absence_event
+        return qs.filter(absence_event=ev, variant=variant or "").first()
+    if form == "GPM312":
+        return qs.filter(year=year, month__isnull=True).first()
+    return qs.filter(year=year, month=month, contract__isnull=True).first()
+
+
 def generate_declaration(company, form, year=None, month=None, contract=None, manual=None,
                          absence_event=None, variant=""):
     """Netikėta klaida -> būsena „Yra klaidų“ + Telegram pranešimas administratoriui."""
+    from .declarations.direct import assert_can_regenerate, clear_external
+    # išsiųstos ir dar neapdorotos (Sodra EDAS / VMI EDS) deklaracijos ruošti iš naujo negalima - būtų dublikatas
+    assert_can_regenerate(_existing_declaration(company, form, year, month, contract, absence_event, variant))
     try:
-        return _generate_declaration(company, form, year, month, contract, manual, absence_event, variant)
+        return clear_external(_generate_declaration(company, form, year, month, contract, manual, absence_event, variant),
+                              keep_unknown=True)
     except ValueError:
         raise
     except Exception as e:  # noqa: BLE001
@@ -2846,9 +3308,12 @@ GPM312_ZERO_RATE = {"05", "07", "08", "73", "74"}
 DU_DECL_FORMS = {"SAM", "GPM313", "GPM312", "SDUP", "1-SD", "2-SD", "9-SD", "12-SD", "NP-SD2"}
 
 def _before_du_start(company, year, month):
-    from .readiness import payroll_start
+    """Mėnuo skaičiuotas kitoje programoje: iki DU pradžios arba pertraukoje tarp perėjimų."""
+    from .readiness import external_months, payroll_start
     s = payroll_start(company)
-    return bool(s and year and month and (year, month) < (s.year, s.month))
+    if s and year and month and (year, month) < (s.year, s.month):
+        return True
+    return bool(year and month and (year, month) in external_months(company))
 
 
 def gpm312_deadline(year):
@@ -3003,13 +3468,13 @@ def declarations_overview(company, year, month):
         items.append({"form": "GPM312", "authority": "VMI", "title": f"GPM312 už {year - 1} m. (metinė)",
                       "year": year - 1, "deadline": gpm312_deadline(year - 1)})
     for it in items:
-        d = existing.get((it["form"], it.get("contract")))
-        it["declaration"] = None if d is None else {
-            "id": d.id, "status": d.status, "status_label": d.get_status_display(), "errors": d.errors,
-            "manual_values": d.manual_values, "updated_at": d.updated_at, "submitted_at": d.submitted_at,
-            "external_status": d.external_status, "external_message": d.external_message,
-        }
+        it["declaration"] = _decl_json(existing.get((it["form"], it.get("contract"))))
     out = items + ([sdup_item] if sdup_item else []) + absence_items
+    from .declarations.direct import service_of, services_ready
+    ready = services_ready(company)
+    for it in out:                    # tiesioginis teikimas: kuriai paslaugai forma teikiama ir ar ji prijungta
+        it["service"] = service_of(it["form"])
+        it["service_ready"] = bool(it["service"] and ready[it["service"]])
     from .readiness import payroll_start
     start = payroll_start(company)
     if start is None or not Employee.objects.filter(company=company).exists():
@@ -3031,10 +3496,14 @@ ABSENCE_TITLE = {"unpaid": "nemokamos atostogos", "truancy": "pravaikšta", "sus
 
 
 def _decl_json(d):
-    return None if d is None else {
+    if d is None:
+        return None
+    from .declarations.direct import state_json
+    return {
         "id": d.id, "status": d.status, "status_label": d.get_status_display(), "errors": d.errors,
         "manual_values": d.manual_values, "updated_at": d.updated_at, "submitted_at": d.submitted_at,
         "external_status": d.external_status, "external_message": d.external_message,
+        **state_json(d),              # service, sent_via_api, needs_signature, send_unknown, last_checked_at
     }
 
 
@@ -3088,7 +3557,7 @@ def declarations_due_reminders():
 
 
 # ============================================================
-# Tiesioginis teikimas: VMI EDS (GPM313)
+# Tiesioginis teikimas: Sodra EDAS ir VMI EDS (visa logika - declarations/direct.py)
 # ============================================================
 
 def _vmi_credentials(company):
@@ -3100,57 +3569,16 @@ def _vmi_credentials(company):
     return user, pw
 
 
-def submit_declaration(decl):
-    """GPM313 -> VMI EDS. Failas lieka nepatvirtintas, kol jo nepatvirtina EDS portale."""
-    import requests
-    from .declarations.vmi_ws import VmiError, submit_file
-    if decl.form != "GPM313":
-        raise ValueError("Šios formos tiesioginis teikimas dar neįjungtas - atsisiųskite .ffdata")
-    if decl.status != "ready" or not decl.content:
-        raise ValueError("Pirmiausia paruoškite deklaraciją be klaidų")
-    user, pw = _vmi_credentials(decl.company)
-    code = _company_attr(decl.company, "company_code", "code")
-    try:
-        file_id, msg = submit_file(decl.content.encode("utf-8"), f"GPM313_{decl.year}-{decl.month:02d}.ffdata",
-                                   user, pw, code, f"DokSkenas GPM313 {decl.year}-{decl.month:02d}")
-    except VmiError as e:
-        hint = " Patikrinkite VMI prisijungimą DU nustatymuose." if e.is_auth else ""
-        raise ValueError(f"VMI: {e.message or e.code}.{hint}")
-    except requests.RequestException:
-        raise ValueError("VMI paslauga šiuo metu nepasiekiama - pabandykite vėliau")
-    decl.external_id = file_id
-    decl.status = "submitted"
-    decl.submitted_at = timezone.now()
-    decl.external_status = "Laukia patvirtinimo EDS"
-    decl.external_message = msg
-    decl.save(update_fields=["external_id", "status", "submitted_at", "external_status", "external_message", "updated_at"])
-    return decl
+def submit_declaration(decl, force=False):
+    """Išsiųsti: Sodra - nepasirašytas ruošinys EDAS, VMI - nepatvirtintas failas EDS. Klaida -> ValueError."""
+    from .declarations import direct
+    return direct.submit(decl, force=force)
 
 
-def check_declaration_state(decl):
-    """VMI būsena -> deklaracija. Atmesta -> Telegram (gal mūsų failo klaida)."""
-    from .declarations.vmi_ws import DECL_ACCEPTED, DECL_REJECTED, check_file_state
-    from .notify import notify_admin
-    if decl.form != "GPM313" or not decl.external_id:
-        return decl
-    user, pw = _vmi_credentials(decl.company)
-    s = check_file_state(decl.external_id, user, pw)
-    decl.external_status = s.decl_state_name or s.file_state_name
-    decl.last_checked_at = timezone.now()
-    if s.decl_state in DECL_ACCEPTED:
-        decl.status = "accepted"
-        if s.decl_state == 22:
-            decl.errors = list(decl.errors or []) + ["VMI: priimta su klaidomis - patikrinkite EDS"]
-    elif s.decl_state in DECL_REJECTED:
-        decl.status = "rejected"
-        decl.errors = list(decl.errors or []) + [f"VMI: {s.decl_state_name}"]
-        notify_admin(f"⚠ DokSkenas: GPM313 {decl.year}-{decl.month:02d} - VMI būsena „{s.decl_state_name}“\n"
-                     f"Įmonė: {decl.company} (id {decl.company_id}), deklaracija {decl.id}")
-    elif s.file_state in (30, 40):
-        decl.status = "error"
-        decl.errors = ["Failas nebuvo patvirtintas EDS laiku. Paruoškite ir pateikite iš naujo."]
-    decl.save(update_fields=["external_status", "last_checked_at", "status", "errors", "updated_at"])
-    return decl
+def check_declaration_state(decl, manual=False):
+    """Sodros / VMI būsena -> deklaracija. Atmesta -> Telegram (gal mūsų failo klaida)."""
+    from .declarations import direct
+    return direct.check(decl, manual=manual)
 
 
 # --- DAS: grupių ribos, patikros ir dokumentas (perrašo ankstesnes tų pačių pavadinimų funkcijas) ---

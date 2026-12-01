@@ -25,6 +25,7 @@ import dayjs from "dayjs";
 import "dayjs/locale/lt";
 
 import { apiError, payrollApi } from "../api/payroll";
+import { MonthDaysDialog, isMonthly, rulesLabel } from "./payroll/MonthDaysEditor"; // ⚠ pataisyk kelią, jei MonthDaysEditor kitur
 
 const STEPS = ["Ataskaitos", "Darbuotojai", "Patvirtinimas"];
 const SHOW_ACCOUNTING = false;                       // DK įrašai perėjimui - kai bus pilna apskaita
@@ -47,8 +48,8 @@ const HELP = {
   salary: "Pareiginė alga pagal darbo sutartį už mėnesį (bruto, be premijų). Valandiniam apmokėjimui – įkainis už valandą. Pasiūlyta pagal Sodrą – patikrinkite.",
   sickFrom: "Kada prasidėjo nedarbingumas. Darbdavys moka už 2 pirmąsias ligos dienas, toliau – Sodra. Jei kuri iš jų patenka į DU pradžią, DokSkenas ją apmokės automatiškai.",
   sickPaid: "Ligos išmoka iš darbdavio lėšų už dienas iki DU pradžios, kurią išmokėjo sena programa. Reikalinga NP-SD2 pranešimui Sodrai (jei jo dar nepateikė sena programa).",
-  week: "Kuriomis dienomis ir kiek valandų dirba. Numatytoji – Pr–Pn po lygiai pagal normą. Norma = dienų valandų suma.",
-  regime: "Standartinė – kiekvieną darbo dieną tiek pat valandų. Suminė – dirbama pagal grafikus, valandos sumuojamos per apskaitinį laikotarpį.",
+  week: "Kuriomis dienomis ir kiek valandų dirba. Numatytoji – Pr–Pn po lygiai pagal normą. Norma = dienų valandų suma. Jei dirba ne kas savaitę (pvz. 1-ą mėnesio pirmadienį) – pasirinkite „Tam tikromis mėnesio dienomis“.",
+  regime: "Kas savaitę – tomis pačiomis savaitės dienomis (standartinė apskaita). Mėnesio dienomis – pvz. kiekvieno mėnesio 1-ą pirmadienį (standartinė). Pamainomis – pagal grafikus, valandos sumuojamos per apskaitinį laikotarpį (suminė).",
   leaveDays: "Įstatymo minimumas – 20 darbo dienų (6 d. savaitei – 24). Pakeiskite tik jei sutartyje daugiau. Papildomos dienos už vaikus, neįgalumą ar stažą pridedamos automatiškai.",
   gpmYtd: "Išskaičiuotas GPM už šių metų mėnesius iki perėjimo – iš senos programos. Reikia metinei GPM312: iš GPM313 matome tik visos įmonės sumą, o darbuotojams NPD taikomas skirtingai.",
   transition: "Kur darbuotojas yra pirmą DU dieną DokSkene. Jei atostogose ar serga – nurodykite iki kada, kad nebūtų apmokėta dar kartą.",
@@ -109,7 +110,9 @@ function reportRows(data) {
     { code: "S50", name: "S50 – SD įmokos", src: "Sodra · XML", why: "Atlyginimai, VDU, metų sumos", period,
       ...months(income, ["S50", "SAM"]), files: forms("S50", "SAM") },
     { code: "S31", name: "S31 – apdraustųjų laikotarpiai", src: "Sodra · XML", why: "Priėmimo ir atleidimo datos", period,
-      ...(forms("S31", "1SD").length ? { state: "ok", text: "Įkelta" } : { state: "missing", text: "Neįkelta" }), files: forms("S31", "1SD") },
+      ...(forms("S31", "1SD").length ? { state: "ok", text: "Įkelta" }
+        : s.checklist?.s31_needed === false ? { state: "notneeded", text: "Nereikia – visi darbuotojai yra S29" }
+          : { state: "missing", text: "Neįkelta" }), files: forms("S31", "1SD") },
     { code: "GPM313", name: "GPM313 – mėnesio deklaracijos", src: "VMI EDS · FFDATA", why: "Išmokėtos sumos ir GPM",
       period: `Kiekvienas ${year} m. mėnuo iki DU pradžios`, ...months(gpm, ["GPM313"]), files: forms("GPM313") },
     { code: "S4S5", name: "S4, S5 – vaiko priežiūra, nemokamos atostogos", src: "Sodra · XML", why: "Tik jei tokių laikotarpių buvo",
@@ -283,9 +286,9 @@ function Num({ value, onSave, disabled, width = 90, error, suffix, placeholder }
   );
 }
 
-function DateField({ value, onChange, disabled, error, month = false, width = 160, label }) {
+function DateField({ value, onChange, disabled, error, month = false, width = 160, label, minDate }) {
   return (
-    <DatePicker label={label} value={value ? dayjs(value) : null} disabled={disabled}
+    <DatePicker label={label} value={value ? dayjs(value) : null} disabled={disabled} minDate={minDate ? dayjs(minDate) : undefined}
       views={month ? ["year", "month"] : ["year", "month", "day"]} format={month ? "YYYY-MM" : "YYYY-MM-DD"}
       onChange={(d) => d && d.isValid() && onChange(month ? d.startOf("month").format("YYYY-MM-DD") : d.format("YYYY-MM-DD"))}
       slotProps={{ textField: { size: "small", error, sx: { width } }, popper: { disablePortal: false } }} />
@@ -580,65 +583,80 @@ function vduHelp(v, hourly) {
   return `Vidutinis darbo užmokestis už ${v.from} – ${v.to}${v.short ? " (dirba trumpiau nei 3 mėn. – už dirbtą laiką)" : " (3 paskutiniai mėnesiai iki DU pradžios DokSkene)"}, `
     + `${hourly ? "už valandą" : "už dieną"}. Pagal jį pirmus mėnesius DokSkene skaičiuosime atostogines, ligos išmoką už 2 dienas, mamadienius. `
     + "Apskaičiuojame patys iš Sodros duomenų: pajamos (S50) / darbo dienos pagal grafiką, neįskaitant ligos (S15) ir nebuvimų (S4). "
-    + "Sodra nemato premijų, atostoginių ir nemokamų atostogų – jei jų buvo, įveskite VDU iš senos programos "
-    + "(Site.pro / B1: DU → DU spausdinimai → Mėnesinė atostogų kaupinių pažyma).";
+    + "Sodra nemato premijų, atostoginių, nemokamų atostogų ir faktiškai dirbtų valandų – jei mėnesių sumos svyruoja, "
+    + "įveskite VDU iš senos programos arba kiekvieno mėnesio uždarbį ir dirbtą laiką.";
 }
 
-const vduCheck = (p) => !p.vdu_override && p.vdu_auto?.status === "check";
+// VDU reikia patikrinti (neblokuoja): yra neaiškių mėnesių arba reikia faktiškai dirbtų valandų
+const vduCheck = (p) => !!p.vdu_auto?.check;
 
-// VDU iš Sodros duomenų: reikšmė, įspėjimai, skaičiavimas pagal mėnesius
-function VduAuto({ p, locked, set, unit }) {
-  const [open, setOpen] = useState(false);
+// VDU pagal mėnesius: kiekvieno iš 3 mėn. VDU (€/d. arba €/val.) - iš Sodros arba įvestas iš senos programos.
+// Neaiškūs mėnesiai pažymimi - patikrinti rekomenduojama, bet perėjimo neblokuoja.
+function VduBlock({ p, locked, set }) {
   const a = p.vdu_auto;
-  if (!a || !a.value) return null;
-  const manual = p.vdu_override !== null && p.vdu_override !== undefined && p.vdu_override !== "";
-  const check = !manual && a.status === "check";
+  if (!a) return null;
+  const empUnit = a.unit === "hour" ? "€/val." : "€/d.";
+  const edits = p.vdu_months || {};
+  const ymLabel = (ym) => `${ym.slice(0, 4)} ${MONTHS_NOM[Number(ym.slice(5, 7)) - 1]}`;
+  const saveMonth = (ym, patch) => {
+    const next = { ...edits };
+    const row = { ...(next[ym] || {}), ...patch };
+    Object.keys(row).forEach((k) => (row[k] === "" || row[k] === null || row[k] === false) && delete row[k]);
+    if (Object.keys(row).length) next[ym] = row; else delete next[ym];
+    set({ vdu_months: next });
+  };
+  const hl = { bgcolor: "#FFFAEB" };
   return (
-    <Box sx={{ mt: 1, p: 1.25, borderRadius: 2, border: "1px solid", fontSize: 12.5,
-      borderColor: manual ? "#EAECF0" : check ? "#FEDF89" : "#ABEFC6", bgcolor: manual ? "#F9FAFB" : check ? "#FFFAEB" : "#F6FEF9" }}>
-      <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
-        {manual ? <Typography sx={{ fontSize: 12.5, color: "text.secondary" }}>
-          Įvesta ranka. Pagal Sodros duomenis būtų <b>{toComma(a.value)} {unit}</b>
-          {!locked && <> · <Box component="span" onClick={() => set({ vdu_override: "" })}
-            sx={{ color: "primary.main", cursor: "pointer", textDecoration: "underline" }}>naudoti apskaičiuotą</Box></>}
-        </Typography> : <>
-          {check ? <WarningAmberOutlinedIcon sx={{ fontSize: 17, color: "#B54708" }} /> : <CheckCircleIcon sx={{ fontSize: 17, color: "#079455" }} />}
-          <Typography sx={{ fontSize: 12.5 }}>
-            Apskaičiuota iš Sodros duomenų: <b>{toComma(a.value)} {unit}</b>
-            {check ? " – patikrinkite" : " – atrodo tikslu, įvesti nereikia"}
-          </Typography>
-        </>}
-        {a.months?.length > 0 && <Box component="span" onClick={() => setOpen(!open)}
-          sx={{ ml: "auto", color: "primary.main", cursor: "pointer", fontSize: 12, whiteSpace: "nowrap" }}>
-          {open ? "slėpti skaičiavimą" : "kaip apskaičiuota"}</Box>}
+    <Box sx={{ mt: 0.5 }}>
+      {a.legacy && (
+        <Alert severity="info" sx={{ mb: 1, py: 0, "& .MuiAlert-message": { fontSize: 12.5 } }}>
+          Įvesta Excel šablone: {toComma(a.legacy)} {empUnit}.{" "}
+          {!locked && <Box component="span" onClick={() => set({ vdu_override: "" })}
+            sx={{ color: "primary.main", cursor: "pointer", textDecoration: "underline" }}>Naudoti VDU pagal mėnesius</Box>}
+        </Alert>
+      )}
+      <Box sx={{ border: "1px solid #EAECF0", borderRadius: 2, overflow: "hidden" }}>
+        {a.rows.map((x, i) => {
+          const e = edits[x.ym] || {};
+          return (
+            <Box key={x.ym} sx={{ px: 1.5, py: 1, borderTop: i ? "1px solid #EAECF0" : 0, ...(x.flag ? hl : {}) }}>
+              <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, flexWrap: "wrap" }}>
+                <Typography sx={{ fontSize: 13, fontWeight: 600, width: 120 }}>{ymLabel(x.ym)}</Typography>
+                {locked ? <Typography sx={{ fontSize: 13 }}>{x.rate ? `${toComma(x.rate)} ${empUnit}` : "–"}</Typography>
+                  : <Num value={e.rate ?? ""} width={140} suffix={empUnit} placeholder={x.sodra_rate ? toComma(x.sodra_rate) : "įveskite"}
+                      onSave={(v) => saveMonth(x.ym, { rate: v })} />}
+                <Typography sx={{ fontSize: 11.5, color: "text.secondary" }}>
+                  {x.sodra_rate ? `Sodra: ${toComma(x.sodra_rate)} ${empUnit}` : "Sodroje nėra"}
+                  {x.excluded > 0 && ` · be ${x.excluded} d. ligos / nebuvimo`}
+                </Typography>
+              </Box>
+              {x.flag && <Typography sx={{ fontSize: 12, color: "#B54708", mt: 0.5 }}>⚠ {x.flag}</Typography>}
+              {!locked && x.flag && (
+                <Box component="span" onClick={() => saveMonth(x.ym, { ok: true })}
+                  sx={{ fontSize: 12, color: "primary.main", cursor: "pointer", textDecoration: "underline" }}>Patikrinau, tinka</Box>
+              )}
+              {x.ok && !x.flag && !x.edited && <Typography sx={{ fontSize: 12, color: "#067647", mt: 0.25 }}>✓ Patikrinta
+                {!locked && <Box component="span" onClick={() => saveMonth(x.ym, { ok: false })}
+                  sx={{ color: "primary.main", cursor: "pointer", ml: 1 }}>atšaukti</Box>}</Typography>}
+            </Box>
+          );
+        })}
       </Box>
-      {!manual && a.flags?.map((f) => <Typography key={f} sx={{ fontSize: 12, color: "#B54708", mt: 0.5 }}>• {f}</Typography>)}
+      <Typography sx={{ fontSize: 13.5, mt: 1.25 }}>
+        VDU 3 mėn.: <b>{a.effective ? `${toComma(a.effective)} ${empUnit}` : "–"}</b>
+        {a.check
+          ? <Box component="span" sx={{ color: "#B54708", ml: 1, fontSize: 12.5 }}>· patikrinkite pažymėtus mėnesius (neprivaloma)</Box>
+          : <Box component="span" sx={{ color: "#067647", ml: 1, fontSize: 12.5 }}>· ✓ atrodo tikslu</Box>}
+      </Typography>
+      {a.reasons?.map((f) => <Typography key={f} sx={{ fontSize: 12, color: "#B54708", mt: 0.5 }}>• {f}</Typography>)}
       {a.notes?.map((f) => <Typography key={f} sx={{ fontSize: 12, color: "text.secondary", mt: 0.5 }}>• {f}</Typography>)}
-      <Collapse in={open}>
-        <Table size="small" sx={{ mt: 1, "& td, & th": { fontSize: 12, py: 0.4, px: 1 } }}>
-          <TableHead><TableRow>
-            <TableCell>Mėnuo</TableCell><TableCell align="right">Pajamos (S50)</TableCell>
-            <TableCell align="right">Darbo {a.unit === "hour" ? "val." : "d."}</TableCell>
-            <TableCell align="right">Neįskaičiuota d.</TableCell><TableCell align="right">VDU</TableCell>
-          </TableRow></TableHead>
-          <TableBody>
-            {a.months.map((x) => (
-              <TableRow key={x.ym}>
-                <TableCell>{x.ym}</TableCell>
-                <TableCell align="right">{x.income !== null ? `${toComma(x.income)} €` : "–"}</TableCell>
-                <TableCell align="right">{toComma(x.units)}</TableCell>
-                <TableCell align="right">{x.excluded || "–"}</TableCell>
-                <TableCell align="right">{x.rate !== null ? `${toComma(x.rate)} €` : "–"}</TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      </Collapse>
     </Box>
   );
 }
 
-function WeekEditor({ p, locked, set }) {
+function WeekEditor({ p, locked, set, startDate }) {
+  const [open, setOpen] = useState(false);
+  const monthly = isMonthly(p.day_rules);
   const w = weekOf(p);
   const save = (i, v) => {
     const next = w.map((h, j) => (j === i ? Number(v || 0) : h));
@@ -646,17 +664,49 @@ function WeekEditor({ p, locked, set }) {
   };
   return (
     <Box sx={{ mt: 2 }}>
-      <FL label="Darbo dienos ir valandos" help={HELP.week} note={`${weekLabel(w)} · iš viso ${num2(w.reduce((a, b) => a + b, 0))} val. per savaitę`}>
-        <Box sx={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: 1, maxWidth: 520 }}>
-          {WEEK_DAYS.map((d, i) => (
-            <Box key={d}>
-              <Typography sx={{ fontSize: 11.5, color: i > 4 ? "error.main" : "text.secondary", textAlign: "center", mb: 0.25 }}>{d}</Typography>
-              <Num value={w[i] ? String(w[i]) : ""} width="100%" disabled={locked} onSave={(v) => save(i, v)} />
-            </Box>
-          ))}
-        </Box>
+      <FL label="Darbo dienos ir valandos" help={HELP.week}
+        note={monthly ? `${num2(p.weekly_hours)} val. per savaitę (mėnesio valandos × 12 / 52)`
+          : `${weekLabel(w)} · iš viso ${num2(w.reduce((a, b) => a + b, 0))} val. per savaitę`}>
+        {monthly ? (
+          <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, flexWrap: "wrap" }}>
+            <Typography sx={{ fontSize: 13.5 }}>{rulesLabel(p.day_rules)}</Typography>
+            {!locked && <Button size="small" onClick={() => setOpen(true)} sx={{ textTransform: "none" }}>Keisti dienas</Button>}
+          </Box>
+        ) : (
+          <Box sx={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: 1, maxWidth: 520 }}>
+            {WEEK_DAYS.map((d, i) => (
+              <Box key={d}>
+                <Typography sx={{ fontSize: 11.5, color: i > 4 ? "error.main" : "text.secondary", textAlign: "center", mb: 0.25 }}>{d}</Typography>
+                <Num value={w[i] ? String(w[i]) : ""} width="100%" disabled={locked} onSave={(v) => save(i, v)} />
+              </Box>
+            ))}
+          </Box>
+        )}
       </FL>
+      <MonthDaysDialog open={open} value={p.day_rules} startDate={startDate} onClose={() => setOpen(false)}
+        onSave={(cfg) => { setOpen(false); set({ day_rules: cfg }); }} />
     </Box>
+  );
+}
+
+// „Kaip dirba?“: kas savaitę / tam tikromis mėnesio dienomis (standartinė) / pamainomis (suminė)
+function WorkModeSeg({ p, locked, set, startDate }) {
+  const [open, setOpen] = useState(false);
+  const summed = p.work_time_mode === "02";
+  const mode = summed ? "summed" : isMonthly(p.day_rules) ? "monthly" : "week";
+  const pick = (v) => {
+    if (v === mode) return;
+    if (v === "monthly") return setOpen(true);
+    if (v === "summed") return set({ work_time_mode: "02" });
+    return set({ ...(summed ? { work_time_mode: "01" } : {}), ...(isMonthly(p.day_rules) ? { day_rules: null } : {}) });
+  };
+  return (
+    <>
+      <Seg value={mode} disabled={locked} onChange={pick}
+        options={[["week", "Kas savaitę"], ["monthly", "Mėnesio dienomis"], ["summed", "Pamainomis (suminė)"]]} />
+      <MonthDaysDialog open={open} value={p.day_rules} startDate={startDate} onClose={() => setOpen(false)}
+        onSave={(cfg) => { setOpen(false); set({ day_rules: cfg, ...(summed ? { work_time_mode: "01" } : {}) }); }} />
+    </>
   );
 }
 
@@ -675,7 +725,6 @@ function PersonDialog({ p, data, locked, onPerson, onClose, onNext, onKids }) {
   const vdu = vduPeriod(p, data);
   const rec = vduCheck(p) ? <Chip size="small" label="patikrinkite" sx={{ height: 20, fontSize: 11, fontWeight: 600, bgcolor: "#FFFAEB", color: "#B54708" }} />
     : !vdu && data.summary?.gpm_split_estimated ? <Chip size="small" label="nebūtina" sx={{ height: 20, fontSize: 11, fontWeight: 600, bgcolor: "#F2F4F7", color: "#475467" }} /> : null;
-  const vduUnit = summed || hourly ? "€/val." : "€/d.";
   return (
     <Dialog open onClose={onClose} fullWidth maxWidth="md" disableScrollLock PaperProps={{ sx: { borderRadius: 3 } }}>
       <Box sx={{ px: 3, pt: 2.5, pb: 2, borderBottom: "1px solid", borderColor: "divider", display: "flex", gap: 2, alignItems: "flex-start" }}>
@@ -724,20 +773,19 @@ function PersonDialog({ p, data, locked, onPerson, onClose, onNext, onKids }) {
               note={warn ? <Box component="span" sx={{ color: "warning.dark" }}>⚠ Pagal Sodrą – patikrinkite: {warn}</Box> : null}>
               <Num value={p.base_amount} width="100%" disabled={locked} error={!(Number(p.base_amount) > 0)} suffix="€"
                 onSave={(v) => set({ base_amount: v })} /></FL>
-            <FL label="Norma, val. per sav." req help={HELP.norm}><Num value={p.weekly_hours} width="100%" disabled={locked}
+            <FL label="Norma, val. per sav." req help={HELP.norm}><Num value={p.weekly_hours} width="100%" disabled={locked || (!summed && isMonthly(p.day_rules))}
               error={!(Number(p.weekly_hours) > 0)} onSave={(v) => set({ weekly_hours: v })} /></FL>
           </Box>
           <Box sx={{ ...grid2, mt: 2 }}>
-            <FL label="Darbo laiko apskaita" req help={HELP.regime}
+            <FL label="Kaip dirba?" req help={HELP.regime}
               note={!summed && data.summary?.summed_hint?.[p.person_code]
                 ? <Box component="span" sx={{ color: "warning.dark" }}>Galbūt suminė: {data.summary.summed_hint[p.person_code]}. Patikrinkite darbo sutartyje</Box>
                 : null}>
-              <Seg value={summed ? "summed" : "standard"} disabled={locked}
-              options={[["standard", "Standartinė"], ["summed", "Suminė"]]} onChange={(v) => set({ work_time_mode: v === "summed" ? "02" : "01" })} /></FL>
+              <WorkModeSeg p={p} locked={locked} set={set} startDate={data.du_start} /></FL>
             {!summed && <FL label="Darbo laiko režimas (SDUP)" help={HELP.mode}><Sel value={p.work_time_mode || "01"} options={SDUP_MODES}
               width="100%" disabled={locked} onChange={(v) => set({ work_time_mode: v })} /></FL>}
           </Box>
-          {!summed && <WeekEditor p={p} locked={locked} set={set} />}
+          {!summed && <WeekEditor p={p} locked={locked} set={set} startDate={data.du_start} />}
           {summed && (
             <Box sx={{ mt: 2, p: 2, borderRadius: 2, bgcolor: "#F5F8FF", border: "1px solid #D1E0FF" }}>
               <Box sx={grid2}>
@@ -779,12 +827,8 @@ function PersonDialog({ p, data, locked, onPerson, onClose, onNext, onKids }) {
         {(vdu || data.summary?.gpm_split_estimated) && (
           <Block title={vdu && data.summary?.gpm_split_estimated ? "VDU ir GPM" : vdu ? "VDU" : "GPM"} chip={rec}>
             <Box sx={grid2}>
-              {vdu && <FL label={`VDU ${vdu.label}, € per ${summed || hourly ? "valandą" : "dieną"}`}
-                help={vduHelp(vdu, summed || hourly)} sx={{ gridColumn: "1 / -1" }}>
-                <Num value={p.vdu_override} width={200} disabled={locked} suffix={vduUnit}
-                  placeholder={p.vdu_auto?.value ? toComma(p.vdu_auto.value) : ""}
-                  onSave={(v) => set({ vdu_override: v })} />
-                <VduAuto p={p} locked={locked} set={set} unit={vduUnit} /></FL>}
+              {vdu && <FL label={`VDU ${vdu.label}`} help={vduHelp(vdu, summed || hourly)} sx={{ gridColumn: "1 / -1" }}>
+                <VduBlock p={p} locked={locked} set={set} /></FL>}
               {data.summary?.gpm_split_estimated && <FL label="GPM nuo sausio iki perėjimo, €" help={HELP.gpmYtd}>
                 <Num value={p.gpm_ytd} width="100%" disabled={locked} suffix="€" onSave={(v) => set({ gpm_ytd: v })} /></FL>}
             </Box>
@@ -968,10 +1012,10 @@ function PeopleStep({ data, locked, busy, onPerson, onAction, onExcel }) {
                         <Typography sx={{ fontSize: 11.5, color: "warning.dark", mt: 0.5, cursor: "help", display: "inline-block" }}>⚠ Pagal Sodrą – patikrinkite</Typography>
                       </Tooltip>}
                     </TableCell>
-                    <TableCell><Num value={p.weekly_hours} width={70} disabled={locked} error={!(Number(p.weekly_hours) > 0)}
-                      onSave={(v) => set({ weekly_hours: v })} />
+                    <TableCell><Num value={p.weekly_hours} width={70} disabled={locked || (p.work_time_mode !== "02" && isMonthly(p.day_rules))}
+                      error={!(Number(p.weekly_hours) > 0)} onSave={(v) => set({ weekly_hours: v })} />
                       {p.work_time_mode !== "02" && <Typography sx={{ fontSize: 11, color: "text.secondary", mt: 0.4, whiteSpace: "nowrap" }}>
-                        {weekShort(weekOf(p))}</Typography>}</TableCell>
+                        {isMonthly(p.day_rules) ? "mėnesio dienomis" : weekShort(weekOf(p))}</Typography>}</TableCell>
                     <TableCell><Seg value={p.work_time_mode === "02" ? "summed" : "standard"} disabled={locked}
                       options={[["standard", "Stand."], ["summed", "Suminė"]]} onChange={(v) => set({ work_time_mode: v === "summed" ? "02" : "01" })} />
                       {p.work_time_mode !== "02" && data.summary?.summed_hint?.[p.person_code] && (
@@ -1036,6 +1080,39 @@ function PeopleStep({ data, locked, busy, onPerson, onAction, onExcel }) {
 // Patvirtinimas
 // ----------------------------------------------------------------------------------------------------
 
+// Naujas perėjimas po pertraukos: DU kurį laiką skaičiuotas kitoje programoje
+function ResumeBox({ data, busy, onAction }) {
+  const [open, setOpen] = useState(false);
+  const [start, setStart] = useState(ym(data.resume_min));
+  return (
+    <Box sx={{ mt: 3, mx: "auto", maxWidth: 560, textAlign: "left", p: 2, borderRadius: 2, border: "1px solid #EAECF0", bgcolor: "#F9FAFB" }}>
+      <Typography sx={{ fontSize: 14, fontWeight: 700 }}>Grįžtate po pertraukos?</Typography>
+      <Typography sx={{ fontSize: 12.5, color: "text.secondary", mt: 0.5 }}>
+        Jei kelis mėnesius DU skaičiavote kitoje programoje, pradėkite naują perėjimą: įkelsite tų mėnesių ataskaitas,
+        darbuotojai bus užpildyti iš DokSkenas. Patvirtinti DokSkenas mėnesiai liks.
+      </Typography>
+      {!open ? (
+        <Button size="small" variant="outlined" sx={{ mt: 1.25, textTransform: "none", borderRadius: 2 }} onClick={() => setOpen(true)}>
+          Pradėti naują perėjimą
+        </Button>
+      ) : (
+        <Box sx={{ display: "flex", alignItems: "center", gap: 1, mt: 1.5, flexWrap: "wrap" }}>
+          <DateField month label="DU vėl skaičiuosite nuo" value={start ? `${start}-01` : null} minDate={data.resume_min}
+            onChange={(v) => setStart(ym(v))} width={210} />
+          <Button size="small" variant="contained" disableElevation disabled={busy || !start || `${start}-01` < data.resume_min}
+            sx={{ textTransform: "none", borderRadius: 2 }}
+            onClick={() => onAction({ action: "resume", du_start: `${start}-01` })}>Pradėti</Button>
+          <Button size="small" color="inherit" sx={{ textTransform: "none" }} onClick={() => setOpen(false)}>Atšaukti</Button>
+          <Typography sx={{ fontSize: 12, color: "text.secondary", flexBasis: "100%" }}>
+            Mėnesiai nuo {ym(data.resume_min)} iki pasirinkto bus pažymėti „skaičiuota kitoje programoje“. SDUP už mėnesį DokSkenas
+            suformuos tik jei to mėnesio DU skaičiuosite DokSkene.
+          </Typography>
+        </Box>
+      )}
+    </Box>
+  );
+}
+
 function ConfirmStep({ data, busy, onAction }) {
   const navigate = useNavigate();
   const s = data.summary || {};
@@ -1047,19 +1124,31 @@ function ConfirmStep({ data, busy, onAction }) {
   const miss = peopleMissing(data.people);
 
   if (data.status === "confirmed") {
+    const resumeKind = data.kind === "resume";
+    const gaps = [...(data.history || []).flatMap((h) => h.gap || []), ...(data.resume_gap || [])];
     return (
       <Box sx={{ textAlign: "center", py: 3 }}>
         <CheckCircleIcon sx={{ fontSize: 48, color: "success.main", mb: 1 }} />
         <Typography sx={{ fontSize: 18, fontWeight: 800 }}>DU perkeltas</Typography>
-        <Typography sx={{ fontSize: 13, color: "text.secondary", mt: 0.5, mb: 2.5 }}>DU DokSkenas skaičiuojamas nuo {data.du_start}.</Typography>
+        <Typography sx={{ fontSize: 13, color: "text.secondary", mt: 0.5, mb: gaps.length ? 0.5 : 2.5 }}>
+          {resumeKind ? `Po pertraukos DU DokSkenas skaičiuojamas nuo ${data.du_start}.` : `DU DokSkenas skaičiuojamas nuo ${data.du_start}.`}
+        </Typography>
+        {gaps.length > 0 && (
+          <Typography sx={{ fontSize: 12.5, color: "text.secondary", mb: 2.5 }}>
+            Skaičiuota kitoje programoje: {gaps.join(", ")}
+          </Typography>
+        )}
         <Box sx={{ display: "flex", gap: 1, justifyContent: "center", flexWrap: "wrap" }}>
           <Button variant="contained" disableElevation onClick={() => navigate("/darbo-uzmokestis/darbo-apmokejimo-sistema")} sx={{ textTransform: "none" }}>
             Pareigybių grupės ir DAS
           </Button>
           <Button variant="outlined" onClick={() => navigate("/darbo-uzmokestis/darbuotojai")} sx={{ textTransform: "none" }}>Darbuotojai</Button>
-          <Button color="error" disabled={busy} onClick={() => window.confirm("Atšaukti perėjimą? Bus ištrinta perkelta istorija, įsipareigojimai ir DK įrašai.")
+          <Button color="error" disabled={busy} onClick={() => window.confirm(resumeKind
+            ? "Atšaukti naują perėjimą? Bus ištrinta pertraukos mėnesių istorija ir įsipareigojimai. Ankstesnis perėjimas ir patvirtinti mėnesiai lieka."
+            : "Atšaukti perėjimą? Bus ištrinta perkelta istorija, įsipareigojimai ir DK įrašai.")
             && onAction({ action: "reopen" })} sx={{ textTransform: "none" }}>Atšaukti perėjimą</Button>
         </Box>
+        {data.resume_min && <ResumeBox data={data} busy={busy} onAction={onAction} />}
       </Box>
     );
   }
@@ -1077,10 +1166,15 @@ function ConfirmStep({ data, busy, onAction }) {
       </Typography>
       <Table size="small" sx={{ maxWidth: 560, mb: 2 }}>
         <TableBody>
-          {row("DU skaičiuosite nuo", data.du_start)}
+          {row(s.resume ? "DU vėl skaičiuosite nuo" : "DU skaičiuosite nuo", data.du_start)}
+          {s.resume && row("Skaičiuota kitoje programoje", (s.resume.gap || []).join(", ") || "–")}
+          {s.resume?.drafts?.length > 0 && row("Bus ištrinti DU juodraščiai", s.resume.drafts.join(", "), false)}
           {row("Dirbantys darbuotojai", `${active.length}`, active.length > 0)}
           {row("Trūkstami duomenys", miss.parts.length ? miss.parts.map(([n, c]) => `${n}: ${c}`).join(", ") : "Nėra", !miss.parts.length)}
           {row("GPM313 sutikrinta", checks.length ? `${checks.length - bad.length} iš ${checks.length} mėn.` : "Neįkelta", checks.length ? !bad.length : false)}
+          {row("VDU", active.filter(vduCheck).length
+            ? `patikrinkite: ${active.filter(vduCheck).map((p) => `${p.first_name} ${p.last_name}`).join(", ")} (neprivaloma – bus naudojami Sodros duomenys)`
+            : "Tikslus", !active.filter(vduCheck).length)}
           {row("Neišmokėta perėjimo dienai", money(unpaid))}
         </TableBody>
       </Table>
@@ -1099,7 +1193,9 @@ function ConfirmStep({ data, busy, onAction }) {
         </Alert>
       )}
       <Typography sx={{ fontSize: 12.5, color: "text.secondary", mb: 2 }}>
-        SAM ir GPM313 už mėnesius iki {ym(data.du_start)} DokSkenas neteiks – jie pateikti ankstesnėje programoje.
+        {s.resume
+          ? `SAM ir GPM313 už pertraukos mėnesius (${(s.resume.gap || []).join(", ")}) DokSkenas neteiks – jie pateikti kitoje programoje.`
+          : `SAM ir GPM313 už mėnesius iki ${ym(data.du_start)} DokSkenas neteiks – jie pateikti ankstesnėje programoje.`}
       </Typography>
       <Button variant="contained" disableElevation disabled={busy || !active.length || miss.parts.length > 0}
         onClick={() => onAction({ action: "confirm" })} sx={{ textTransform: "none", fontWeight: 800 }}>
@@ -1196,7 +1292,8 @@ export default function DuPerejimasTab({ onStatus }) {
 
   const onAction = (payload) => run(() => payrollApi.migrationAction(payload)).then((d) => {
     if (!d) return d;
-    if (payload.action === "reopen" || payload.action === "reset") { setStep(0); setMaxStep(0); }
+    if (payload.action === "reopen" || payload.action === "reset" || payload.action === "resume") { setStep(0); setMaxStep(0); }
+    if (payload.action === "cancel_resume") { setStep(2); setMaxStep(2); }
     return d;
   });
   const onPerson = (id, patch) => run(() => payrollApi.migrationAction({ action: "person", id, data: patch }));
@@ -1235,6 +1332,17 @@ export default function DuPerejimasTab({ onStatus }) {
       ) : null}
       {error && <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError("")}>{error}</Alert>}
       {info && <Alert severity="info" sx={{ mb: 2 }} onClose={() => setInfo("")}>{info}</Alert>}
+      {!locked && data.kind === "resume" && (
+        <Alert severity="info" sx={{ mb: 2, "& .MuiAlert-message": { fontSize: 13, width: "100%" } }}
+          action={<Button size="small" color="inherit" disabled={busy} sx={{ textTransform: "none", whiteSpace: "nowrap" }}
+            onClick={() => window.confirm("Atšaukti naują perėjimą ir grįžti prie ankstesnio?") && onAction({ action: "cancel_resume" })}>
+            Atšaukti ir grįžti</Button>}>
+          <b>Naujas perėjimas po pertraukos</b> – DU vėl skaičiuosite nuo {ym(data.du_start)}.
+          {data.summary?.resume?.last_dok && ` Paskutinis DokSkenas mėnuo: ${data.summary.resume.last_dok}.`}
+          {data.summary?.resume?.gap?.length > 0 && ` Įkelkite ataskaitas už ${data.summary.resume.gap.join(", ")} – šie mėnesiai bus pažymėti „skaičiuota kitoje programoje“.`}
+          {" "}Esamų darbuotojų duomenys užpildyti iš DokSkenas – patikrinkite, kas pasikeitė.
+        </Alert>
+      )}
 
       <Box sx={{ mb: 2 }}>
         <Progress data={data} step={step} maxStep={Math.max(maxStep, data.people?.length ? 1 : 0, locked ? 2 : 0)} onGo={setStep} />

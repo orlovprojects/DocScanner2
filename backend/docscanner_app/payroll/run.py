@@ -11,9 +11,9 @@ from decimal import Decimal
 from .averages import VduMonth, calc_daily_vdu, downtime_pay, pay_by_days
 from .gross import TermsSegment, calc_base_pay, monthly_hourly_rate, multiplier_pay
 from .seed_data import SYSTEM_PAY_CODES
-from .taxes import HUNDRED, ZERO, TaxInput, calculate, q2
-from .timesheet import FD, Event, employer_sick_days, generate
-from .work_calendar import month_norm
+from .taxes import HUNDRED, ZERO, TaxInput, calc_npd, calculate, q2
+from .timesheet import FD, Event, employer_sick_days, generate, roster_of, segment_on
+from .work_calendar import is_holiday, month_norm
 
 CODES = {c["code"]: c for c in SYSTEM_PAY_CODES}
 
@@ -53,6 +53,7 @@ class EmployeeMonthInput:
 
     # darbuotojas / sutartis / įmonė
     npd_mode: str = "standard"
+    npd_override: object = None                       # šio mėnesio NPD ranka (Decimal; 0 - netaikyti), None - pagal kortelę
     pension_accumulation: bool = False
     progressive_request: bool = False
     fixed_term: bool = False
@@ -81,6 +82,7 @@ class EmployeeMonthResult:
     tax_input: object = None
     sdup_hours: Decimal = ZERO
     warnings: list = field(default_factory=list)
+    npd_auto: Decimal = ZERO                          # NPD pagal kortelę / formulę (palyginimui, kai nustatytas ranka)
 
     @property
     def gross(self):
@@ -145,18 +147,22 @@ def _build_lines(inp, P, ts, primary, daily_vdu, warnings, hourly_vdu=ZERO, bonu
     if n:
         lines.append(Line("PRS", downtime_pay(daily_vdu, n), Decimal(n), q2(daily_vdu)))
 
+    roster = roster_of(inp.segments)
     for ev in {id(e): e for e in inp.events if e.kind == "sick"}.values():
         if ev.start.year == inp.year and ev.start.month == inp.month:
-            n = employer_sick_days(ev, primary.week, primary.workload, primary.daily_hours)
-            if n and ts.summed and hourly_vdu and hourly_vdu > 0 and primary.daily_hours is not None:
+            seg = segment_on(inp.segments, ev.start)          # sąlygos ligos pradžios dieną (pakeitimas vidury mėnesio)
+            daily = roster if seg.summed else None
+            n = employer_sick_days(ev, seg.week, seg.workload, daily)
+            pct = ev.pay_pct if getattr(ev, "pay_pct", None) is not None else inp.sick_pay_pct   # % šiam nedarbingumui
+            if n and daily is not None and hourly_vdu and hourly_vdu > 0:
                 # VDI: suminėje apskaitoje mokama už grafiko valandas pirmosiomis 2 kalendorinėmis dienomis
                 # (pvz. 2 x 11 val. = 22 val., ne 16 val.)
-                hours = sum((primary.daily_hours.get(ev.start + timedelta(days=i), ZERO) for i in range(2)
+                hours = sum((daily.get(ev.start + timedelta(days=i), ZERO) for i in range(2)
                              if ev.start + timedelta(days=i) <= ev.end), ZERO)
-                amount = q2(hourly_vdu * hours * inp.sick_pay_pct / HUNDRED)
-                lines.append(Line("LIG", amount, hours, q2(hourly_vdu * inp.sick_pay_pct / HUNDRED)))
+                amount = q2(hourly_vdu * hours * pct / HUNDRED)
+                lines.append(Line("LIG", amount, hours, q2(hourly_vdu * pct / HUNDRED)))
             elif n:
-                lines.append(Line("LIG", pay_by_days(daily_vdu, n, inp.sick_pay_pct), Decimal(n), q2(daily_vdu)))
+                lines.append(Line("LIG", pay_by_days(daily_vdu, n, pct), Decimal(n), q2(daily_vdu)))
 
     # 2b. Kompensacija už nepanaudotas atostogas (atleidimo mėnesį)
     if inp.vacation_settlement_days > 0:
@@ -164,25 +170,36 @@ def _build_lines(inp, P, ts, primary, daily_vdu, warnings, hourly_vdu=ZERO, bonu
         lines.append(Line("KMP", pay_by_days(daily_vdu, days), days, q2(daily_vdu),
                           f"Nepanaudotos atostogos: {days} d."))
 
-    # 3. Viršvalandžiai / naktis / šventės
-    rate = (primary.base_amount if primary.pay_form == "hourly"
-            else monthly_hourly_rate(primary.base_amount, inp.year, inp.month, primary.week, primary.workload))
+    # 3. Viršvalandžiai / naktis / šventės - kiekvienai sąlygų daliai savo valandinis įkainis
     # suminė (CAL-01): šventės valandos pagal grafiką jau įeina į bazinį DU -> mokama tik +100 % priemoka
-    roster_holiday = ZERO
-    if ts.summed:
-        for d in ts.days:
-            h = (inp.roster_extra.get(d.date) or {}).get("holiday")
-            if d.code == FD and h:
+    # standartinė su mėnesio dienomis („dirbti šventės dieną“): ta diena - grafiko darbo diena, irgi tik +100 %
+    parts = {}
+    for d in ts.days:
+        seg = segment_on(inp.segments, d.date)
+        parts.setdefault(id(seg), (seg, []))[1].append(d)
+    for seg, days in parts.values():
+        rate = (seg.base_amount if seg.pay_form == "hourly"
+                else monthly_hourly_rate(seg.base_amount, inp.year, inp.month, seg.week, seg.workload))
+        summed = seg.summed and roster is not None
+        roster_holiday = ZERO
+        for d in days:
+            if d.code != FD:
+                continue
+            if summed:
+                h = (inp.roster_extra.get(d.date) or {}).get("holiday")
+            else:
+                h = d.extra.get("holiday") if d.scheduled_hours > 0 and is_holiday(d.date) else None
+            if h:
                 roster_holiday += Decimal(str(h))
-    for hour_type, code in HOUR_TYPE_CODES.items():
-        hours = ts.extra_hours(hour_type)
-        if hour_type == "holiday" and roster_holiday:
-            prem = min(roster_holiday, hours)
-            lines.append(Line("SVP", multiplier_pay(rate, prem, CODES["SVP"]["multiplier"]), prem, q2(rate)))
-            hours -= prem
-        if hours:
-            mult = CODES[code]["multiplier"]
-            lines.append(Line(code, multiplier_pay(rate, hours, mult), hours, q2(rate)))
+        for hour_type, code in HOUR_TYPE_CODES.items():
+            hours = sum((Decimal(d.extra.get(hour_type, 0)) for d in days), ZERO)
+            if hour_type == "holiday" and roster_holiday:
+                prem = min(roster_holiday, hours)
+                lines.append(Line("SVP", multiplier_pay(rate, prem, CODES["SVP"]["multiplier"]), prem, q2(rate)))
+                hours -= prem
+            if hours:
+                mult = CODES[code]["multiplier"]
+                lines.append(Line(code, multiplier_pay(rate, hours, mult), hours, q2(rate)))
 
     # 4. Papildomos eilutės
     lines.extend(inp.extra_lines)
@@ -196,7 +213,7 @@ def _salary_for_dpn(lines):
 
 def _tax_input(inp, P, lines, warnings):
     ti = TaxInput(
-        npd_mode=inp.npd_mode, pension_accumulation=inp.pension_accumulation,
+        npd_mode=inp.npd_mode, npd_fixed=inp.npd_override, pension_accumulation=inp.pension_accumulation,
         progressive_request=inp.progressive_request, gpm_taxable_ytd=inp.gpm_taxable_ytd,
         vsd_base_ytd=inp.vsd_base_ytd, fixed_term=inp.fixed_term, na_rate=inp.na_rate,
         pays_gar_ilg=inp.pays_gar_ilg, grindys_applies=inp.grindys_applies,
@@ -286,10 +303,11 @@ def sdup_paid_hours(ts, study_paid=False):
 def calculate_employee_month(P, inp):
     warnings = []
     primary = sorted(inp.segments, key=lambda s: s.valid_from)[-1]
+    # kiekviena diena - pagal tą dieną galiojusias sąlygas (sąlygos gali keistis vidury mėnesio)
     ts = generate(inp.year, inp.month, week=primary.week, workload=primary.workload,
                   employed_from=inp.employed_from, employed_to=inp.employed_to,
-                  events=inp.events, overrides=inp.overrides,
-                  daily_schedule=primary.daily_hours, daily_extra=inp.roster_extra)
+                  events=inp.events, overrides=inp.overrides, daily_extra=inp.roster_extra,
+                  segments=inp.segments)
 
     vdu = _vdu(inp, P, primary)
     warnings.extend(vdu.notes)
@@ -298,6 +316,11 @@ def calculate_employee_month(P, inp):
     ti, used = _tax_input(inp, P, lines, warnings)
     taxes = calculate(P, ti)
     warnings.extend(taxes.notes)
+    npd_base = ti.income_standard + ti.income_sick
+    npd_auto = min(calc_npd(npd_base, P, inp.npd_mode), npd_base)
+    if inp.npd_override is not None and taxes.npd_total > npd_auto:
+        warnings.append(f"NPD nustatytas ranka ({taxes.npd_total:.2f} €) didesnis nei pagal formulę ({npd_auto:.2f} €) – "
+                        "metinėje deklaracijoje darbuotojui gali tekti primokėti GPM")
 
     auto_deductions = []
     if inp.vacation_settlement_days < 0:
@@ -318,7 +341,7 @@ def calculate_employee_month(P, inp):
 
     return EmployeeMonthResult(lines=lines, taxes=taxes, timesheet=ts, daily_vdu=vdu.daily,
                                payable=payable, limits_used=used, tax_input=ti,
-                               sdup_hours=sdup_paid_hours(ts, inp.study_paid), warnings=warnings)
+                               sdup_hours=sdup_paid_hours(ts, inp.study_paid), warnings=warnings, npd_auto=npd_auto)
 
 
 # ============================================================

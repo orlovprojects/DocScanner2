@@ -33,10 +33,12 @@ import SchoolOutlinedIcon from "@mui/icons-material/SchoolOutlined";
 import EditCalendarOutlinedIcon from "@mui/icons-material/EditCalendarOutlined";
 import ReceiptLongOutlinedIcon from "@mui/icons-material/ReceiptLongOutlined";
 import SearchIcon from "@mui/icons-material/Search";
+import PercentRoundedIcon from "@mui/icons-material/PercentRounded";
 
 import { ABSENCE_KINDS, EXTRA_HOURS, MONTHS, apiError, money, payrollApi } from "../../api/payroll";
 import { AbsenceForm } from "./DarbuotojaiPage";
 import SodraReportsDialog from "./SodraReportsDialog";
+import PayslipsDialog from "./PayslipsDialog";
 import { TripPeriodBlock } from "./TripPeriodChoice";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import IsmokejimaiPage from "./IsmokejimaiPage";
@@ -56,6 +58,7 @@ const EARNING_CODES = {
   "Dovanos ir naudos": {
     DOV: "Dovana (iki 200 € per metus neapmokestinama)",
     SVD: "Papildomas sveikatos draudimas (iki 350 € per metus neapmokestinama)",
+    AUT: "Įmonės automobilis asmeniniams tikslams (pajamos natūra)",
     NAT: "Kita nauda natūra (maitinimas, kelionė ir pan.)",
   },
   "Kompensacijos ir pašalpos": {
@@ -412,6 +415,7 @@ function HeaderActions({ run, rows, ready, year, month, onDone, setError, onNote
   const [busy, setBusy] = useState(false);
   const [adv, setAdv] = useState(null);           // nepažymėti avansai -> sprendimas prieš tvirtinant
   const [unlockAsk, setUnlockAsk] = useState(false);
+  const [slips, setSlips] = useState(false);       // algalapiai: PDF / el. paštas
   const locked = run.status !== "draft";
   const can = ready ? ready.can_approve : ["approved", "locked"].includes(run.timesheet_status);
   const why = locked ? "" : !rows.length ? "nėra apskaičiuotų atlyginimų" : !can ? (ready?.blockers?.[0] || "pirmiausia patvirtinkite mėnesio tabelį") : "";
@@ -445,6 +449,13 @@ function HeaderActions({ run, rows, ready, year, month, onDone, setError, onNote
       {why && (
         <Typography sx={{ fontSize: 12.5, color: "#B54708", maxWidth: 360, textAlign: "right", lineHeight: 1.35 }}>Kol kas negalima: {why}</Typography>
       )}
+      {rows.length > 0 && (
+        <Button variant={locked ? "outlined" : "text"} startIcon={<ReceiptLongOutlinedIcon />} onClick={() => setSlips(true)}
+          sx={{ textTransform: "none", fontWeight: 600, borderRadius: 2, color: "#344054", ...(locked ? { borderColor: "#D0D5DD", bgcolor: "#FFFFFF" } : {}) }}>
+          Algalapiai
+        </Button>
+      )}
+      <PayslipsDialog open={slips} onClose={() => setSlips(false)} run={run} />
       {locked ? (
         <>
           <Button variant="outlined" startIcon={<LockOpenOutlinedIcon />} disabled={busy} onClick={() => setUnlockAsk(true)}
@@ -831,6 +842,7 @@ function badgesFor(r, lines, changed) {
   if (w.scheduled_days && w.worked_days != null && w.worked_days < w.scheduled_days && !out.some((b) => ["vac", "sick", "mam", "trip"].includes(b.key))) {
     out.push({ key: "part", Icon: EventBusyOutlinedIcon, color: "#98A2B3", text: `Dirbo ${w.worked_days} iš ${w.scheduled_days} darbo d. (pradėjo / baigė mėnesio viduryje arba nemokamos atostogos)` });
   }
+  if (r.npd_override) out.push({ key: "npd", Icon: PercentRoundedIcon, color: "#7A5AF8", text: npdText(r) });
   if (changed) out.push({ key: "ts", Icon: EditCalendarOutlinedIcon, color: "#F79009", text: "Tabelis pakeistas po patvirtinimo – atlyginimas dar pagal seną versiją" });
   const warn = importantWarnings(r.warnings);
   if (warn.length) out.push({ key: "warn", Icon: ErrorOutlineRoundedIcon, color: "#D92D20", text: warn.join(" · ") });
@@ -852,6 +864,8 @@ function Badges({ items }) {
 }
 
 const COLS = "minmax(240px,1.8fr) repeat(4, minmax(105px,1fr)) 32px";
+const npdText = (r) => (r.npd_override?.mode === "none" ? "NPD šį mėnesį netaikomas (nustatyta ranka)"
+  : `NPD šį mėnesį nustatytas ranka: ${money(r.npd_applied)}`);
 const employerOf = (r) => n2(r.employer_vsd) + n2(r.gar) + n2(r.ilg) + n2(r.grindys_vsd) + n2(r.grindys_psd);
 const sodraOf = (r) => n2(r.vsd) + n2(r.psd) + n2(r.kaupimas);
 const gpmOf = (r) => n2(r.gpm) + n2(r.gpm15);
@@ -884,6 +898,7 @@ function ResultsStep({ run, rows, locked, onChanged, footer, changed = new Set()
   const [reg, setReg] = useState("");
   const [show, setShow] = useState("");
   const [addFor, setAddFor] = useState(null); // {employee, kind}
+  const [npdFor, setNpdFor] = useState(null);  // PayrollEmployeeResult
   const [codes, setCodes] = useState([]);
   const [allLines, setAllLines] = useState([]);
   useEffect(() => { payrollApi.payCodes().then(setCodes).catch(() => {}); }, []);
@@ -982,7 +997,7 @@ function ResultsStep({ run, rows, locked, onChanged, footer, changed = new Set()
               </Box>
               <Collapse in={isOpen} unmountOnExit>
                 <Payslip result={r} lines={lines} badges={badges} locked={locked} onChanged={onChanged}
-                  onAdd={(kind) => setAddFor({ employee: r.employee, name: r.employee_name, kind })} />
+                  onAdd={(kind) => setAddFor({ employee: r.employee, name: r.employee_name, kind })} onNpd={() => setNpdFor(r)} />
               </Collapse>
             </Box>
           );
@@ -1001,6 +1016,7 @@ function ResultsStep({ run, rows, locked, onChanged, footer, changed = new Set()
 
       <AddLineDialog open={!!addFor} target={addFor} run={run} codes={codes}
         onClose={() => setAddFor(null)} onSaved={() => { setAddFor(null); onChanged(); }} />
+      <NpdDialog result={npdFor} run={run} onClose={() => setNpdFor(null)} onSaved={() => { setNpdFor(null); onChanged(); }} />
     </Stack>
   );
 }
@@ -1029,7 +1045,7 @@ const lineSub = (l) => [
   l.comment || "",
 ].filter(Boolean).join(" · ");
 
-function Payslip({ result: r, lines, badges, locked, onChanged, onAdd }) {
+function Payslip({ result: r, lines, badges, locked, onChanged, onAdd, onNpd }) {
   const earn = lines.filter((l) => ["earning", "compensation", "in_kind"].includes(l.category));
   const ded = lines.filter((l) => l.category === "deduction" && !isTaxLine(l) && !isAdvanceLine(l));
   const remove = (id) => payrollApi.deleteRunLine(id).then(onChanged);
@@ -1051,7 +1067,18 @@ function Payslip({ result: r, lines, badges, locked, onChanged, onAdd }) {
           <Box sx={{ borderTop: "1px solid #EAECF0", mt: .5 }}><SlipRow strong label="Iš viso priskaičiuota" value={r.gross} /></Box>
 
           <H>Išskaičiuota</H>
-          <SlipRow label="GPM" sub={n2(r.npd_applied) > 0 ? `pritaikytas NPD ${money(r.npd_applied)}` : "NPD netaikytas"} value={gpmOf(r)} minus />
+          <SlipRow label="GPM" value={gpmOf(r)} minus sub={(
+            <>
+              <Box component="span" sx={{ color: r.npd_override ? "#6941C6" : "inherit" }}>
+                {r.npd_override ? npdText(r).replace(" šį mėnesį", "") : n2(r.npd_applied) > 0 ? `pritaikytas NPD ${money(r.npd_applied)}` : "NPD netaikytas"}
+              </Box>
+              {!locked && (
+                <Box component="span" onClick={onNpd} sx={{ ml: .75, color: "primary.main", cursor: "pointer", fontWeight: 500, "&:hover": { textDecoration: "underline" } }}>
+                  Keisti NPD
+                </Box>
+              )}
+            </>
+          )} />
           <SlipRow label="Sodra" sub={`VSD ${money(r.vsd)} · PSD ${money(r.psd)}${n2(r.kaupimas) > 0 ? ` · II pakopa ${money(r.kaupimas)}` : ""}`} value={sodraOf(r)} minus />
           {n2(r.advance_paid) > 0 && <SlipRow label="Avansas" sub="jau išmokėtas" value={r.advance_paid} minus />}
           {ded.map((l) => (
@@ -1096,6 +1123,93 @@ function Payslip({ result: r, lines, badges, locked, onChanged, onAdd }) {
         </Stack>
       </Box>
     </Box>
+  );
+}
+
+// ---------- NPD šiam mėnesiui ranka ----------
+function NpdOpt({ value, mode, setMode, title, sub, children }) {
+  const on = mode === value;
+  return (
+    <Box onClick={() => setMode(value)} sx={{
+      border: "1px solid", borderColor: on ? "#84ADFF" : "#EAECF0", bgcolor: on ? "#F5F8FF" : "#FFFFFF",
+      borderRadius: 2, p: 1.25, cursor: "pointer", display: "flex", gap: 1, alignItems: "flex-start",
+    }}>
+      <Radio size="small" checked={on} sx={{ p: .25, mt: -.1 }} />
+      <Box sx={{ flex: 1, minWidth: 0 }}>
+        <Typography sx={{ fontSize: 14, fontWeight: 600, color: "#101828" }}>{title}</Typography>
+        {sub && <Typography sx={{ fontSize: 12.5, color: "#667085", mt: .2 }}>{sub}</Typography>}
+        {children}
+      </Box>
+    </Box>
+  );
+}
+
+function NpdDialog({ result: r, run, onClose, onSaved }) {
+  const [mode, setMode] = useState("auto");
+  const [amount, setAmount] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!r) return;
+    const o = r.npd_override;
+    setMode(o?.mode || "auto");
+    setAmount(o?.mode === "amount" ? String(o.amount).replace(".", ",") : "");
+    setError("");
+  }, [r]);
+  const auto = r?.npd_auto != null ? n2(r.npd_auto) : null;
+  const val = n2(String(amount).replace(",", "."));
+  const bad = mode === "amount" && (amount === "" || Number.isNaN(val) || val < 0);
+  const more = mode === "amount" && !bad && auto != null && val > auto;
+
+  const save = async () => {
+    setBusy(true); setError("");
+    try {
+      await payrollApi.setRunNpd(run.id, { employee: r.employee, mode, amount: mode === "amount" ? val.toFixed(2) : null });
+      onSaved();
+    } catch (e) { setError(apiError(e)); } finally { setBusy(false); }
+  };
+
+  return (
+    <Dialog open={!!r} onClose={busy ? undefined : onClose} maxWidth="xs" fullWidth disableScrollLock>
+      <DialogTitle sx={{ fontSize: 17, fontWeight: 600, pb: .5 }}>
+        NPD – {r?.employee_name}
+        <Box component="span" sx={{ display: "block", fontSize: 13, fontWeight: 400, color: "#667085" }}>
+          {run.year} m. {MONTHS[run.month - 1].toLowerCase()}, tik šiam mėnesiui
+        </Box>
+      </DialogTitle>
+      <DialogContent>
+        <Stack gap={1} mt={.5}>
+          <NpdOpt value="auto" mode={mode} setMode={setMode} title="Pagal darbuotojo kortelę"
+            sub={mode === "auto" || !r?.npd_override ? (auto != null ? `Šį mėnesį – ${money(auto)}` : "Pagal formulę") : (auto != null ? `Būtų ${money(auto)}` : "")} />
+          <NpdOpt value="none" mode={mode} setMode={setMode} title="Netaikyti šį mėnesį" sub="Pvz. darbuotojas paprašė šį mėnesį NPD taikyti kitoje darbovietėje" />
+          <NpdOpt value="amount" mode={mode} setMode={setMode} title="Nurodyti sumą" sub="Pvz. pakeitė darbovietę mėnesio viduryje ir NPD jau taikytas kitur">
+            {mode === "amount" && (
+              <TextField size="small" autoFocus value={amount} placeholder="0,00" sx={{ mt: 1, width: 160, bgcolor: "#FFFFFF" }}
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => setAmount(e.target.value.replace(/[^\d.,]/g, ""))}
+                inputProps={{ inputMode: "decimal" }}
+                InputProps={{ endAdornment: <InputAdornment position="end">€</InputAdornment> }} />
+            )}
+          </NpdOpt>
+        </Stack>
+        {more && (
+          <Alert severity="warning" sx={{ mt: 1.5, py: .25 }}>
+            Daugiau nei pagal formulę ({money(auto)}) – metinėje deklaracijoje darbuotojui gali tekti primokėti GPM.
+          </Alert>
+        )}
+        <Typography sx={{ fontSize: 12, color: "#98A2B3", mt: 1.5 }}>
+          NPD taikomas tik vienoje darbovietėje pagal darbuotojo prašymą. Jei NPD turi būti kitoks visada – keiskite darbuotojo kortelėje.
+          Pakeitus atlyginimai bus perskaičiuoti.
+        </Typography>
+        {error && <Alert severity="error" sx={{ mt: 1.5 }}>{error}</Alert>}
+      </DialogContent>
+      <DialogActions sx={{ px: 3, pb: 2 }}>
+        <Button onClick={onClose} disabled={busy} sx={{ textTransform: "none", color: "#344054" }}>Atšaukti</Button>
+        <Button variant="contained" disableElevation disabled={busy || bad} onClick={save} sx={{ textTransform: "none", fontWeight: 600, borderRadius: 2 }}>
+          {busy ? <CircularProgress size={18} color="inherit" /> : "Išsaugoti"}
+        </Button>
+      </DialogActions>
+    </Dialog>
   );
 }
 
@@ -1154,6 +1268,7 @@ function AddLineDialog({ open, target, run, codes, onClose, onSaved }) {
 // ============================================================
 function ApproveStep({ run, rows, ready, onDone, setError, onApproved, onNext, compact = false, year, month }) {
   const [unlockAsk, setUnlockAsk] = useState(false);
+  const [slips, setSlips] = useState(false);
   // atlyginimai + tabelis atrakinami kartu (pirmiausia DU - kitaip tabelio atidaryti negalima)
   const unlockAll = async () => {
     setUnlockAsk(false);
@@ -1260,6 +1375,11 @@ function ApproveStep({ run, rows, ready, onDone, setError, onApproved, onNext, c
               Sukurtas DK įrašas ir išmokėjimai. Deklaracijos (SAM, GPM313, SDUP) ruošiamos skiltyje „Deklaravimas“.
             </Typography>
           </Box>
+          <Button variant="outlined" startIcon={<ReceiptLongOutlinedIcon />} onClick={() => setSlips(true)}
+            sx={{ textTransform: "none", fontWeight: 600, borderRadius: 2, color: "#344054", borderColor: "#D0D5DD", bgcolor: "#FFFFFF", flexShrink: 0 }}>
+            Algalapiai
+          </Button>
+          <PayslipsDialog open={slips} onClose={() => setSlips(false)} run={run} />
           <Button variant="outlined" startIcon={<LockOpenOutlinedIcon />} disabled={busy} onClick={() => setUnlockAsk(true)}
             sx={{ textTransform: "none", fontWeight: 600, borderRadius: 2, color: "#344054", borderColor: "#D0D5DD", bgcolor: "#FFFFFF", flexShrink: 0 }}>
             Atrakinti ir taisyti
@@ -1288,6 +1408,9 @@ function ApproveStep({ run, rows, ready, onDone, setError, onApproved, onNext, c
           </Stack>
         )}>
           Atlyginimai patvirtinti, įrašas į didžiąją knygą sukurtas. Deklaracijos (SAM, GPM313, SDUP) paruošiamos skiltyje „Deklaravimas“.
+          <Box><Button size="small" color="inherit" startIcon={<ReceiptLongOutlinedIcon />} onClick={() => setSlips(true)}
+            sx={{ textTransform: "none", fontWeight: 600, mt: .5, px: 0 }}>Algalapiai (PDF / el. paštu)</Button></Box>
+          <PayslipsDialog open={slips} onClose={() => setSlips(false)} run={run} />
         </Alert>
       ) : (
         <Box sx={{ ...CARD, p: 2, display: "flex", flexDirection: { xs: "column", md: "row" }, alignItems: { md: "center" }, gap: 2 }}>

@@ -9,7 +9,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from .taxes import ZERO, q2
-from .work_calendar import STANDARD_WEEK, is_holiday, is_pre_holiday, month_norm
+from .work_calendar import STANDARD_WEEK, is_holiday, is_pre_holiday, month_norm, base_hours, scheduled_hours
 
 
 @dataclass
@@ -48,12 +48,7 @@ class GrossResult:
 
 
 def _day_hours(d, week, workload):
-    h = week[d.weekday()] * workload
-    if h <= 0 or is_holiday(d):
-        return ZERO
-    if is_pre_holiday(d):
-        h = max(h - Decimal("1"), ZERO)
-    return h
+    return scheduled_hours(d, week, workload)          # savaitės šablonas arba mėnesio dienų taisyklės
 
 
 PRE_HOLIDAY_PAID_FROM = date(2026, 11, 1)   # DK pakeitimai: sutrumpinta prieššventinė valanda apmokama
@@ -63,7 +58,7 @@ def _pre_holiday_hours(d_from, d_to, week, workload, absent):
     """Sutrumpintos prieššventinių dienų valandos - valandiniam DU apmokamos nuo 2026-11-01."""
     h, d = ZERO, max(d_from, PRE_HOLIDAY_PAID_FROM)
     while d <= d_to:
-        full = week[d.weekday()] * workload
+        full = base_hours(week, d, workload)
         if d not in absent and full > 0 and is_pre_holiday(d) and not is_holiday(d):
             h += min(full, Decimal("1"))
         d += timedelta(days=1)

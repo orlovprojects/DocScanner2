@@ -18,28 +18,15 @@ import { CONTRACT_TYPES, NPD_MODES, apiError, money, payrollApi } from "../../ap
 import { estimateNet } from "./payrollEstimate";
 import { parsePersonalCode } from "./personalCode";
 import { anchorLabel, cap, iso, norm, periodsFrom } from "./SuminePeriodSection";
+import { rulesLabel, rulesMonthHours } from "./MonthDaysEditor";
+import WorkTimeBlock, { STD_DAYS, modeOf, periodNorm, toTerms, workTimeErrors } from "./WorkTimeBlock";
 
 const MENU_PROPS = { disableScrollLock: true };
 const today = () => new Date().toISOString().slice(0, 10);
-const QUICK_HOURS = [40, 30, 20, 10];
 const DAYS = ["Pr", "An", "Tr", "Kt", "Pn", "Š", "S"];
-const STD_DAYS = [true, true, true, true, true, false, false];
-const DAY_TEMPLATES = [["Pr–Pn", STD_DAYS], ["An–Š", [false, true, true, true, true, true, false]], ["Pr–Š", [true, true, true, true, true, true, false]]];
-const r2 = (x) => Math.round(x * 100) / 100;
-const fmtH = (x) => String(r2(Number(x) || 0)).replace(".", ",");
+const fmtH = (x) => String(Math.round((Number(x) || 0) * 100) / 100).replace(".", ",");
 
-// Savaitės valandos tolygiai pasirinktoms dienoms (likutis - paskutinei)
-function spread(total, days) {
-  const idx = days.map((on, i) => (on ? i : -1)).filter((i) => i >= 0);
-  const out = days.map(() => 0);
-  if (!idx.length) return out;
-  const each = r2(total / idx.length);
-  idx.forEach((i) => { out[i] = each; });
-  out[idx[idx.length - 1]] = r2(total - each * (idx.length - 1));
-  return out;
-}
-
-// „Pr–Pn po 8 val.“, „An–Š po 8 val.“, „Pr, Tr, Pn · 20 val.“
+// „Pr–Pn po 8 val.“, „An–Š po 8 val.“, „Pr, Tr, Pn · skirtingai“
 function weekLabel(days, week) {
   const runs = [];
   days.forEach((on, i) => {
@@ -53,10 +40,7 @@ function weekLabel(days, week) {
   return hrs.every((h) => Math.abs(h - hrs[0]) < 0.01) ? `${names} po ${fmtH(hrs[0])} val.` : `${names} · skirtingai`;
 }
 
-const isStdWeek = (days, week) => days.every((on, i) => on === STD_DAYS[i])
-  && week.slice(0, 5).every((h) => Math.abs(Number(h) - Number(week[0])) < 0.01);
-
-function SummedPeriodBox({ startDate, months, anchor, custom, onCustom, onReset, onMonths, onAnchor }) {
+function SummedPeriodBox({ startDate, months, anchor, custom, weekly, onCustom, onReset, onMonths, onAnchor }) {
   const start = startDate ? new Date(`${startDate}T12:00:00`) : new Date();
   const [p1, p2] = periodsFrom(start, months, anchor, 1);
   const from = startDate && startDate > iso(p1.start) ? startDate : iso(p1.start);
@@ -91,53 +75,13 @@ function SummedPeriodBox({ startDate, months, anchor, custom, onCustom, onReset,
         )}
       </Stack>
       <Typography sx={{ fontSize: 12.5, color: "#667085", mt: .75 }}>
-        Pirmasis: {from} – {iso(p1.end)}, kitas nuo {iso(p2.start)}
+        Pirmasis: {from} – {iso(p1.end)}{weekly > 0 ? ` (norma ${fmtH(periodNorm(from, iso(p1.end), weekly))} val.)` : ""},
+        {" "}kitas: {iso(p2.start)} – {iso(p2.end)}{weekly > 0 ? ` (norma ${fmtH(periodNorm(iso(p2.start), iso(p2.end), weekly))} val.)` : ""}
       </Typography>
     </Box>
   );
 }
 
-function WeekEditor({ days, week, total, onToggle, onHour, onTemplate }) {
-  const sum = week.reduce((a, h, i) => a + (days[i] ? Number(h) || 0 : 0), 0);
-  const off = Math.abs(sum - total) > 0.01;
-  const tooLong = week.some((h, i) => days[i] && Number(h) > 12);
-  const allDays = days.every(Boolean);
-  return (
-    <Box>
-      <Stack direction="row" alignItems="center" justifyContent="space-between" mb={1}>
-        <Typography sx={{ fontSize: 13.5, fontWeight: 500 }}>Darbo dienos ir valandos</Typography>
-        <Stack direction="row" gap={.75}>
-          {DAY_TEMPLATES.map(([l, d]) => (
-            <Chip key={l} size="small" label={l} clickable onClick={() => onTemplate(d)}
-              variant={d.every((x, i) => x === days[i]) ? "filled" : "outlined"}
-              color={d.every((x, i) => x === days[i]) ? "primary" : "default"} />
-          ))}
-        </Stack>
-      </Stack>
-      <Box sx={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: 1, maxWidth: 520 }}>
-        {DAYS.map((d, i) => (
-          <Box key={d}>
-            <Box onClick={() => onToggle(i)} sx={{
-              height: 34, borderRadius: 2, display: "grid", placeItems: "center", cursor: "pointer", userSelect: "none",
-              fontSize: 13.5, fontWeight: 600, border: "1.5px solid", borderColor: days[i] ? "#1570EF" : "#EAECF0",
-              bgcolor: days[i] ? "#1570EF" : "#FFFFFF", color: days[i] ? "#FFFFFF" : i > 4 ? "#98A2B3" : "#475467",
-            }}>{d}</Box>
-            <TextField size="small" fullWidth disabled={!days[i]} placeholder="–"
-              value={days[i] ? String(week[i]).replace(".", ",") : ""}
-              onChange={(e) => onHour(i, e.target.value.replace(",", ".").replace(/[^\d.]/g, ""))}
-              inputProps={{ inputMode: "decimal", style: { textAlign: "center", padding: "6px 2px", fontSize: 13 } }}
-              sx={{ mt: .75 }} />
-          </Box>
-        ))}
-      </Box>
-      <Typography sx={{ fontSize: 12, color: off || tooLong || allDays ? "#B42318" : "#667085", mt: .75 }}>
-        {allDays ? "Ne daugiau kaip 6 darbo dienos per savaitę – bent viena diena poilsiui" : off ? `Dienų suma ${fmtH(sum)} val., o turi būti ${fmtH(total)} val. per savaitę`
-          : tooLong ? "Ne daugiau kaip 12 val. per dieną (DK 114 str.)"
-            : "Valandos per dieną. Paspauskite dieną, kad ją įjungtumėte ar išjungtumėte."}
-      </Typography>
-    </Box>
-  );
-}
 const LONG_PROBATION_FROM = "2026-11-01";   // DK 36 str. 2 d. (įst. XV-1058): iki 6 mėn., kai alga >= 2 VDU
 const CARD_SX = { border: "1px solid #EAECF0", borderRadius: 2.5, p: 2.25, bgcolor: "#FFFFFF" };
 const BTN_SX = { textTransform: "none", fontWeight: 600, borderRadius: 2, boxShadow: "none", "&:hover": { boxShadow: "none" } };
@@ -147,19 +91,22 @@ const EMPTY = {
   email: "", phone: "+370",
   position_id: null, position_name: "", lpk_code: "", lpk_title: "", custom_title: "",
   start_date: today(), sodra_contract_type: "01", sodra_contract_subtype: "", end_date: "", probation_months: "0",
-  work_regime: "standard", days: STD_DAYS, week: [8, 8, 8, 8, 8, 0, 0],
+  work_regime: "standard", days: STD_DAYS, week: [8, 8, 8, 8, 8, 0, 0], day_mode: "week", day_rules: null,
   period_custom: false, period_months: 3, period_anchor: 1,
   pay_form: "monthly", base_amount: "", weekly_hours: 40, full_time_hours: 40, shortened: false,
-  extended_leave_days: "", extra_leave_days: "",
+  extended_leave_days: "", extra_leave_days: "", ext_on: false, extra_on: false,
   fill_mode: "invite",
   iban: "", address: "", npd_mode: "standard", pension_accumulation: false, single_parent: false,
+  grindys_exempt_reason: "",
 };
 
 // 1-SD - ne vėliau kaip prieš 1 darbo dieną iki darbo pradžios (savaitgaliai praleidžiami; šventes tikrina Sodros forma)
-// numatyta darbo pradžia - kita darbo diena (1-SD dar spėjama pateikti šiandien)
+// numatyta darbo pradžia - artimiausia data, kai 1-SD dar spėjama pateikti laiku:
+// 1-SD pateikiama artimiausią darbo dieną (šiandien arba, jei savaitgalis, pirmadienį), darbas - nuo kitos darbo dienos
 function nextWorkday() {
   const d = new Date();
   d.setHours(12);
+  while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() + 1);      // 1-SD pateikimo diena
   do { d.setDate(d.getDate() + 1); } while (d.getDay() === 0 || d.getDay() === 6);
   return d.toISOString().slice(0, 10);
 }
@@ -245,7 +192,117 @@ export function PositionPicker({ c, set }) {
   );
 }
 
+// ---------- Kasmetinės atostogos: formulė + automatiškai pagal įstatymą + „jei taikoma“ ----------
+function LeaveTile({ days, label, total }) {
+  return (
+    <Box sx={{ flex: 1, minWidth: 120, px: 1.75, py: 1.25, bgcolor: total ? "#1570EF" : "#F5F8FF" }}>
+      <Typography sx={{ fontSize: 20, fontWeight: 700, color: total ? "#FFFFFF" : "#101828", lineHeight: 1.2 }}>{days}</Typography>
+      <Typography sx={{ fontSize: 12, color: total ? "#DCEBFF" : "#475467", mt: .25 }}>{label}</Typography>
+    </Box>
+  );
+}
+
+function LeaveOption({ on, onToggle, title, desc, children }) {
+  return (
+    <Stack direction="row" gap={1.5} sx={{ py: 1.5, "& + &": { borderTop: "1px solid #F2F4F7" } }}>
+      <Switch size="small" checked={on} onChange={(e) => onToggle(e.target.checked)} sx={{ mt: -.25 }} />
+      <Box sx={{ flex: 1 }}>
+        <Typography sx={{ fontSize: 13.5, fontWeight: 600 }}>{title}</Typography>
+        <Typography sx={{ fontSize: 12.5, color: "#667085", mt: .25 }}>{desc}</Typography>
+        {on && <Stack direction="row" gap={1} alignItems="center" flexWrap="wrap" mt={1.25}>{children}</Stack>}
+      </Box>
+    </Stack>
+  );
+}
+
+function LeaveSection({ leave, f, set, baseDays }) {
+  const parts = leave?.parts || [];
+  const has25 = parts.some((p) => String(p.reason).startsWith("pailgintos:"));
+  const ext = Number(f.extended_leave_days) || 0;
+  const extra = Number(f.extra_leave_days) || 0;
+  const autoRows = [
+    [true, `${baseDays} d. d. – dirba ${baseDays === 24 ? 6 : 5} d. per savaitę`, ""],
+    [has25, "25 d. d. – iki 18 m., vienas augina vaiką iki 14 m., nustatytas dalyvumo lygis", has25 ? "" : "netaikoma"],
+    [false, "Ilgas stažas įmonėje: nuo 10 m. – 3 d. d., +1 d. d. už kiekvienus kitus 5 m.", "pridės automatiškai"],
+  ];
+  const chip = (v, cur, onClick, label) => (
+    <Chip key={v} size="small" label={label} clickable onClick={onClick}
+      color={cur === v ? "primary" : "default"} variant={cur === v ? "filled" : "outlined"} />
+  );
+  return (
+    <Section title="Kasmetinės atostogos" desc="Kiek darbo dienų atostogų per metus">
+      <Box sx={{ display: "flex", flexWrap: "wrap", border: "1px solid #D1E0FF", borderRadius: 2.5, overflow: "hidden" }}>
+        {parts.length ? parts.map((p, i) => (
+          <Box key={i} sx={{ display: "contents" }}>
+            {i > 0 && <Box sx={{ width: 28, display: "grid", placeItems: "center", bgcolor: "#F5F8FF", color: "#667085", fontWeight: 700 }}>+</Box>}
+            <LeaveTile days={p.days} label={p.reason} />
+          </Box>
+        )) : <LeaveTile days="…" label="Skaičiuojama" />}
+        <LeaveTile total days={leave ? `${leave.total} d. d.` : "–"} label="iš viso per metus" />
+      </Box>
+
+      <Box>
+        <Typography sx={{ fontSize: 12, fontWeight: 700, color: "#667085", letterSpacing: .4, mb: .5 }}>AUTOMATIŠKAI PAGAL ĮSTATYMĄ</Typography>
+        {autoRows.map(([ok, text, tag]) => (
+          <Stack key={text} direction="row" gap={1} alignItems="center" sx={{ py: .4 }}>
+            <Typography sx={{ fontSize: 13, fontWeight: 700, color: ok ? "#12B76A" : "#98A2B3", width: 14 }}>{ok ? "✓" : "–"}</Typography>
+            <Typography sx={{ fontSize: 13, color: ok ? "#344054" : "#98A2B3" }}>{text}</Typography>
+            {tag && <Chip size="small" label={tag} sx={{ height: 20, fontSize: 11, bgcolor: "#F2F4F7", color: "#667085" }} />}
+          </Stack>
+        ))}
+      </Box>
+
+      <Box>
+        <Typography sx={{ fontSize: 12, fontWeight: 700, color: "#667085", letterSpacing: .4, mb: .5 }}>JEI TAIKOMA</Typography>
+        <Box sx={{ px: 1.75, borderRadius: 2.5, border: "1px solid #EAECF0", bgcolor: "#FCFCFD" }}>
+          <LeaveOption on={f.ext_on} onToggle={(v) => set({ ext_on: v, ...(v && !f.extended_leave_days ? { extended_leave_days: "40" } : {}) })}
+            title="Pailgintos atostogos pagal profesiją"
+            desc={<>Vyriausybės nustatytoms pareigybėms (pedagogai, medikai ir kt.). Įrašykite <b>visą</b> trukmę – ji pakeičia {baseDays} bazinių dienų.</>}>
+            <Typography sx={{ fontSize: 13, color: "#475467" }}>Iš viso</Typography>
+            <TextField size="small" value={f.extended_leave_days} sx={{ width: 76, bgcolor: "#FFFFFF" }}
+              inputProps={{ inputMode: "numeric", style: { textAlign: "center" } }} error={!(ext > baseDays)}
+              onChange={(e) => set({ extended_leave_days: e.target.value.replace(/[^\d]/g, "").slice(0, 2) })} />
+            <Typography sx={{ fontSize: 13, color: "#475467" }}>d. d. per metus</Typography>
+            {[25, 30, 35, 40, 41].map((v) => chip(v, ext, () => set({ extended_leave_days: String(v) }), v))}
+            {!(ext > baseDays) && <Typography sx={{ fontSize: 12, color: "#B42318", width: "100%" }}>Turi būti daugiau nei {baseDays} d. d.</Typography>}
+          </LeaveOption>
+          <LeaveOption on={f.extra_on} onToggle={(v) => set({ extra_on: v, ...(v && !f.extra_leave_days ? { extra_leave_days: "1" } : {}) })}
+            title="Papildomos dienos pagal darbo sutartį"
+            desc={<>Jei įmonė savo noru suteikia daugiau. Įrašykite, <b>kiek pridedama</b> prie bendros trukmės.</>}>
+            <Typography sx={{ fontSize: 13, color: "#475467" }}>Pridėti +</Typography>
+            <TextField size="small" value={f.extra_leave_days} sx={{ width: 76, bgcolor: "#FFFFFF" }}
+              inputProps={{ inputMode: "numeric", style: { textAlign: "center" } }} error={!(extra > 0)}
+              onChange={(e) => set({ extra_leave_days: e.target.value.replace(/[^\d]/g, "").slice(0, 2) })} />
+            <Typography sx={{ fontSize: 13, color: "#475467" }}>d. d. per metus</Typography>
+            {[1, 2, 3, 5].map((v) => chip(v, extra, () => set({ extra_leave_days: String(v) }), `+${v}`))}
+          </LeaveOption>
+        </Box>
+      </Box>
+    </Section>
+  );
+}
+
 const STEPS = ["Asmuo", "Darbas", "Kiti duomenys"];
+
+// minimalių Sodros įmokų (nuo MMA) išimtys - kaip darbuotojo kortelėje
+const GRINDYS_REASONS = [
+  ["other_employer", "Dirba pas kitą darbdavį"],
+  ["pension", "Gauna senatvės / netekto darbingumo pensiją"],
+  ["under_24", "Jaunesnis nei 24 m."],
+  ["participation", "0–55 % dalyvumo lygis"],
+  ["childcare", "Gauna motinystės / tėvystės / vaiko priežiūros išmoką"],
+];
+const OTHER_EMPLOYER_2027 = "Nuo 2027-01-01: jei bendros pajamos visose darbovietėse mažesnės už MMA, trūkstamas įmokas "
+  + "apskaičiuos Sodra ir atsiųs sąskaitą įmonei.";
+
+function ageAt(birth, onDate) {
+  if (!birth || !onDate) return null;
+  const b = new Date(`${birth}T12:00:00`);
+  const d = new Date(`${onDate}T12:00:00`);
+  let a = d.getFullYear() - b.getFullYear();
+  if (d.getMonth() < b.getMonth() || (d.getMonth() === b.getMonth() && d.getDate() < b.getDate())) a -= 1;
+  return a;
+}
 
 // ---------- Dialogas ----------
 export default function NewEmployeeDialog({ open, onClose, onCreated }) {
@@ -260,19 +317,7 @@ export default function NewEmployeeDialog({ open, onClose, onCreated }) {
   const [error, setError] = useState("");
   const [co, setCo] = useState({ m: 3, a: 1 });   // įmonės apskaitinis laikotarpis (DU nustatymai)
   const set = (v) => setF((s) => ({ ...s, ...v }));
-  const setHours = (h) => setF((s) => {
-    const v = h;                                                  // daugiau nei 1 etatas - klaida (ne apribojimas)
-    return { ...s, weekly_hours: v, week: spread(Number(v) || 0, s.days) };
-  });
-  const setFull = (h) => setF((s) => {
-    const wasFull = Number(s.weekly_hours) === Number(s.full_time_hours);
-    const wk = h !== "" && (wasFull || Number(s.weekly_hours) > Number(h)) ? h : s.weekly_hours;
-    return { ...s, full_time_hours: h, weekly_hours: wk, week: spread(Number(wk) || 0, s.days) };
-  });
   const fullH = Number(f.full_time_hours) || 40;
-  const setDays = (days) => setF((s) => ({ ...s, days, week: spread(Number(s.weekly_hours) || 0, days) }));
-  const toggleDay = (i) => setDays(f.days.map((x, j) => (j === i ? !x : x)));
-  const setDayHours = (i, v) => setF((s) => ({ ...s, week: s.week.map((h, j) => (j === i ? v : h)) }));
 
   useEffect(() => {
     if (!open) return;
@@ -286,10 +331,12 @@ export default function NewEmployeeDialog({ open, onClose, onCreated }) {
   const fixedTerm = ["02", "04", "05"].includes(f.sodra_contract_type) || f.sodra_contract_subtype?.endsWith("1");
   const needsEnd = f.sodra_contract_type === "02" || f.sodra_contract_subtype?.endsWith("1");
   const workload = Number(f.weekly_hours || 0) / Number(f.full_time_hours || 40);
-  const workDays = f.days.filter(Boolean).length;
+  const monthDays = modeOf(f) === "monthly";
+  const workDays = monthDays ? 5 : f.days.filter(Boolean).length;     // mėnesio dienos: atostogos - pagal 5 d. savaitę
+  const weekDaysForLeave = f.work_regime === "standard" && workDays >= 6 ? 6 : 5;
+  const baseDays = weekDaysForLeave === 6 ? 24 : 20;
   // iki 6 mėn. išbandymas - nuo 2026-11-01 ir tik mėnesinei algai (≥ 2 VDU - tikrina vartotojas, žr. paaiškinimą)
   const longProbation = f.start_date >= LONG_PROBATION_FROM && f.pay_form === "monthly";
-  const weekSum = f.week.reduce((a, h, i) => a + (f.days[i] ? Number(h) || 0 : 0), 0);
   const pm = f.period_custom ? Number(f.period_months) : co.m;
   const pa = f.period_custom ? norm(pm, f.period_anchor) : norm(co.m, co.a);
   const monthlyGross = f.pay_form === "monthly" ? Number(f.base_amount) : Number(f.base_amount) * Number(f.weekly_hours || 0) * 52 / 12;
@@ -302,11 +349,11 @@ export default function NewEmployeeDialog({ open, onClose, onCreated }) {
         personal_code: f.is_foreigner ? "" : f.personal_code, birth_date: f.is_foreigner ? f.birth_date : "",
         start_date: f.start_date, weekly_days: f.work_regime === "standard" && workDays >= 6 ? 6 : 5,
         has_disability: ["d30_55", "d0_25"].includes(f.npd_mode), single_parent: f.single_parent,
-        extended_leave_days: f.extended_leave_days, extra_leave_days: f.extra_leave_days,
+        extended_leave_days: f.ext_on ? f.extended_leave_days : "", extra_leave_days: f.extra_on ? f.extra_leave_days : "",
       }).then(setLeave).catch(() => setLeave(null));
     }, 250);
     return () => clearTimeout(t);
-  }, [open, f.personal_code, f.is_foreigner, f.birth_date, f.start_date, f.npd_mode, f.single_parent, f.extended_leave_days, f.extra_leave_days, f.work_regime, workDays]);
+  }, [open, f.personal_code, f.is_foreigner, f.birth_date, f.start_date, f.npd_mode, f.single_parent, f.extended_leave_days, f.extra_leave_days, f.ext_on, f.extra_on, f.work_regime, workDays]);
 
   // trūkstami laukai pagal žingsnį
   const missing = [[], [], []];
@@ -316,14 +363,9 @@ export default function NewEmployeeDialog({ open, onClose, onCreated }) {
   if (!f.position_id && !f.lpk_code) missing[1].push("pareigos");
   if (!f.start_date) missing[1].push("darbo pradžia");
   if (!(Number(f.base_amount) > 0)) missing[1].push("atlyginimas");
-  if (!(Number(f.weekly_hours) > 0)) missing[1].push("darbo valandos");
-  if (Number(f.weekly_hours) > fullH) missing[1].push(`daugiausia ${fullH} val./sav. vienoje sutartyje`);
-  if (f.work_regime === "standard" && workDays > 6) missing[1].push("ne daugiau kaip 6 darbo dienos per savaitę");
-  if (f.shortened && !(fullH >= 20 && fullH < 40)) missing[1].push("sutrumpinta norma – nuo 20 iki 39 val.");
-  if (f.work_regime === "standard" && Number(f.weekly_hours) > 0) {
-    if (!workDays || Math.abs(weekSum - Number(f.weekly_hours)) > 0.01) missing[1].push("darbo dienų valandos (suma nesutampa)");
-    if (f.week.some((h, i) => f.days[i] && Number(h) > 12)) missing[1].push("ne daugiau 12 val. per dieną");
-  }
+  missing[1].push(...workTimeErrors(f));
+  if (f.ext_on && !(Number(f.extended_leave_days) > baseDays)) missing[1].push(`pailgintos atostogos – daugiau nei ${baseDays} d. d.`);
+  if (f.extra_on && !(Number(f.extra_leave_days) > 0)) missing[1].push("papildomos atostogų dienos");
   if (type?.subtypes && !f.sodra_contract_subtype) missing[1].push("ar sutartis terminuota");
   if (needsEnd && !f.end_date) missing[1].push("darbo pabaiga");
   if (Number(f.probation_months) > 3 && !longProbation) missing[1].push("išbandymas – daugiausia 3 mėn.");
@@ -340,6 +382,7 @@ export default function NewEmployeeDialog({ open, onClose, onCreated }) {
         ...(f.is_foreigner ? { birth_date: f.birth_date, gender: f.gender } : {}),
         email: f.email, phone: f.phone.replace(/\D/g, "").length > 6 ? f.phone.replace(/\s/g, "") : "",
         data_status: manual ? "complete" : "awaiting_employee",
+        grindys_exempt_reason: f.grindys_exempt_reason || null,
         ...(manual ? {
           iban: f.iban, address: f.address, npd_mode: f.npd_mode, pension_accumulation: f.pension_accumulation,
           single_parent: f.single_parent, has_disability: ["d30_55", "d0_25"].includes(f.npd_mode),
@@ -355,15 +398,14 @@ export default function NewEmployeeDialog({ open, onClose, onCreated }) {
         employee: emp.id, start_date: f.start_date, end_date: f.end_date || null,
         sodra_contract_type: f.sodra_contract_type, sodra_contract_subtype: f.sodra_contract_subtype, status: "active",
         probation_months: Number(f.probation_months) || 0, work_time_mode: f.work_regime === "summed" ? "02" : "01",
-        extra_leave_days: Number(f.extra_leave_days) || 0,
-        extended_leave_days: f.extended_leave_days ? Number(f.extended_leave_days) : null,
+        extra_leave_days: f.extra_on ? Number(f.extra_leave_days) || 0 : 0,
+        extended_leave_days: f.ext_on && f.extended_leave_days ? Number(f.extended_leave_days) : null,
         ...(f.work_regime === "summed" && f.period_custom
           ? { summed_period_months: Number(f.period_months), summed_period_anchor: norm(Number(f.period_months), f.period_anchor) } : {}),
       });
       await payrollApi.createTerms({
         contract: c.id, valid_from: f.start_date, position: pos.id, pay_form: f.pay_form, base_amount: f.base_amount,
-        workload: workload.toFixed(3), full_time_hours: f.full_time_hours, work_regime: f.work_regime,
-        week_hours: f.work_regime === "standard" && !isStdWeek(f.days, f.week) ? f.week.map((h, i) => (f.days[i] ? Number(h) || 0 : 0)) : null,
+        ...toTerms(f),
       });
       onCreated(emp.id);
     } catch (e) { setError(apiError(e)); } finally { setSaving(false); }
@@ -376,6 +418,13 @@ export default function NewEmployeeDialog({ open, onClose, onCreated }) {
   const positionLabel = f.position_name || f.custom_title || f.lpk_title;
   const sd1 = prevWorkday(f.start_date);
   const sd1Late = !!sd1 && sd1 < today();              // 1-SD - ne vėliau kaip prieš 1 darbo dieną
+  // alga < MMA: Sodros įmokos ne mažiau kaip nuo MMA, skirtumą moka įmonė (nebent taikoma išimtis)
+  const mma = est?.mma || 1153;
+  const belowMma = monthlyGross > 0 && monthlyGross < mma;
+  const sodraRate = 0.195 + (fixedTerm ? 0.0249 : 0.0177);                  // darbuotojo VSD+PSD + darbdavio
+  const grindys = belowMma && !f.grindys_exempt_reason ? Math.round((mma - monthlyGross) * sodraRate * 100) / 100 : 0;
+  const costShown = est ? Math.max(est.cost, monthlyGross * (1 + sodraRate - 0.195) + grindys) : 0;
+  const age = ageAt(f.is_foreigner ? f.birth_date : pc?.birth_date, f.start_date);
 
   return (
     <Dialog open={open} onClose={onClose} fullWidth maxWidth="lg" disableScrollLock
@@ -515,7 +564,7 @@ export default function NewEmployeeDialog({ open, onClose, onCreated }) {
                   )}
                 </Section>
 
-                <Section title="Atlyginimas ir darbo laikas">
+                <Section title="Atlyginimas" desc="Kiek mokama „ant popieriaus“">
                   <Stack direction={{ xs: "column", sm: "row" }} gap={2} alignItems={{ sm: "center" }}>
                     <ToggleButtonGroup exclusive size="small" value={f.pay_form} onChange={(_, v) => v && set({ pay_form: v })}
                       sx={{ "& .MuiToggleButton-root": { textTransform: "none", px: 1.75 } }}>
@@ -526,106 +575,50 @@ export default function NewEmployeeDialog({ open, onClose, onCreated }) {
                       type="number" value={f.base_amount} onChange={(e) => set({ base_amount: e.target.value })} sx={{ flex: 1 }}
                       InputProps={{ endAdornment: <InputAdornment position="end">{f.pay_form === "monthly" ? "€ / mėn." : "€ / val."}</InputAdornment> }} />
                   </Stack>
-                  <Box>
-                    <Stack direction="row" gap={2} alignItems="center" flexWrap="wrap">
-                      <TextField label="Valandų per savaitę" type="number" value={f.weekly_hours} sx={{ width: 170 }} required
-                        onChange={(e) => setHours(e.target.value)} inputProps={{ min: 1 }} error={Number(f.weekly_hours) > fullH} />
-                      <Stack direction="row" gap={1}>
-                        {[fullH, ...QUICK_HOURS.filter((h) => h < fullH)].map((h) => (
-                          <Chip key={h} label={h} clickable color={Number(f.weekly_hours) === h ? "primary" : "default"}
-                            variant={Number(f.weekly_hours) === h ? "filled" : "outlined"} onClick={() => setHours(h)} />
-                        ))}
-                      </Stack>
-                      <Typography variant="body2" color="text.secondary">
-                        = {workload === 1 ? "visas etatas" : `${String(Math.round(workload * 1000) / 1000).replace(".", ",")} etato`}
-                      </Typography>
-                    </Stack>
-                    {Number(f.weekly_hours) > fullH && (
-                      <Typography sx={{ fontSize: 12, color: "#B42318", mt: .75 }}>
-                        Vienoje sutartyje – daugiausia 1 etatas ({fullH} val./sav.). Papildomas darbas toje pačioje įmonėje įforminamas atskiru susitarimu.
-                      </Typography>
-                    )}
-                    {!f.shortened ? (
-                      <Link component="button" type="button" variant="caption" onClick={() => { set({ shortened: true }); setFull(36); }} sx={{ mt: 0.5 }}>
-                        Pareigybei taikoma sutrumpinta darbo laiko norma
-                      </Link>
-                    ) : (
-                      <Box sx={{ mt: 1.25, p: 1.5, borderRadius: 2, bgcolor: "#F8FAFC", border: "1px solid #EAECF0" }}>
-                        <Stack direction="row" gap={1.5} alignItems="center" flexWrap="wrap">
-                          <TextField size="small" label="Visas etatas, val./sav." type="number" value={f.full_time_hours} sx={{ width: 170, bgcolor: "#FFFFFF" }}
-                            onChange={(e) => setFull(e.target.value)} inputProps={{ min: 20, max: 39 }}
-                            error={!(fullH >= 20 && fullH < 40)} />
-                          {[38, 36, 30, 24].map((h) => (
-                            <Chip key={h} size="small" label={h} clickable onClick={() => setFull(h)}
-                              color={fullH === h ? "primary" : "default"} variant={fullH === h ? "filled" : "outlined"} />
-                          ))}
-                          <Button size="small" onClick={() => { set({ shortened: false }); setFull(40); }} sx={{ textTransform: "none", ml: "auto" }}>Atšaukti</Button>
-                        </Stack>
-                        <Typography sx={{ fontSize: 12, color: "#667085", mt: 1 }}>
-                          Tik jei teisės aktai šiai pareigybei nustato trumpesnį visą darbo laiką (pvz. pedagogams – 36 val.).
-                          Tai ne nepilnas etatas – nepilnam etatui sumažinkite „Valandų per savaitę“.
-                        </Typography>
-                      </Box>
-                    )}
-                  </Box>
                   {minWage && <Alert severity="warning">Alga mažesnė už minimalią (MMA) šiam darbo laikui.</Alert>}
-                  <Box>
-                    <Typography sx={{ fontSize: 13.5, fontWeight: 500, mb: 1 }}>Darbo laiko apskaita</Typography>
-                    <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" }, gap: 1.5 }}>
-                      {[["standard", "Standartinė", "Darbo dienomis pagal kalendorių (pvz. Pr–Pn po 8 val.). Darbo laikas – pagal sutartį."],
-                        ["summed", "Suminė", "Pamainomis pagal grafiką. Valandų norma skaičiuojama per apskaitinį laikotarpį (pvz. 3 mėn.)."]].map(([v, t, d]) => {
-                        const on = f.work_regime === v;
-                        return (
-                          <Box key={v} onClick={() => set({ work_regime: v })}
-                            sx={{ p: 1.5, borderRadius: 2, cursor: "pointer", border: "1.5px solid", borderColor: on ? "#1570EF" : "#EAECF0", bgcolor: on ? "#F5F8FF" : "#FFFFFF" }}>
-                            <Stack direction="row" alignItems="center" gap={1}>
-                              <Box sx={{ width: 16, height: 16, borderRadius: "50%", border: "2px solid", borderColor: on ? "#1570EF" : "#D0D5DD", display: "grid", placeItems: "center" }}>
-                                {on && <Box sx={{ width: 8, height: 8, borderRadius: "50%", bgcolor: "#1570EF" }} />}
-                              </Box>
-                              <Typography sx={{ fontSize: 14, fontWeight: 600 }}>{t}</Typography>
-                            </Stack>
-                            <Typography sx={{ fontSize: 12.5, color: "#667085", mt: .4, ml: 3 }}>{d}</Typography>
-                          </Box>
-                        );
-                      })}
+                  {belowMma && (
+                    <Box sx={{ p: 1.5, borderRadius: 2, border: "1px solid", bgcolor: f.grindys_exempt_reason ? "#F8FAFC" : "#FFFAEB",
+                      borderColor: f.grindys_exempt_reason ? "#EAECF0" : "#FEDF89" }}>
+                      <Typography sx={{ fontSize: 13.5, fontWeight: 600, color: "#101828" }}>
+                        Alga per mėnesį ({money(monthlyGross)}) mažesnė už MMA ({money(mma)})
+                      </Typography>
+                      <Typography sx={{ fontSize: 12.5, color: "#475467", mt: .4 }}>
+                        {f.grindys_exempt_reason
+                          ? "Taikoma išimtis – Sodros įmokos skaičiuojamos nuo faktinės algos."
+                          : `Sodros įmokos bus skaičiuojamos nuo MMA: įmonė papildomai mokės ≈ ${money(grindys)} per mėnesį. `
+                            + "Darbuotojo atlyginimas dėl to nemažėja."}
+                      </Typography>
+                      <TextField select size="small" fullWidth label="Minimalių įmokų išimtis" value={f.grindys_exempt_reason}
+                        sx={{ mt: 1.25, bgcolor: "#FFFFFF" }} SelectProps={{ MenuProps: MENU_PROPS }}
+                        onChange={(e) => set({ grindys_exempt_reason: e.target.value })}>
+                        <MenuItem value="">Netaikoma – įmokos ne mažiau kaip nuo MMA</MenuItem>
+                        {GRINDYS_REASONS.map(([v, l]) => <MenuItem key={v} value={v}>{l}</MenuItem>)}
+                      </TextField>
+                      {age !== null && age < 24 && !f.grindys_exempt_reason && (
+                        <Link component="button" type="button" variant="body2" sx={{ mt: .75 }}
+                          onClick={() => set({ grindys_exempt_reason: "under_24" })}>
+                          Darbuotojui {age} m. – taikyti išimtį „Jaunesnis nei 24 m.“
+                        </Link>
+                      )}
+                      {f.grindys_exempt_reason === "other_employer" && (
+                        <Typography sx={{ fontSize: 12, color: "#B54708", mt: .75 }}>{OTHER_EMPLOYER_2027}</Typography>
+                      )}
                     </Box>
-                    {f.work_regime === "standard" && (
-                      <Box mt={2}>
-                        <WeekEditor days={f.days} week={f.week} total={Number(f.weekly_hours) || 0}
-                          onToggle={toggleDay} onHour={setDayHours} onTemplate={setDays} />
-                      </Box>
-                    )}
-                    {f.work_regime === "summed" && (
-                      <SummedPeriodBox startDate={f.start_date} months={pm} anchor={pa} custom={f.period_custom}
+                  )}
+                </Section>
+
+                <Section title="Darbo laikas" desc="Kaip ir kiek dirba">
+                  <WorkTimeBlock v={f} set={set} startDate={f.start_date}
+                    periodBox={(
+                      <SummedPeriodBox startDate={f.start_date} months={pm} anchor={pa} custom={f.period_custom} weekly={Number(f.weekly_hours) || 0}
                         onCustom={() => set({ period_custom: true, period_months: co.m, period_anchor: norm(co.m, co.a) })}
                         onReset={() => set({ period_custom: false })}
                         onMonths={(m) => set({ period_months: m, period_anchor: 1 })}
                         onAnchor={(a) => set({ period_anchor: a })} />
-                    )}
-                  </Box>
+                    )} />
                 </Section>
 
-                <Section title="Kasmetinės atostogos" desc={leave ? `${leave.total} d. d. per metus` : "Skaičiuojama…"}>
-                  {leave?.parts?.map((p, i) => (
-                    <Stack key={i} direction="row" gap={1} alignItems="center">
-                      <BeachAccessOutlinedIcon sx={{ fontSize: 17, color: "#0E7490" }} />
-                      <Typography sx={{ fontSize: 13.5 }}><b style={{ fontWeight: 500 }}>{p.days} d. d.</b> – {p.reason}</Typography>
-                    </Stack>
-                  ))}
-                  <Box>
-                    <Link component="button" type="button" variant="caption" onClick={() => setLeaveEdit(!leaveEdit)}>
-                      {leaveEdit ? "Paslėpti" : "Pailgintos ar papildomos atostogos"}
-                    </Link>
-                    <Collapse in={leaveEdit}>
-                      <Stack direction={{ xs: "column", sm: "row" }} gap={2} mt={1.5}>
-                        <TextField size="small" label="Pailgintos pagal profesiją, d.d." type="number" value={f.extended_leave_days}
-                          onChange={(e) => set({ extended_leave_days: e.target.value })} helperText="Pvz. mokytojams, medikams (iki 41 d.d.)" fullWidth />
-                        <TextField size="small" label="Papildomai pagal sutartį, d.d." type="number" value={f.extra_leave_days}
-                          onChange={(e) => set({ extra_leave_days: e.target.value })} helperText="Jei įmonė suteikia daugiau" fullWidth />
-                      </Stack>
-                    </Collapse>
-                  </Box>
-                </Section>
+                <LeaveSection leave={leave} f={f} set={set} baseDays={baseDays} />
               </>
             )}
 
@@ -699,9 +692,9 @@ export default function NewEmployeeDialog({ open, onClose, onCreated }) {
           <Stack gap={1} mt={2} sx={{ display: reached < 1 ? "none" : "flex" }}>
             {[["Darbo pradžia", f.start_date || "–"],
               ["Sutartis", `${type?.label || ""}${needsEnd && f.end_date ? ` iki ${f.end_date}` : ""}`],
-              ["Darbo laikas", `${f.weekly_hours || 0} val./sav. · ${workload === 1 ? "visas etatas" : `${String(Math.round(workload * 1000) / 1000).replace(".", ",")} etato`}`],
+              ["Darbo laikas", monthDays ? `${fmtH(rulesMonthHours(f.day_rules))} val./mėn. · ${String(Math.round(workload * 1000) / 1000).replace(".", ",")} etato` : `${fmtH(f.weekly_hours)} val./sav. · ${workload === 1 ? "visas etatas" : `${String(Math.round(workload * 1000) / 1000).replace(".", ",")} etato`}`],
               ["Apskaita", f.work_regime === "summed" ? `Suminė · ${pm} mėn.` : "Standartinė"],
-              ...(f.work_regime === "standard" ? [["Darbo dienos", weekLabel(f.days, f.week)]] : []),
+              ...(f.work_regime === "standard" ? [["Darbo dienos", monthDays ? rulesLabel(f.day_rules) : weekLabel(f.days, f.week)]] : []),
               ...(Number(f.probation_months) ? [["Išbandymas", `${f.probation_months} mėn.`]] : []),
               ["Atlyginimas", Number(f.base_amount) > 0 ? `${money(f.base_amount)} ${f.pay_form === "monthly" ? "/ mėn." : "/ val."}` : "–"],
               ["Atostogos", leave ? `${leave.total} d. d. per metus` : "–"],
@@ -716,7 +709,7 @@ export default function NewEmployeeDialog({ open, onClose, onCreated }) {
             <Box sx={{ mt: 2, p: 1.5, borderRadius: 2, bgcolor: "#F5F8FF" }}>
               <Typography sx={{ fontSize: 12, color: "#475467" }}>Į rankas apytiksliai</Typography>
               <Typography sx={{ fontSize: 22, fontWeight: 600, color: "#1D4ED8" }}>{money(est.net)}</Typography>
-              <Typography sx={{ fontSize: 12, color: "#475467" }}>Įmonei kainuos {money(est.cost)} per mėnesį</Typography>
+              <Typography sx={{ fontSize: 12, color: "#475467" }}>Įmonei kainuos {money(costShown)} per mėnesį{grindys > 0 ? ` (su įmokomis iki MMA)` : ""}</Typography>
             </Box>
           )}
           {reached >= 1 && (<>

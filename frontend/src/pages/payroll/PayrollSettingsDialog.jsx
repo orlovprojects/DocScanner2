@@ -14,7 +14,7 @@ import DuStartSection from "./DuStartSection";
 
 const FIELDS = ["sodra_insurer_code", "edas_username", "vmi_ws_username", "manager_name", "manager_position",
   "representation_basis", "contract_city", "workplace_address", "advance_enabled", "advance_day", "salary_day",
-  "advance_percent", "payout_account", "summed_period_months", "summed_period_anchor", "du_start",
+  "advance_percent", "sick_pay_pct", "payout_account", "summed_period_months", "summed_period_anchor", "du_start",
   "collective_agreement", "training_info", "social_protection_info"];
 
 // sutarčiai būtini laukai (be jų sutarties negalima pažymėti pasirašyta)
@@ -99,11 +99,18 @@ function Card({ children }) {
   return <Box sx={{ border: "1px solid #EAECF0", borderRadius: 2.5, p: 2 }}>{children}</Box>;
 }
 
-function Status({ ok }) {
-  return (
-    <Chip size="small" label={ok ? "Prijungta" : "Neprijungta"}
-      sx={{ fontWeight: 500, bgcolor: ok ? "#ECFDF3" : "#F2F4F7", color: ok ? "#027A48" : "#667085" }} />
-  );
+// prisijungimo būsena: none - neįvesta, unverified - įvesta, bet nepatikrinta, ok, auth_failed - slaptažodis atmestas
+const CONN = {
+  none: { label: "Neprijungta", bg: "#F2F4F7", color: "#667085" },
+  unverified: { label: "Nepatikrinta", bg: "#FFFAEB", color: "#B54708" },
+  ok: { label: "Prijungta", bg: "#ECFDF3", color: "#027A48" },
+  auth_failed: { label: "Slaptažodis atmestas", bg: "#FEF3F2", color: "#B42318" },
+};
+const connState = (username, passwordSet, status) => (!username || !passwordSet ? "none" : status || "unverified");
+
+function Status({ state }) {
+  const c = CONN[state] || CONN.none;
+  return <Chip size="small" label={c.label} sx={{ fontWeight: 500, bgcolor: c.bg, color: c.color }} />;
 }
 
 function PasswordInput({ value, onChange, isSet, helper }) {
@@ -122,6 +129,9 @@ export default function PayrollSettingsDialog({ open, onClose, onSaved, tab: ini
   const [pw, setPw] = useState({ edas: "", vmi: "" });
   const [isSet, setIsSet] = useState({ edas: false, vmi: false });
   const [vmiTest, setVmiTest] = useState(null);
+  const [sodraTest, setSodraTest] = useState(null);
+  const [conn, setConn] = useState({ sodra: "", vmi: "" });   // edas_status / vmi_ws_status: "" | ok | auth_failed
+  const [testing, setTesting] = useState(null);
   const [accounts, setAccounts] = useState([]);
   const [savedPeriod, setSavedPeriod] = useState({});
   const [optOn, setOptOn] = useState({});           // DK 44 papildomų sąlygų jungikliai
@@ -130,26 +140,29 @@ export default function PayrollSettingsDialog({ open, onClose, onSaved, tab: ini
   useEffect(() => {
     if (!open) return;
     setTab(initialTab);
-    setError(""); setPw({ edas: "", vmi: "" }); setVmiTest(null);
+    setError(""); setPw({ edas: "", vmi: "" }); setVmiTest(null); setSodraTest(null);
     payrollApi.bankAccounts().then(setAccounts).catch(() => setAccounts([]));
     payrollApi.settings().then((s) => {
       const texts = Object.fromEntries(TEXT_OPTS.map((k) => [k, cleanText(s[k])]));
-      setF({ ...Object.fromEntries(FIELDS.map((k) => [k, s[k] ?? ""])), ...texts,
+      setF({ ...Object.fromEntries(FIELDS.map((k) => [k, s[k] ?? ""])), ...texts, sick_pay_pct: s.sick_pay_pct ?? "62.06",
         summed_period_months: s.summed_period_months || 3, summed_period_anchor: s.summed_period_anchor || 1 });
       setOptOn(Object.fromEntries(TEXT_OPTS.map((k) => [k, !!texts[k].trim()])));
       setSavedPeriod({ m: s.summed_period_months || 3, a: s.summed_period_anchor || 1 });
       setIsSet({ edas: !!s.edas_password_set, vmi: !!s.vmi_ws_password_set });
+      setConn({ sodra: s.edas_status || "", vmi: s.vmi_ws_status || "" });
     }).catch((e) => setError(apiError(e)));
   }, [open, initialTab]);
 
   const persist = async () => {
-    await payrollApi.saveSettings({
+    const s = await payrollApi.saveSettings({
       ...f,
       du_start: f.du_start || undefined,
+      sick_pay_pct: f.sick_pay_pct === "" ? undefined : String(f.sick_pay_pct).replace(",", "."),
       ...(pw.edas ? { edas_password: pw.edas } : {}),
       ...(pw.vmi ? { vmi_ws_password: pw.vmi } : {}),
     });
-    setIsSet((s) => ({ edas: s.edas || !!pw.edas, vmi: s.vmi || !!pw.vmi }));
+    setIsSet((v) => ({ edas: v.edas || !!pw.edas, vmi: v.vmi || !!pw.vmi }));
+    setConn({ sodra: s?.edas_status || "", vmi: s?.vmi_ws_status || "" });   // pakeitus prisijungimą - vėl „nepatikrinta“
     setPw({ edas: "", vmi: "" });
   };
 
@@ -157,15 +170,28 @@ export default function PayrollSettingsDialog({ open, onClose, onSaved, tab: ini
     try { await persist(); onSaved?.(); onClose(); } catch (e) { setError(apiError(e)); }
   };
 
-  const testVmi = async () => {
-    setVmiTest(null);
-    try { await persist(); setVmiTest(await payrollApi.testVmi()); }
-    catch (e) { setVmiTest({ ok: false, message: apiError(e) }); }
+  // „Patikrinti ryšį“: išsaugo įvestus duomenis ir vieną kartą kreipiasi į Sodrą / VMI
+  const runTest = async (service) => {
+    const setResult = service === "sodra" ? setSodraTest : setVmiTest;
+    setResult(null);
+    setTesting(service);
+    try {
+      await persist();
+      const r = await (service === "sodra" ? payrollApi.testSodra() : payrollApi.testVmi());
+      setResult(r);
+      if (r.status) setConn((c) => ({ ...c, [service]: ["ok", "auth_failed"].includes(r.status) ? r.status : "" }));
+    } catch (e) {
+      setResult({ ok: false, message: apiError(e) });
+    } finally {
+      setTesting(null);
+    }
   };
 
   const missing = f ? REQUIRED.filter(([k]) => !String(f[k] || "").trim()) : [];
-  const sodraOk = !!(f?.edas_username && isSet.edas);
-  const vmiOk = !!(f?.vmi_ws_username && isSet.vmi);
+  const sodraState = connState(f?.edas_username, isSet.edas, conn.sodra);
+  const vmiState = connState(f?.vmi_ws_username, isSet.vmi, conn.vmi);
+  const sodraOk = sodraState === "ok";
+  const vmiOk = vmiState === "ok";
   const meta = TABS.find((x) => x.v === tab);
 
   const badge = (v) => {
@@ -307,6 +333,24 @@ export default function PayrollSettingsDialog({ open, onClose, onSaved, tab: ini
                       </Stack>
                     </Block>
 
+                    <Block title="Ligos išmoka darbdavio lėšomis"
+                      hint="Pirmosios 2 nedarbingumo dienos, sutampančios su darbo dienomis (DK, Ligos ir motinystės socialinio draudimo įstatymas)">
+                      <Stack direction={{ xs: "column", sm: "row" }} gap={2} alignItems={{ sm: "flex-start" }}>
+                        <TextField size="small" label="Ligos išmoka (pirmos 2 d.), % VDU" value={String(f.sick_pay_pct ?? "").replace(".", ",")}
+                          sx={{ width: { sm: 260 } }} inputProps={{ inputMode: "decimal" }}
+                          error={!!f.sick_pay_pct && !(Number(String(f.sick_pay_pct).replace(",", ".")) >= 62.06 && Number(String(f.sick_pay_pct).replace(",", ".")) <= 100)}
+                          helperText="Nuo 62,06 iki 100 %. Konkrečiam nedarbingumui galima nurodyti kitą"
+                          onChange={(e) => set({ sick_pay_pct: e.target.value.replace(/[^\d.,]/g, "") })} />
+                        <Stack direction="row" gap={.75} sx={{ pt: { sm: 1 } }}>
+                          {["62.06", "80", "100"].map((v) => (
+                            <Chip key={v} size="small" label={`${v.replace(".", ",")} %`} clickable onClick={() => set({ sick_pay_pct: v })}
+                              color={Number(String(f.sick_pay_pct).replace(",", ".")) === Number(v) ? "primary" : "default"}
+                              variant={Number(String(f.sick_pay_pct).replace(",", ".")) === Number(v) ? "filled" : "outlined"} />
+                          ))}
+                        </Stack>
+                      </Stack>
+                    </Block>
+
                     <Block title="Suminė darbo laiko apskaita" hint="Apskaitinis laikotarpis – per jį skaičiuojama valandų norma ir viršvalandžiai">
                       <SuminePeriodSection months={f.summed_period_months} anchor={f.summed_period_anchor}
                         savedMonths={savedPeriod.m} savedAnchor={savedPeriod.a} onChange={set} />
@@ -318,7 +362,7 @@ export default function PayrollSettingsDialog({ open, onClose, onSaved, tab: ini
                 {tab === "integrations" && (
                   <>
                     <Card>
-                      <Block title="Sodra (EDAS)" hint="SAM, 1-SD, 2-SD, 9-SD, 12-SD, NP-SD2, SDUP" action={<Status ok={sodraOk} />}>
+                      <Block title="Sodra (EDAS)" hint="SAM, 1-SD, 2-SD, 9-SD, 12-SD, NP-SD2" action={<Status state={sodraState} />}>
                         <TextField size="small" label="Draudėjo kodas" value={f.sodra_insurer_code} sx={{ maxWidth: { sm: "calc(50% - 8px)" } }}
                           inputProps={{ maxLength: 7, inputMode: "numeric" }}
                           onChange={(e) => set({ sodra_insurer_code: e.target.value.replace(/\D/g, "") })}
@@ -332,14 +376,28 @@ export default function PayrollSettingsDialog({ open, onClose, onSaved, tab: ini
                         <Typography sx={{ fontSize: 12, color: "#667085", mt: -1 }}>
                           EDAS: Naudotojo nustatymai → pažymėkite „Naudoti pranešimų teikimo naudojant tinklinę sąsają paslaugą“ ir susikurkite slaptažodį.
                         </Typography>
-                        <Alert severity="info" sx={{ py: 0 }}>
-                          Tiesioginis teikimas į Sodrą bus įjungtas netrukus. Kol kas atsisiųskite .ffdata ir įkelkite į EDAS.
-                        </Alert>
+                        {sodraState === "auth_failed" && (
+                          <Alert severity="error" sx={{ py: 0 }}>
+                            Sodra atmetė prisijungimą. Įveskite slaptažodį iš naujo – kol jis nepakeistas, užklausos nesiunčiamos
+                            (po 5 klaidingų bandymų Sodra paslaugą išjungia ir ją tenka įjungti iš naujo EDAS).
+                          </Alert>
+                        )}
+                        <Stack direction="row" gap={1.5} alignItems="center">
+                          <Button size="small" variant="outlined" onClick={() => runTest("sodra")} sx={{ textTransform: "none", flexShrink: 0 }}
+                            disabled={testing !== null || !f.edas_username || (!isSet.edas && !pw.edas) || (sodraState === "auth_failed" && !pw.edas)}>
+                            {testing === "sodra" ? "Tikrinama…" : "Patikrinti ryšį"}
+                          </Button>
+                          {sodraTest && <Typography variant="body2" color={sodraTest.ok ? "success.main" : "error"}>{sodraTest.message}</Typography>}
+                        </Stack>
+                        <Typography sx={{ fontSize: 12, color: "#667085", mt: -1 }}>
+                          Išsiųstas pranešimas į EDAS patenka kaip ruošinys – jį dar reikia pasirašyti EDAS (nuorodą pateiks DokSkenas).
+                          SDUP kol kas teikiamas įkeliant JSON failą į EDAS.
+                        </Typography>
                       </Block>
                     </Card>
 
                     <Card>
-                      <Block title="VMI (EDS)" hint="GPM313, GPM312" action={<Status ok={vmiOk} />}>
+                      <Block title="VMI (EDS)" hint="GPM313, GPM312" action={<Status state={vmiState} />}>
                         <Stack direction={{ xs: "column", sm: "row" }} gap={2}>
                           <TextField size="small" label="EDS žiniatinklio naudotojas" value={f.vmi_ws_username} fullWidth autoComplete="off"
                             helperText=" " onChange={(e) => set({ vmi_ws_username: e.target.value.trim() })} />
@@ -348,13 +406,21 @@ export default function PayrollSettingsDialog({ open, onClose, onSaved, tab: ini
                         <Typography sx={{ fontSize: 12, color: "#667085", mt: -1 }}>
                           EDS: Nustatymai → Mano duomenys → pažymėkite žiniatinklio paslaugą ir susikurkite atskirą vardą bei slaptažodį.
                         </Typography>
+                        {vmiState === "auth_failed" && (
+                          <Alert severity="error" sx={{ py: 0 }}>
+                            VMI atmetė prisijungimą. Įveskite slaptažodį iš naujo – kol jis nepakeistas, užklausos nesiunčiamos.
+                          </Alert>
+                        )}
                         <Stack direction="row" gap={1.5} alignItems="center">
-                          <Button size="small" variant="outlined" onClick={testVmi} sx={{ textTransform: "none" }}
-                            disabled={!f.vmi_ws_username || (!isSet.vmi && !pw.vmi)}>
-                            Patikrinti ryšį
+                          <Button size="small" variant="outlined" onClick={() => runTest("vmi")} sx={{ textTransform: "none", flexShrink: 0 }}
+                            disabled={testing !== null || !f.vmi_ws_username || (!isSet.vmi && !pw.vmi) || (vmiState === "auth_failed" && !pw.vmi)}>
+                            {testing === "vmi" ? "Tikrinama…" : "Patikrinti ryšį"}
                           </Button>
                           {vmiTest && <Typography variant="body2" color={vmiTest.ok ? "success.main" : "error"}>{vmiTest.message}</Typography>}
                         </Stack>
+                        <Typography sx={{ fontSize: 12, color: "#667085", mt: -1 }}>
+                          Išsiųstą deklaraciją dar reikia patvirtinti EDS: Deklaravimas → Patvirtinti užpildytą formą.
+                        </Typography>
                       </Block>
                     </Card>
 

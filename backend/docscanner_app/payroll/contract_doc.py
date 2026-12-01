@@ -63,6 +63,7 @@ class ContractDocData:
     summed: bool = False                                 # suminė darbo laiko apskaita
     summed_months: int = 3
     day_hours: list = field(default_factory=list)       # 7 dienų valandos (standartinė apskaita)
+    day_rules_text: str = ""                             # tam tikromis mėnesio dienomis
     pay_once: bool = False                               # DU - kartą per mėnesį (tik pažymėjus darbuotojo prašymą)
     collective_agreement: str = ""                       # taikoma kolektyvinė sutartis (jei yra)
     pay_items: list = field(default_factory=list)       # garantuoti nuolatiniai priedai: [(pavadinimas, suma tekstu)]
@@ -180,6 +181,8 @@ def _contract(d):
     ] if x)
     fixed = bool(d.end_date) and (d.contract_type == "02" or (d.contract_subtype or "").endswith("1"))
     hours = f"{num(d.weekly_hours)} val. per savaitę" + ("" if d.full_time else " (ne visas darbo laikas)")
+    if d.day_rules_text:
+        hours += f"; darbo dienos – {_lower1(d.day_rules_text)}"
     if d.summed:
         hours += f"; taikoma suminė darbo laiko apskaita, apskaitinis laikotarpis – {d.summed_months} mėn."
 
@@ -238,6 +241,8 @@ def _notice(d):
     if d.summed:
         regime = (f"suminė darbo laiko apskaita, apskaitinis laikotarpis – {d.summed_months} mėn.; dirbama pagal darbdavio "
                   "patvirtintus darbo (pamainų) grafikus, su kuriais supažindinama ne vėliau kaip prieš 7 dienas")
+    elif d.day_rules_text:
+        regime = f"darbas tam tikromis mėnesio dienomis – {_lower1(d.day_rules_text)}".rstrip(".")
     else:
         days = _days_text(d.day_hours)
         regime = f"nekintanti darbo dienos trukmė{': ' + days if days else ''}".rstrip(".")
@@ -303,3 +308,85 @@ def render_contract_html(d):
     e = escape(file_title(d))
     return (f"<!DOCTYPE html><html lang='lt'><head><meta charset='utf-8'><title>{e}</title>{STYLE}</head>"
             f"<body>{_contract(d)}{_notice(d)}</body></html>")
+
+
+# ============================================================
+# Susitarimas dėl darbo sutarties pakeitimo + pranešimas apie pakeistas darbo sąlygas
+# ============================================================
+
+def _hours_text(d):
+    return f"{num(d.weekly_hours)} val. per savaitę" + ("" if d.full_time else " (ne visas darbo laikas)")
+
+
+def _regime_text(d):
+    if d.summed:
+        return f"suminė darbo laiko apskaita, apskaitinis laikotarpis – {d.summed_months} mėn.; pagal darbo (pamainų) grafikus"
+    if d.day_rules_text:
+        return f"darbas tam tikromis mėnesio dienomis – {_lower1(d.day_rules_text)}".rstrip(".")
+    days = _days_text(d.day_hours)
+    return f"nekintanti darbo dienos trukmė{': ' + days if days else ''}".rstrip(".")
+
+
+def amendment_changes(old, new):
+    """Pasikeitusios sutarties sąlygos: [(sąlyga, buvo, bus)] - tik tai, kas iš tikrųjų skiriasi."""
+    e = lambda v: escape(str(v or ""))  # noqa: E731
+    pairs = [
+        ("Darbo funkcija (pareigos)", e(old.position), e(new.position)),
+        ("Darbo užmokestis", _pay(old, e).split(" Kiti priedai")[0], _pay(new, e).split(" Kiti priedai")[0]),
+        ("Darbo laiko norma", _hours_text(old), _hours_text(new)),
+        ("Darbo laiko režimas", _regime_text(old), _regime_text(new)),
+    ]
+    return [(k, a, b) for k, a, b in pairs if a != b]
+
+
+def render_amendment_html(old, new, changes, *, number, sign_date, valid_from):
+    e = lambda v: escape(str(v or ""))  # noqa: E731
+    d = new
+    employer = ", ".join(x for x in [e(d.employer_name), f"įmonės kodas {e(d.employer_code)}" if d.employer_code else ""] if x)
+    ident = f"asmens kodas {e(d.personal_code)}" if d.personal_code else f"gimimo data {d.birth_date}"
+    contract_ref = f"{lt_date(d.sign_date)} darbo sutarties Nr. {e(d.number)}" if d.sign_date else f"darbo sutarties Nr. {e(d.number)}"
+    rows = "".join(f"<tr><td class='k'>{k}</td><td>{a}</td><td>{b}</td></tr>" for k, a, b in changes)
+    table = (f"<table class='info'><tr><td class='k'>Sąlyga</td><td class='k'>Buvo</td><td class='k'>Nuo {lt_date(valid_from)}</td></tr>"
+             f"{rows}</table>")
+    pts = [
+        f"Šalys susitaria nuo {lt_date(valid_from)} pakeisti šias {contract_ref} sąlygas:{table}",
+        "Kitos darbo sutarties sąlygos lieka nepakeistos.",
+        f"Susitarimas įsigalioja {lt_date(valid_from)}, yra neatskiriama darbo sutarties dalis ir sudaromas dviem "
+        "egzemplioriais – po vieną kiekvienai šaliai (Darbo kodekso 45 straipsnis).",
+    ]
+    keep = ' class="keep"'
+    body = "".join(f"<p{keep if i == len(pts) else ''}>{i}. {t}</p>" for i, t in enumerate(pts, 1))
+    agreement = f"""
+<section class="page">
+<h1>SUSITARIMAS DĖL DARBO SUTARTIES PAKEITIMO</h1>
+<p class="c">{lt_date(sign_date)} Nr. {e(number)}<br>{e(d.city)}</p>
+<p>Darbdavys {employer}, kuriai atstovauja {_lower1(e(d.manager_position)) or BLANK} {e(d.manager_name) or BLANK}{_acting(d)},</p>
+<p>ir Darbuotojas {e(d.employee_name)}, {ident},</p>
+<p>susitarė:</p>
+{body}
+{_signatures(("Darbdavys", _rep(d)), ("Darbuotojas", e(d.employee_name)))}
+</section>"""
+    info = []
+    for k, _a, b in changes:
+        if k == "Darbo užmokestis":
+            info.append(("Darbo užmokestis", b + " Padidintas apmokėjimas už viršvalandžius, darbą naktį, poilsio ir švenčių "
+                                              "dienomis – DK 144 str."))
+        elif k in ("Darbo laiko norma", "Darbo laiko režimas"):
+            if not any(x[0] == "Darbo laikas" for x in info):
+                info.append(("Darbo laikas", f"Norma – {num(d.weekly_hours)} val. per savaitę"
+                             + ("" if d.full_time else " (ne visas darbo laikas)") + f". Režimas – {_regime_text(d)}."))
+        else:
+            info.append((k, b))
+    trs = "".join(f"<tr><td class='k'>{k}</td><td>{v}</td></tr>" for k, v in info)
+    notice = f"""
+<section class="page">
+<h1>PRANEŠIMAS APIE DARBO SĄLYGŲ PAKEITIMĄ</h1>
+<p class="c">Prie {contract_ref} (Darbo kodekso 44 straipsnio 3 dalis)</p>
+<p>Darbuotojui {e(d.employee_name)} pranešama, kad nuo {lt_date(valid_from)} keičiasi šios darbo sąlygos:</p>
+<table class="info">{trs}</table>
+<p class="keep">Kitos darbo sąlygos, nurodytos pranešime apie darbo sąlygas, nesikeičia.</p>
+{_signatures(("Pranešimą įteikė", _rep(d)), ("Pranešimą gavau", e(d.employee_name), "(parašas, data)"))}
+</section>"""
+    title = escape(f"Susitarimas dėl darbo sutarties pakeitimo – {d.employee_name} – {valid_from}")
+    return (f"<!DOCTYPE html><html lang='lt'><head><meta charset='utf-8'><title>{title}</title>{STYLE}</head>"
+            f"<body>{agreement}{notice}</body></html>")

@@ -7205,98 +7205,55 @@ def invoice_line_items(request, pk):
 # Invoice — Бизнес-действия
 # ════════════════════════════════════════════════════════════
 
+def _credit_matches_legacy_source(invoice):
+    """
+    Kreditinė iš senos sąskaitos (prieš kainos režimus), kurios eilutės ir
+    bendra nuolaida nepakeistos - sumos paliekamos kaip originalo, kad
+    kreditinė tiksliai padengtų originalą.
+    """
+    from decimal import Decimal
+
+    src = invoice.source_invoice
+    if not src or invoice.price_input_mode or src.price_input_mode:
+        return False
+
+    a = list(invoice.line_items.order_by("sort_order", "id"))
+    b = list(src.line_items.order_by("sort_order", "id"))
+    if len(a) != len(b):
+        return False
+
+    zero = Decimal("0")
+
+    def key(li):
+        return (
+            abs(li.quantity or zero),
+            abs(li.subtotal or zero),
+            abs(li.vat or zero),
+        )
+
+    if any(key(x) != key(y) for x, y in zip(a, b)):
+        return False
+
+    return abs(invoice.invoice_discount_wo_vat or zero) == abs(src.invoice_discount_wo_vat or zero)
+
+
 def _recalculate_credit_draft_totals(invoice):
     """
     Perskaičiuoja kreditinės sumas prieš išrašymą.
 
-    Eilučių subtotal lieka prieš bendrą dokumento nuolaidą.
-    Bendra nuolaida proporcingai paskirstoma pagal PVM tarifus.
+    Eilučių subtotal/vat/total lieka prieš bendrą dokumento nuolaidą.
+    Bendra nuolaida paskirstoma eilutėms tuo pačiu metodu kaip redaktoriuje
+    (utils/invoice_math.py), antraštė = eilučių suma. Juodraštyje sumos teigiamos.
     """
-    from decimal import Decimal, ROUND_HALF_UP
+    from .utils.invoice_math import compute_invoice_totals
 
-    MONEY = Decimal("0.01")
-    ZERO = Decimal("0")
+    _per_line, header = compute_invoice_totals(invoice)
 
-    def dec(value):
-        if value in (None, ""):
-            return ZERO
-        return Decimal(str(value))
-
-    def round_money(value):
-        return Decimal(value).quantize(
-            MONEY,
-            rounding=ROUND_HALF_UP,
-        )
-
-    invoice_lines = list(
-        invoice.line_items.order_by("sort_order", "id")
-    )
-
-    sum_net = sum(
-        (
-            abs(dec(line.subtotal))
-            for line in invoice_lines
-        ),
-        ZERO,
-    )
-
-    invoice_discount = min(
-        abs(dec(invoice.invoice_discount_wo_vat)),
-        sum_net,
-    )
-
-    amount_wo_vat = round_money(
-        sum_net - invoice_discount
-    )
-
-    vat_groups = {}
-
-    for line in invoice_lines:
-        line_net = abs(dec(line.subtotal))
-
-        vat_percent = dec(
-            line.vat_percent
-            if line.vat_percent is not None
-            else invoice.vat_percent or 0
-        )
-
-        vat_percent = abs(vat_percent)
-
-        if vat_percent not in vat_groups:
-            vat_groups[vat_percent] = ZERO
-
-        vat_groups[vat_percent] += line_net
-
-    vat_amount = ZERO
-
-    if (
-        invoice.pvm_tipas == "taikoma"
-        and sum_net > ZERO
-    ):
-        for vat_percent, group_net in vat_groups.items():
-            ratio = group_net / sum_net
-
-            discounted_group_net = round_money(
-                group_net -
-                invoice_discount * ratio
-            )
-
-            group_vat = round_money(
-                discounted_group_net *
-                vat_percent /
-                Decimal("100")
-            )
-
-            vat_amount += group_vat
-
-    vat_amount = round_money(vat_amount)
-    amount_with_vat = round_money(
-        amount_wo_vat + vat_amount
-    )
-
-    invoice.amount_wo_vat = amount_wo_vat
-    invoice.vat_amount = vat_amount
-    invoice.amount_with_vat = amount_with_vat
+    invoice.amount_wo_vat = abs(header["amount_wo_vat"])
+    invoice.vat_amount = abs(header["vat_amount"])
+    invoice.amount_with_vat = abs(header["amount_with_vat"])
+    invoice.invoice_discount_wo_vat = abs(header["invoice_discount_wo_vat"])
+    invoice.invoice_discount_with_vat = abs(header["invoice_discount_with_vat"])
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
@@ -7385,7 +7342,9 @@ def invoice_issue(request, pk):
         # Kreditinė: prieš keičiant ženklus perskaičiuojame bendrą
         # nuolaidą ir PVM pagal dabartines kreditinės eilutes.
         if invoice.invoice_type == "kreditine":
-            _recalculate_credit_draft_totals(invoice)
+            # Senos sąskaitos kreditinė be pakeitimų - sumos lieka kaip originalo
+            if not _credit_matches_legacy_source(invoice):
+                _recalculate_credit_draft_totals(invoice)
 
             from decimal import Decimal, InvalidOperation
 
@@ -7455,6 +7414,10 @@ def invoice_issue(request, pk):
 
         update_fields.append("updated_at")
         invoice.save(update_fields=list(dict.fromkeys(update_fields)))
+
+        # Antraštė = eilučių suma (jei assign_pvm_codes perskaičiavo sumas savaip)
+        from .utils.invoice_math import apply_invoice_totals
+        apply_invoice_totals(invoice)
 
         # ── Auto JE: pardavimo SF → DK įrašas ────────────
         from .services.accounting_transfer import create_je_for_invoice
@@ -7897,9 +7860,9 @@ class CreateCreditInvoiceView(APIView):
         "buyer_iban", "buyer_swift", "buyer_is_person",
         "buyer_vat_val", "buyer_extra_info", "buyer_delivery_address",
         # Суммы
-        "currency", "language", "pvm_tipas", "vat_percent",
+        "currency", "language", "pvm_tipas", "vat_percent", "price_input_mode",
         "amount_wo_vat", "vat_amount", "amount_with_vat",
-        "invoice_discount_with_vat", "invoice_discount_wo_vat",
+        "invoice_discount_with_vat", "invoice_discount_wo_vat", "invoice_discount_percent",
         "delivery_fee", "separate_vat", "doc_96_str",
         # Мета
         "document_type", "document_type_code",
@@ -7915,8 +7878,8 @@ class CreateCreditInvoiceView(APIView):
     LINE_COPY_FIELDS = [
         "line_id", "prekes_kodas", "prekes_barkodas",
         "prekes_pavadinimas", "prekes_tipas", "preke_paslauga",
-        "unit", "quantity", "price", "subtotal", "vat", "vat_percent",
-        "total", "discount_with_vat", "discount_wo_vat",
+        "unit", "quantity", "price", "price_with_vat", "subtotal", "vat", "vat_percent",
+        "total", "discount_with_vat", "discount_wo_vat", "discount_percent",
         "pvm_kodas", "sort_order",
     ]
 

@@ -84,22 +84,43 @@ def _month_days(year, month):
         d += timedelta(days=1)
 
 
+def base_hours(week, d, workload=Decimal("1")):
+    """
+    Faktinės grafiko valandos tą dieną (be šventės / prieššventinės): savaitės šablonas (visam etatui) x workload
+    arba mėnesio dienų taisyklės (day_rules.RuleWeek - jau faktinės valandos, workload nedauginama).
+    """
+    on = getattr(week, "hours_on", None)
+    return on(d) if on is not None else week[d.weekday()] * workload
+
+
+def scheduled_hours(d, week=STANDARD_WEEK, workload=Decimal("1")):
+    """
+    Darbo valandos pagal grafiką konkrečią dieną: šventė - 0, prieššventinė - 1 val. trumpiau (DK 112 str.).
+    Mėnesio dienų taisyklėms šventė jau išspręsta (perkelta / nedirbama / dirbama) - dirbama šventės diena netrumpinama.
+    """
+    h = base_hours(week, d, workload)
+    if h <= 0:
+        return Decimal("0")
+    if is_holiday(d):
+        return h if hasattr(week, "hours_on") else Decimal("0")
+    if is_pre_holiday(d):
+        h = max(h - Decimal("1"), Decimal("0"))
+    return h
+
+
 def month_norm(year, month, week=STANDARD_WEEK, workload=Decimal("1")):
     """
-    Mėnesio darbo laiko norma pagal savaitės grafiką.
+    Mėnesio darbo laiko norma pagal savaitės grafiką (ar mėnesio dienų taisykles).
     week: 7 reikšmės (val. per dieną Pr..Sk); workload: etato dalis (1 / 0,5 ...).
     Prieššventinė darbo diena trumpinama 1 val. (ne daugiau nei tos dienos trukmė).
     """
     days = []
     hours = Decimal("0")
     for d in _month_days(year, month):
-        day_hours = week[d.weekday()] * workload
-        if day_hours <= 0 or is_holiday(d):
+        if base_hours(week, d, workload) <= 0 or (is_holiday(d) and not hasattr(week, "hours_on")):
             continue
-        if is_pre_holiday(d):
-            day_hours = max(day_hours - Decimal("1"), Decimal("0"))
         days.append(d)
-        hours += day_hours
+        hours += scheduled_hours(d, week, workload)
     return MonthNorm(year, month, len(days), hours, tuple(days))
 
 
@@ -108,7 +129,7 @@ def work_days_between(start, end, week=STANDARD_WEEK):
     count = 0
     d = start
     while d <= end:
-        if week[d.weekday()] > 0 and not is_holiday(d):
+        if base_hours(week, d) > 0 and (not is_holiday(d) or hasattr(week, "hours_on")):
             count += 1
         d += timedelta(days=1)
     return count

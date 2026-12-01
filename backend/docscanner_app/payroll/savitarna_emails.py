@@ -8,7 +8,8 @@ from django.conf import settings
 logger = logging.getLogger("docscanner_app")
 
 
-def _send(to, subject, text, button_text=None, button_url=None):
+def _send(to, subject, text, button_text=None, button_url=None, attachments=None):
+    """attachments: [(failo_vardas, bytes, mime)]"""
     if not to:
         return False
     from ..view_as import outbound_blocked
@@ -31,7 +32,8 @@ def _send(to, subject, text, button_text=None, button_url=None):
             auth=("api", key),
             data={"from": settings.MAILGUN_SAVITARNA_FROM, "to": [to], "subject": subject,
                   "text": body, "html": html},
-            timeout=15,
+            files=[("attachment", a) for a in (attachments or [])] or None,
+            timeout=30 if attachments else 15,
         )
         if r.status_code >= 300:
             logger.error("esavitarna laiškas nenusiųstas %s: %s %s", to, r.status_code, r.text[:300])
@@ -116,6 +118,20 @@ def notify_payslip(employee, year, month):
     return _send(employee.email, f"Atsiskaitymo lapelis už {year}-{month:02d}",
                  f"Sveiki, {employee.first_name},\nJūsų atsiskaitymo lapelis už {year}-{month:02d} jau paruoštas.",
                  "Peržiūrėti", f"{base_url()}/algalapiai")
+
+
+def send_payslip_pdf(employee, year, month, pdf_bytes, filename, company_name=None):
+    """Atsiskaitymo lapelis PDF priede - darbuotojams be eSavitarnos (arba visiems, jei buhalteris siunčia)."""
+    company = company_name or _company_name(employee.company)
+    text = (f"Sveiki, {employee.first_name},\n"
+            f"prisegame jūsų atsiskaitymo lapelį už {year}-{month:02d}.\n"
+            "Kilus klausimų dėl atlyginimo, kreipkitės į darbdavį.")
+    button = (None, None)
+    if employee.account_id and getattr(employee.account, "last_login", None):
+        from .savitarna_auth import base_url
+        button = ("Peržiūrėti savitarnoje", f"{base_url()}/algalapiai")
+    return _send(employee.email, f"{company}: atsiskaitymo lapelis už {year}-{month:02d}", text, *button,
+                 attachments=[(filename, pdf_bytes, "application/pdf")])
 
 
 def notify_roster(employee, year, month, changed=False, lines=None):

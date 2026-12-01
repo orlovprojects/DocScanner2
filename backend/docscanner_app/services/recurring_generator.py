@@ -31,7 +31,13 @@ def generate_invoice_from_recurring(recurring: RecurringInvoice) -> Invoice:
                     days=recurring.payment_term_days
                 )
 
-            # 3. Создаём Invoice
+            # 3. Šablono eilutės skaičiuojamos taip pat kaip redaktoriuje
+            from ..utils.invoice_math import (
+                calc_recurring_lines, cents_to_eur, apply_invoice_totals,
+            )
+            price_mode, calc_rows, doc_disc_cents = calc_recurring_lines(recurring)
+
+            # 3.1 Создаём Invoice
             invoice = Invoice.objects.create(
                 user=recurring.user,
                 company_profile_id=(
@@ -47,6 +53,9 @@ def generate_invoice_from_recurring(recurring: RecurringInvoice) -> Invoice:
                 language=recurring.language,
                 pvm_tipas=recurring.pvm_tipas,
                 vat_percent=recurring.vat_percent,
+                price_input_mode=price_mode,
+                invoice_discount_wo_vat=cents_to_eur(doc_disc_cents),
+                invoice_discount_percent=recurring.invoice_discount_percent,
                 note=recurring.note,
                 order_number=recurring.order_number,
                 public_link_enabled=recurring.public_link_enabled,
@@ -95,18 +104,8 @@ def generate_invoice_from_recurring(recurring: RecurringInvoice) -> Invoice:
                 recurring_invoice=recurring,
             )
 
-            # 4. Line items + подсчёт сумм
-            total_wo_vat = Decimal("0")
-            total_vat = Decimal("0")
-
-            for li in recurring.line_items.all():
-                qty = li.quantity or Decimal("0")
-                price = li.price or Decimal("0")
-                discount = li.discount_wo_vat or Decimal("0")
-                subtotal = qty * price - discount
-                vat_pct = li.vat_percent if li.vat_percent is not None else (recurring.vat_percent or Decimal("0"))
-                vat_amount = subtotal * vat_pct / Decimal("100")
-
+            # 4. Line items (sumos jau suapvalintos centais)
+            for li, c in calc_rows:
                 InvoiceLineItem.objects.create(
                     invoice=invoice,
                     prekes_pavadinimas=li.prekes_pavadinimas,
@@ -115,23 +114,20 @@ def generate_invoice_from_recurring(recurring: RecurringInvoice) -> Invoice:
                     preke_paslauga=li.preke_paslauga,
                     unit=li.unit,
                     quantity=li.quantity,
-                    price=li.price,
-                    subtotal=subtotal,
+                    price=c["price_net"],
+                    price_with_vat=c["price_gross"],
+                    subtotal=cents_to_eur(c["net"]),
                     vat_percent=li.vat_percent,
-                    vat=vat_amount,
-                    total=subtotal + vat_amount,
-                    discount_wo_vat=li.discount_wo_vat,
+                    vat=cents_to_eur(c["vat"]),
+                    total=cents_to_eur(c["gross"]),
+                    discount_wo_vat=cents_to_eur(c["disc_wo"]),
+                    discount_with_vat=cents_to_eur(c["disc_with"]),
+                    discount_percent=li.discount_percent,
                     sort_order=li.sort_order,
                 )
-                total_wo_vat += subtotal
-                total_vat += vat_amount
 
-            invoice.amount_wo_vat = total_wo_vat
-            invoice.vat_amount = total_vat
-            invoice.amount_with_vat = total_wo_vat + total_vat
-            invoice.save(update_fields=[
-                "amount_wo_vat", "vat_amount", "amount_with_vat",
-            ])
+            # Antraštė = eilučių suma po bendros nuolaidos paskirstymo
+            apply_invoice_totals(invoice)
 
             # 5. Auto-issue
             if recurring.auto_issue:
@@ -208,4 +204,4 @@ def generate_invoice_from_recurring(recurring: RecurringInvoice) -> Invoice:
             run.status = "failed"
             run.error_text = str(e)[:2000]
             run.save(update_fields=["status", "error_text"])
-            raise
+            raise

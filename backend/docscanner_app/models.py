@@ -2809,9 +2809,21 @@ class Invoice(models.Model):
     amount_with_vat = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
     invoice_discount_with_vat = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
     invoice_discount_wo_vat = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
+    invoice_discount_percent = models.DecimalField("Nuolaida visai sąskaitai, %", max_digits=7, decimal_places=4, null=True, blank=True)
     delivery_fee = models.DecimalField("Pristatymo mokestis", max_digits=12, decimal_places=4, null=True, blank=True)
     separate_vat = models.BooleanField(null=True, blank=True)
     doc_96_str = models.BooleanField(null=True, blank=True)
+    price_input_mode = models.CharField(
+        "Kainos įvedimo būdas",
+        max_length=20,
+        choices=[
+            ("kaina_be_pvm", "Kaina be PVM"),
+            ("kaina_su_pvm", "Kaina su PVM"),
+            ("suma_su_pvm", "Suma su PVM"),
+        ],
+        blank=True,
+        default="",
+    )
 
     # ---- Прочие поля (совместимые с ScannedDocument для экспортеров) ----
     document_type = models.CharField(max_length=100, blank=True, default="")
@@ -3194,21 +3206,19 @@ class Invoice(models.Model):
         else:
             self.pvm_kodas = ""
 
-        # Perskaičiuoti antraštės sumas iš eilučių, kad neatsirastų centų skirtumo
-        # (tik jei nėra bendros nuolaidos — kitaip eilučių suma ≠ dokumento suma)
-        if line_items and not (self.invoice_discount_wo_vat or Decimal("0")):
-            total_wo_vat = sum((Decimal(str(li.subtotal or 0)) for li in line_items), Decimal("0"))
-            total_vat = sum((Decimal(str(li.vat or 0)) for li in line_items), Decimal("0"))
-            self.amount_wo_vat = total_wo_vat
-            self.vat_amount = total_vat
-            self.amount_with_vat = total_wo_vat + total_vat
+        # Antraštė = eilučių suma po bendros nuolaidos paskirstymo (utils/invoice_math.py),
+        # todėl centų skirtumo nėra ir su nuolaida visai sąskaitai
+        # Seni dokumentai su bendra nuolaida - antraštė nekeičiama (skaičiuota kitu būdu)
+        legacy_with_discount = not self.price_input_mode and bool(self.invoice_discount_wo_vat)
+        if line_items and not legacy_with_discount:
+            from .utils.invoice_math import compute_invoice_totals
+
+            _per_line, header = compute_invoice_totals(self, line_items)
+            for field, value in header.items():
+                setattr(self, field, value)
 
             if self.pk:
-                Invoice.objects.filter(pk=self.pk).update(
-                    amount_wo_vat=self.amount_wo_vat,
-                    vat_amount=self.vat_amount,
-                    amount_with_vat=self.amount_with_vat,
-                )
+                Invoice.objects.filter(pk=self.pk).update(**header)
 
 
 # ────────────────────────────────────────────────────────────
@@ -3238,6 +3248,7 @@ class InvoiceLineItem(models.Model):
     unit = models.CharField("Mato vnt.", max_length=50, blank=True, default="vnt")
     quantity = models.DecimalField(max_digits=15, decimal_places=5, null=True, blank=True)
     price = models.DecimalField("Kaina", max_digits=12, decimal_places=4, null=True, blank=True)
+    price_with_vat = models.DecimalField("Kaina su PVM", max_digits=12, decimal_places=4, null=True, blank=True)
     subtotal = models.DecimalField("Suma be PVM", max_digits=12, decimal_places=4, null=True, blank=True)
     vat = models.DecimalField("PVM suma", max_digits=12, decimal_places=4, null=True, blank=True)
     vat_percent = models.DecimalField("PVM %", max_digits=5, decimal_places=2, null=True, blank=True)
@@ -3245,6 +3256,7 @@ class InvoiceLineItem(models.Model):
 
     discount_with_vat = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
     discount_wo_vat = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
+    discount_percent = models.DecimalField("Nuolaida, %", max_digits=7, decimal_places=4, null=True, blank=True)
 
     pvm_kodas = models.CharField("PVM kodas", max_length=128, blank=True, default="")
 
@@ -3650,6 +3662,19 @@ class RecurringInvoice(models.Model):
         blank=True,
         default=Decimal("21.00"),
     )
+    price_input_mode = models.CharField(
+        "Kainos įvedimo būdas",
+        max_length=20,
+        choices=[
+            ("kaina_be_pvm", "Kaina be PVM"),
+            ("kaina_su_pvm", "Kaina su PVM"),
+            ("suma_su_pvm", "Suma su PVM"),
+        ],
+        blank=True,
+        default="",
+    )
+    invoice_discount_wo_vat = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
+    invoice_discount_percent = models.DecimalField("Nuolaida visai sąskaitai, %", max_digits=7, decimal_places=4, null=True, blank=True)
 
     note = models.TextField(blank=True, default="")
     order_number = models.CharField(max_length=100, blank=True, default="")
@@ -3907,8 +3932,12 @@ class RecurringInvoiceLineItem(models.Model):
     unit = models.CharField("Mato vnt.", max_length=50, blank=True, default="vnt")
     quantity = models.DecimalField(max_digits=15, decimal_places=5, null=True, blank=True)
     price = models.DecimalField("Kaina", max_digits=12, decimal_places=4, null=True, blank=True)
+    price_with_vat = models.DecimalField("Kaina su PVM", max_digits=12, decimal_places=4, null=True, blank=True)
+    total = models.DecimalField("Suma su PVM", max_digits=12, decimal_places=4, null=True, blank=True)
     vat_percent = models.DecimalField("PVM %", max_digits=5, decimal_places=2, null=True, blank=True)
     discount_wo_vat = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
+    discount_with_vat = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
+    discount_percent = models.DecimalField("Nuolaida, %", max_digits=7, decimal_places=4, null=True, blank=True)
 
     sort_order = models.PositiveIntegerField(default=0)
 
@@ -7290,6 +7319,14 @@ class PayrollSettings(models.Model):
 
     vmi_ws_username = models.CharField(max_length=100, blank=True, default="")
     vmi_ws_password = models.TextField(blank=True, default="")   # užšifruotas
+
+    # tiesioginio teikimo prisijungimo būsena: "" - nepatikrinta, "ok", "auth_failed" - slaptažodis atmestas
+    edas_status = models.CharField(max_length=12, blank=True, default="")
+    edas_checked_at = models.DateTimeField(null=True, blank=True)
+    edas_fail_count = models.PositiveSmallIntegerField(default=0)      # iš eilės atmestos užklausos
+    vmi_ws_status = models.CharField(max_length=12, blank=True, default="")
+    vmi_ws_checked_at = models.DateTimeField(null=True, blank=True)
+    vmi_ws_fail_count = models.PositiveSmallIntegerField(default=0)
  
     updated_at = models.DateTimeField(auto_now=True)
  
@@ -7375,6 +7412,7 @@ class Employee(models.Model):
                                    choices=[("complete", "Užpildyta"), ("awaiting_employee", "Laukiama darbuotojo duomenų")])
 
     pay_once_a_month = models.BooleanField(default=False)
+    payslip_email = models.BooleanField(default=True)
     advance_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     account = models.ForeignKey("EmployeeAccount", null=True, blank=True, on_delete=models.SET_NULL, related_name="employees")
     onboarding_token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
@@ -7501,7 +7539,8 @@ class ContractTerms(models.Model):
     WORK_REGIME_CHOICES = [("standard", "Standartinė"), ("summed", "Suminė darbo laiko apskaita")]
     work_regime = models.CharField(max_length=10, choices=WORK_REGIME_CHOICES, default="standard")
     week_hours = models.JSONField(null=True, blank=True)  # [Pr..S] faktinės val. per dieną; None - tolygiai Pr–Pn
- 
+    day_rules = models.JSONField(null=True, blank=True)   # tam tikromis mėnesio dienomis (payroll/day_rules.py)
+
     class Meta:
         ordering = ["valid_from"]
         unique_together = ("contract", "valid_from")
@@ -7549,6 +7588,7 @@ class AbsenceEvent(models.Model):
     child = models.ForeignKey("EmployeeChild", null=True, blank=True, on_delete=models.SET_NULL)
     comment = models.CharField(max_length=255, blank=True, default="")
     prepaid_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)  # perėjimas: jau išmokėta
+    sick_pay_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)    # liga: kitas % šiam nedarbingumui
     removed_shifts = models.JSONField(default=list, blank=True)   # neskelbto grafiko pamainos, pašalintos dėl šio nebuvimo 
 
     created_at = models.DateTimeField(auto_now_add=True)
@@ -7665,6 +7705,7 @@ class PayrollRun(models.Model):
     kind = models.CharField(max_length=20, choices=KIND_CHOICES, default="regular")
     status = models.CharField(max_length=10, choices=STATUS_CHOICES, default="draft")
     warnings = models.JSONField(default=list, blank=True)
+    npd_overrides = models.JSONField(default=dict, blank=True)   # {"<employee_id>": {"mode": "none"|"amount", "amount": "123.45"}}
     journal_entry = models.ForeignKey("JournalEntry", null=True, blank=True, on_delete=models.SET_NULL,
                                       related_name="payroll_runs")
     approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
@@ -7734,6 +7775,8 @@ class PayrollEmployeeResult(models.Model):
     sam_payment = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0"))
     warnings = models.JSONField(default=list, blank=True)
     calc_snapshot = models.JSONField(default=dict, blank=True)  # įvestis + parametrai - auditui / AI paaiškinimui
+    payslip_sent_at = models.DateTimeField(null=True, blank=True)
+    payslip_sent_to = models.CharField(max_length=254, blank=True, default="")
 
     class Meta:
         unique_together = ("run", "employee")
@@ -7971,7 +8014,7 @@ class PayrollDeclaration(models.Model):
     manual_values = models.JSONField(default=dict, blank=True)  # GPM313 8-12 laukeliai
     status = models.CharField(max_length=10, choices=STATUS_CHOICES, default="ready")
     deadline = models.DateField(null=True, blank=True)
-    external_id = models.CharField(max_length=64, blank=True, default="")  # Sodra docUID / VMI FileId
+    external_id = models.CharField(max_length=128, blank=True, default="")  # Sodra docUID / VMI FileId
     submitted_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -7979,11 +8022,37 @@ class PayrollDeclaration(models.Model):
     external_status = models.CharField(max_length=100, blank=True, default="")
     external_message = models.TextField(blank=True, default="")
     last_checked_at = models.DateTimeField(null=True, blank=True)
+
+    # tiesioginis teikimas (Sodra EDAS / VMI EDS)
+    needs_signature = models.BooleanField(default=False)          # išsiųsta, bet dar nepasirašyta EDAS / nepatvirtinta EDS
+    sign_url = models.TextField(blank=True, default="")           # Sodros pasirašymo nuoroda (galioja ribotą laiką)
+    sign_url_at = models.DateTimeField(null=True, blank=True)
+    send_unknown = models.BooleanField(default=False)             # siunčiant nutrūko ryšys - rezultatas nežinomas
+    submitting_at = models.DateTimeField(null=True, blank=True)   # siuntimas vykdomas (apsauga nuo dvigubo siuntimo)
+    next_check_at = models.DateTimeField(null=True, blank=True)   # kada fone vėl tikrinti būseną
+    check_count = models.PositiveSmallIntegerField(default=0)
  
     class Meta:
         ordering = ["-year", "-month", "form"]
         indexes = [models.Index(fields=["company", "form", "year", "month"])]
 
+
+class DeclarationCall(models.Model):
+    """Užklausų į Sodros EDAS / VMI EDS žurnalas: iš jo skaičiuojami limitai ir pauzės, matomos naudotojų klaidos."""
+    company = models.ForeignKey("CompanyProfile", on_delete=models.CASCADE, related_name="declaration_calls")
+    declaration = models.ForeignKey("PayrollDeclaration", null=True, blank=True, on_delete=models.SET_NULL,
+                                    related_name="calls")
+    service = models.CharField(max_length=8)                     # sodra | vmi
+    op = models.CharField(max_length=12)                         # upload | status | link | test
+    ok = models.BooleanField(default=False)
+    code = models.CharField(max_length=40, blank=True, default="")
+    message = models.CharField(max_length=300, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["service", "created_at"]),
+                   models.Index(fields=["company", "service", "created_at"])]
 
 
 class SyncState(models.Model):
@@ -8315,6 +8384,8 @@ class PayrollMigration(models.Model):
     journal_entry_ids = models.JSONField(default=list, blank=True)
     mode = models.CharField(max_length=5, default="full")
     summary = models.JSONField(default=dict, blank=True)
+    kind = models.CharField(max_length=8, default="initial")      # initial / resume (naujas perėjimas po pertraukos)
+    history = models.JSONField(default=list, blank=True)          # ankstesni perėjimai: du_start, gap, journal_entry_ids
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     confirmed_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -8363,7 +8434,8 @@ class PayrollMigrationEmployee(models.Model):
     work_time_mode = models.CharField(max_length=2, default="01")               # SDUP darbo laiko režimas (Sodros kodas 01-05)
     single_parent = models.BooleanField(default=False)
     has_disability = models.BooleanField(default=False)                         # dalyvumo lygis (atskirai nuo NPD)
-    vdu_override = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)   # VDU iš senos programos
+    vdu_override = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)   # VDU iš senos programos    
+    vdu_months = models.JSONField(null=True, blank=True)   # {"2026-09": {"rate": "79.50"}} / {"2026-08": {"ok": true}} 
     children = models.JSONField(default=list, blank=True)                       # [{"first_name", "birth_date"}]
     summed_period_months = models.PositiveSmallIntegerField(null=True, blank=True)
     summed_period_start = models.DateField(null=True, blank=True)               # dabartinio laikotarpio pradžia (1 d.)
@@ -8384,6 +8456,7 @@ class PayrollMigrationEmployee(models.Model):
     gpm_ytd = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)   # GPM nuo sausio iki perėjimo
     transition_from = models.DateField(null=True, blank=True)          # ligos pradžia (perėjimo dieną serga)
     week_hours = models.JSONField(null=True, blank=True)               # Pr–S valandos (standartinei apskaitai)
+    day_rules = models.JSONField(null=True, blank=True)                # tam tikromis mėnesio dienomis
     is_foreigner = models.BooleanField(default=False)                  # be LT asmens kodo: person_code = "SD" + SD numeris
     birth_date = models.DateField(null=True, blank=True)
     gender = models.CharField(max_length=1, blank=True, default="")    # M / F
@@ -8406,6 +8479,13 @@ class PayrollHistoryMonth(models.Model):
     paid_month = models.PositiveSmallIntegerField()
     worked_days = models.PositiveSmallIntegerField(default=0)
     worked_hours = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal("0"))
+    vdu_income = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)   # VDU uždarbis (perėjime / kortelėje)
+    vdu_days = models.PositiveSmallIntegerField(null=True, blank=True)
+    vdu_hours = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)
+    vdu_meta = models.JSONField(null=True, blank=True)   # {"manual": "75.10", "flag": "...", "ok": true}    
+    vdu_income = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)   # VDU uždarbis (perėjime)
+    vdu_days = models.PositiveSmallIntegerField(null=True, blank=True)
+    vdu_hours = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)    
     source = models.CharField(max_length=10, default="sam")
  
     class Meta:

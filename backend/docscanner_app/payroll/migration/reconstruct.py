@@ -267,13 +267,27 @@ def build(parsed_list):
 
     if r.lag is not None:
         none_months = all_months = 0
+        rows = []
         for ym, g in sorted(r.gpm313.items()):
             src = ym if r.lag == 0 else _prev(*ym)
             inc = paid_in(ym, r.lag)
+            rows.append({"ym": ym, "g": g, "src": src, "inc": inc, "diff": g["G5"] - inc})
+        # atostoginiai išmokami prieš atostogas: dalis kito mėnesio DU išmokėta jau šį mėnesį (+X),
+        # o kitą mėnesį jos trūksta (-X) - tai ne klaida, sumos sutampa
+        for a, b in zip(rows, rows[1:]):
+            if _prev(*b["ym"]) != a["ym"] or not (a["diff"] > TOL and b["diff"] < -TOL):
+                continue
+            x = min(a["diff"], -b["diff"])
+            a["diff"] -= x
+            b["diff"] += x
+            r.warnings.append(f"GPM313 {a['ym'][0]}-{a['ym'][1]:02d}: {x} € {b['src'][0]}-{b['src'][1]:02d} DU "
+                              f"(tikėtina atostoginiai) išmokėta iš anksto – su {b['ym'][0]}-{b['ym'][1]:02d} "
+                              f"deklaracija sumos sutampa")
+        for row in rows:
+            ym, g, src, inc, diff = row["ym"], row["g"], row["src"], row["inc"], row["diff"]
             gpm = g["G6"] + g["G7"]
             known = src in r.income_months
-            diff = g["G5"] - inc
-            sick_diff = known and inc > 0 and TOL < diff <= inc * Decimal("0.15")     # paaiškinama darbdavio liga
+            sick_diff = known and diff > TOL   # išmokėta daugiau nei Sodros pajamose - darbdavio apmokėtos ligos dienos
             r.checks.append((ym, g["G5"], inc, gpm, known and (abs(diff) <= TOL or sick_diff)))
             if sick_diff:
                 r.sick_suspect.append(src)

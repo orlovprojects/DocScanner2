@@ -29,7 +29,7 @@ EDITABLE = ("lpk_code", "position_name", "base_amount", "vacation_balance", "unp
             "work_time_mode", "lpk4", "has_disability", "vdu_override", "children", "summed_period_months",
             "summed_period_start", "summed_worked_hours", "summed_absence_hours", "summed_paid_overtime",
             "transition_state", "transition_until", "vacation_prepaid_amount", "pay_once_a_month", "advance_amount",
-            "gpm_ytd", "transition_from", "week_hours", "birth_date", "gender")
+            "gpm_ytd", "transition_from", "week_hours", "birth_date", "gender", "day_rules", "vdu_months")
 DECIMAL_FIELDS = ("base_amount", "vacation_balance", "unpaid_amount", "weekly_hours", "vdu_override",
                   "summed_worked_hours", "summed_absence_hours", "summed_paid_overtime", "vacation_prepaid_amount",
                   "advance_amount", "gpm_ytd")
@@ -318,11 +318,166 @@ def sdup_month_generate(m, y, mo):
 
 def set_start(m, d, gap_mode=None):
     _editable(m)
+    if _kind(m) == "resume":
+        dok = _dok_months(m.company)
+        if dok and (d.year, d.month) <= max(dok):
+            y, mo = _month_add(*max(dok), 1)
+            raise ValueError(f"Nauja pradžia turi būti ne anksčiau nei {y}-{mo:02d} (paskutinis patvirtintas mėnuo DokSkene)")
     m.du_start = d.replace(day=1)
     if gap_mode in ("auto", "manual"):
         m.gap_mode = gap_mode
     m.save(update_fields=["du_start", "gap_mode", "updated_at"])
     return analyze(m)
+
+
+# ============================================================
+# Naujas perėjimas po pertraukos (DU kurį laiką skaičiuotas kitoje programoje)
+# ============================================================
+
+def _kind(m):
+    return getattr(m, "kind", "initial") or "initial"
+
+
+def _dok_months(company):
+    """Mėnesiai, kurių DU patvirtinti DokSkene."""
+    from docscanner_app.models import PayrollRun
+    from ..services import CLOSED_STATUSES
+    return {(y, mo) for y, mo in PayrollRun.objects.filter(company=company, kind="regular", status__in=CLOSED_STATUSES)
+            .values_list("year", "month")}
+
+
+def resume_gap(m):
+    """Pertraukos mėnesiai: po paskutinio DokSkenas mėnesio iki naujos pradžios (skaičiuoti kitoje programoje)."""
+    dok = _dok_months(m.company)
+    prev = (getattr(m, "history", None) or [{}])[-1].get("du_start")
+    if dok:
+        y, mo = _month_add(*max(dok), 1)
+    elif prev:
+        d = date.fromisoformat(prev)
+        y, mo = d.year, d.month
+    else:
+        return []
+    out = []
+    while (y, mo) < (m.du_start.year, m.du_start.month):
+        if (y, mo) not in dok:
+            out.append((y, mo))
+        y, mo = _month_add(y, mo, 1)
+    return out
+
+
+@transaction.atomic
+def start_resume(m, d):
+    """
+    Naujas perėjimas nuo `d`: ankstesnis patvirtintas perėjimas išsaugomas (history), vedlys pradedamas iš naujo.
+    Darbuotojai, sutartys ir patvirtinti DokSkenas mėnesiai lieka.
+    """
+    if m.status != "confirmed":
+        raise ValueError("Naują perėjimą galima pradėti tik patvirtinus ankstesnį")
+    d = d.replace(day=1)
+    dok = _dok_months(m.company)
+    if not dok:
+        raise ValueError("DokSkene dar nėra patvirtintų atlyginimų – tiesiog atšaukite perėjimą ir pakeiskite pradžios datą")
+    last = max(dok)
+    if (d.year, d.month) <= last or d <= m.du_start:
+        y, mo = _month_add(*last, 1)
+        raise ValueError(f"Nauja pradžia turi būti vėlesnė nei paskutinis patvirtintas mėnuo – ne anksčiau nei {y}-{mo:02d}")
+    hist = list(getattr(m, "history", None) or [])
+    hist.append({"du_start": m.du_start.isoformat(), "kind": _kind(m),
+                 "confirmed_at": m.confirmed_at.isoformat() if m.confirmed_at else None,
+                 "journal_entry_ids": m.journal_entry_ids or [], "gap": (m.summary or {}).get("resume_gap") or [],
+                 "summary": {k: v for k, v in (m.summary or {}).items() if k not in ("vdu_inputs",)}})
+    m.files.all().delete()
+    m.people.all().delete()                       # tik perėjimo sąrašas - darbuotojai DokSkene lieka
+    m.other_payments.all().delete()
+    m.history, m.kind = hist, "resume"
+    m.status, m.mode, m.du_start, m.confirmed_at, m.journal_entry_ids, m.summary = "draft", "full", d, None, [], {}
+    m.save(update_fields=["history", "kind", "status", "mode", "du_start", "confirmed_at", "journal_entry_ids",
+                          "summary", "updated_at"])
+    return analyze(m)
+
+
+@transaction.atomic
+def cancel_resume(m):
+    """Atšaukti naują (dar nepatvirtintą) perėjimą - grįžti prie ankstesnio patvirtinto."""
+    if _kind(m) != "resume" or m.status == "confirmed" or not getattr(m, "history", None):
+        raise ValueError("Nėra ką atšaukti")
+    hist = list(m.history)
+    prev = hist.pop()
+    m.files.all().delete()
+    m.people.all().delete()
+    m.other_payments.all().delete()
+    m.history, m.kind = hist, prev.get("kind") or "initial"
+    m.du_start = date.fromisoformat(prev["du_start"])
+    m.status, m.journal_entry_ids = "confirmed", prev.get("journal_entry_ids") or []
+    m.confirmed_at = timezone.datetime.fromisoformat(prev["confirmed_at"]) if prev.get("confirmed_at") else timezone.now()
+    m.summary = dict(prev.get("summary") or {}, resume_gap=prev.get("gap") or [])
+    m.save(update_fields=["history", "kind", "du_start", "status", "journal_entry_ids", "confirmed_at", "summary",
+                          "updated_at"])
+    return m
+
+
+def _dok_prefill(e, on):
+    """Esamo DokSkenas darbuotojo duomenys naujam perėjimui (sutarties sąlygos dieną prieš naują pradžią)."""
+    c = (e.contracts.exclude(status="draft").filter(start_date__lt=on).order_by("-start_date").first()
+         or e.contracts.exclude(status="draft").order_by("-start_date").first())
+    out = {"employee": e, "npd_mode": e.npd_mode, "pension": e.pension_accumulation, "iban": e.iban or "",
+           "email": e.email or "", "phone": e.phone or "", "single_parent": e.single_parent,
+           "has_disability": e.has_disability}
+    if not c:
+        return out
+    t = c.terms.filter(valid_from__lt=on).order_by("-valid_from").first() or c.terms.order_by("-valid_from").first()
+    out.update(start_date=c.start_date, contract_type=c.sodra_contract_type or "01",
+               work_time_mode=c.work_time_mode or "01", annual_leave_days=c.annual_leave_days or 20)
+    if t:
+        hours = (Decimal(str(t.workload or 1)) * Decimal(str(t.full_time_hours or 40))).quantize(Decimal("0.01"))
+        out.update(base_amount=t.base_amount, pay_form=t.pay_form or "monthly", weekly_hours=hours,
+                   day_rules=getattr(t, "day_rules", None), week_hours=getattr(t, "week_hours", None) or None)
+        if t.position_id:
+            out.update(lpk_code=t.position.lpk_code or "", position_name=t.position.name)
+    return out
+
+
+def _resume_apply(m, p, e):
+    """Esamam darbuotojui: atleidimas per pertrauką, priėmimas iš naujo arba naujos sąlygos nuo naujos pradžios."""
+    from docscanner_app.models import ContractTerms, Position
+    s = m.du_start
+    c = e.contracts.filter(status="active").order_by("-start_date").first()
+    if not p.employed:
+        if c and p.end_date and p.end_date < s:
+            c.status, c.termination_date = "terminated", p.end_date
+            c.save(update_fields=["status", "termination_date"])
+            if not e.contracts.filter(status="active").exists():
+                e.status = "dismissed"
+                e.save(update_fields=["status", "updated_at"])
+        return
+    if c is None:                                     # priimtas iš naujo per pertrauką
+        _create_contract(m, p, e)
+        if e.status != "active":
+            e.status = "active"
+            e.save(update_fields=["status", "updated_at"])
+        return
+    cur = c.terms.filter(valid_from__lte=s).order_by("-valid_from").first()
+    if cur is None:
+        return
+    workload = ((p.weekly_hours or Decimal("40")) / Decimal("40")).quantize(Decimal("0.0001"))
+    pos = cur.position
+    name = (p.position_name or "").strip()
+    if name and (pos is None or pos.name != name[:150]):
+        pos, _ = Position.objects.get_or_create(company=m.company, name=name[:150],
+                                                defaults={"lpk_code": (p.lpk_code or "")[:6]})
+    new = {"base_amount": p.base_amount or cur.base_amount, "pay_form": p.pay_form or cur.pay_form,
+           "workload": workload, "position": pos}
+    if all(getattr(cur, k) == v for k, v in new.items()):
+        return
+    if cur.valid_from == s:
+        for k, v in new.items():
+            setattr(cur, k, v)
+        cur.save()
+        return
+    keep = {f.name: getattr(cur, f.name) for f in ContractTerms._meta.concrete_fields
+            if f.name not in ("id", "contract", "valid_from", "created_at", "updated_at")}
+    keep.update(new)
+    ContractTerms.objects.create(contract=c, valid_from=s, **keep)
 
 
 def add_files(m, uploads):
@@ -357,6 +512,13 @@ def remove_file(m, file_id):
 
 def _reconstruct(m):
     return build([ffparse.parse(f.content, f.file_name) for f in m.files.all()])
+
+
+def _gap_drafts(m, gap):
+    from docscanner_app.models import PayrollRun
+    g = set(gap)
+    return [r for r in PayrollRun.objects.filter(company=m.company, status="draft").order_by("year", "month")
+            if (r.year, r.month) in g]
 
 
 def _required_months(m, company_start=None, mode=None):
@@ -430,6 +592,9 @@ def analyze(m):
     s = m.du_start
     last_y, last_m = _month_add(s.year, s.month, -1)
     existing = {p.person_code: p for p in m.people.all()}
+    resume = _kind(m) == "resume"
+    gap = resume_gap(m) if resume else []
+    dok = _dok_months(m.company) if resume else set()
     salary_check = {}                                   # {asmens kodas: {reason, suggested}} - pasiūlyta alga gali būti netiksli
     not_employees = []                                  # S31 be pabaigos, bet nėra S29 ir pajamų (pvz. MB nariai)
     summed_hint = {}                                    # {asmens kodas: priežastis} - galbūt suminė apskaita (tik užuomina)
@@ -484,6 +649,22 @@ def analyze(m):
         hint = _summed_hint(e, s)
         if hint and not (e.end and e.end < s):
             summed_hint[code] = hint
+        if resume:                                      # esamas DokSkenas darbuotojas - duomenys iš DokSkenas
+            from docscanner_app.models import Employee
+            emp = (Employee.objects.filter(company=m.company, sd_series=e.sd_series, sd_number=e.sd_number).first()
+                   if is_foreign_key(code) else Employee.objects.filter(company=m.company, personal_code=code).first())
+            if emp:
+                pre = _dok_prefill(emp, s)
+                if not emp.contracts.filter(status="active").exists():
+                    pre.pop("start_date", None)         # priimtas iš naujo - pradžia iš Sodros
+                med = auto.get("base_amount")
+                auto.update({k: v for k, v in pre.items() if v not in (None, "")})
+                base = pre.get("base_amount")
+                salary_check.pop(code, None)
+                if base and med and (pre.get("pay_form") or "monthly") == "monthly" and auto.get("employed") \
+                        and abs(Decimal(str(med)) - Decimal(str(base))) / Decimal(str(base)) > Decimal("0.05"):
+                    salary_check[code] = {"reason": f"DokSkene alga {base} €, o pagal Sodrą (paskutiniai mėn.) – {med} €. "
+                                                    "Ar pasikeitė alga?", "suggested": str(med)}
         if last_income:
             if r.lag == 1:
                 net, _ = _net_estimate(last_income, e.pension, e.npd_none)
@@ -511,6 +692,9 @@ def analyze(m):
     starts = [e.start for e in r.employees.values() if e.start]
     company_start = min(starts) if starts else None
     sam_need, g313_need = _required_months(m, company_start, "full")      # DU: istorija nuo praeitų metų spalio
+    if resume:                                          # po pertraukos - tik pertraukos mėnesiai
+        sam_need = [x for x in sam_need if x in set(gap)]
+        g313_need = [x for x in g313_need if x not in dok]
     sdup_need, _ = _required_months(m, company_start, "sdup")             # SDUP: paskutiniai 3 pilni mėnesiai
     have_sam = set(r.income_months)
     have_313 = {(f.year, f.month) for f in m.files.filter(form="GPM313")}
@@ -556,6 +740,10 @@ def analyze(m):
         "vacation_date": (s - timedelta(days=1)).isoformat(),
         "s29_missing": s29_missing,
         "du_start": s.isoformat(), "gap_mode": m.gap_mode, "lag": r.lag,
+        "resume": ({"prev_start": (m.history or [{}])[-1].get("du_start"),
+                    "last_dok": f"{max(dok)[0]}-{max(dok)[1]:02d}" if dok else None,
+                    "gap": [f"{y}-{mo:02d}" for y, mo in gap],
+                    "drafts": [f"{r_.year}-{r_.month:02d}" for r_ in _gap_drafts(m, gap)]} if resume else None),
         "files": [{"id": f.id, "name": f.file_name, "form": f.form, "year": f.year, "month": f.month,
                    "period": file_periods.get(f.id)} for f in m.files.all()],
         "history_from": f"{sam_need[0][0]}-{sam_need[0][1]:02d}-01" if sam_need else None,
@@ -564,6 +752,10 @@ def analyze(m):
             "gpm313": [{"ym": f"{y}-{mo:02d}", "ok": (y, mo) in have_313} for y, mo in g313_need],
             "start_missing": [f"{p.first_name} {p.last_name}" for p in active if not p.start_date],
             "has_s31": m.files.filter(form__in=("S31", "S29")).exists(),
+            # S31 nereikia, jei S29 yra ir visi Sodros pajamas gavę asmenys tebedirba (nėra atleistų be datos)
+            "s31_needed": not r.s29_codes or any(
+                code not in r.s29_codes and not e.end and any(v > 0 for v in e.income.values())
+                for code, e in r.employees.items()),
             "has_absences": m.files.filter(form__in=("S4", "S5", "9-SD", "12-SD")).exists(),
         },
         "checks": [{"ym": f"{y}-{mo:02d}", "gpm313_income": str(g5), "sam_income": str(inc), "gpm": str(gpm), "ok": ok}
@@ -577,6 +769,14 @@ def analyze(m):
                                if row["income_code"] not in ("01", "03", "05", "07", "08")}),
         "accounting": _accounting_info(m),
     }
+    if resume:                                          # dirba DokSkene, bet naujose ataskaitose nerastas
+        from docscanner_app.models import Employee
+        found = set(r.employees)
+        lost = [f"{x.first_name} {x.last_name}" for x in Employee.objects.filter(company=m.company, status="active")
+                if (x.personal_code or foreign_key(f"{x.sd_series or ''}{x.sd_number or ''}")) not in found]
+        if lost:
+            summary["warnings"].append(f"{', '.join(lost[:8])}: dirba DokSkene, bet naujose ataskaitose nerasti – "
+                                       "įkelkite S31 / S29 (gal atleisti per pertrauką?) arba pridėkite ranka")
     m.summary = summary
     m.save(update_fields=["summary", "updated_at"])
     return summary
@@ -668,6 +868,17 @@ def update_person(m, pid, data):
                     p.weekly_hours = sum(v, ZERO)
                     edited.add("weekly_hours")
                 v = [str(x) for x in v] if v else None
+                if v:
+                    p.day_rules = None                      # savaitės grafikas vietoj mėnesio dienų
+            if k == "day_rules":
+                from ..day_rules import clean, weekly_hours
+                v = clean(v)
+                if v:
+                    p.weekly_hours = weekly_hours(v)         # mėn. valandos x 12 / 52
+                    p.week_hours = None
+                    edited.add("weekly_hours")
+            if k == "vdu_months":
+                v = _clean_vdu_months(v)
             if k == "gender" and v not in ("M", "F"):
                 v = ""
             if k == "email":
@@ -676,8 +887,9 @@ def update_person(m, pid, data):
                 v = check_phone(v)
             setattr(p, k, v)
             edited.add(k)
-    if "weekly_hours" in data and "week_hours" not in data and p.week_hours:
+    if "weekly_hours" in data and "week_hours" not in data and "day_rules" not in data and (p.week_hours or p.day_rules):
         p.week_hours = None                          # pakeista savaitės norma -> tolygiai Pr–Pn
+        p.day_rules = None
     if p.npd_mode in ("d30_55", "d0_25") and not p.has_disability:   # NPD su dalyvumo lygiu -> dalyvumo lygis nustatytas
         p.has_disability = True
         edited.add("has_disability")
@@ -730,9 +942,14 @@ def sync_employee(m, p, fields):
     if "work_time_mode" in fields:
         t.work_regime = "summed" if p.work_time_mode == "02" else "standard"
         changed.append("work_regime")
-    if "weekly_hours" in fields:
+    if fields & {"weekly_hours", "week_hours", "day_rules"}:
         t.workload = ((p.weekly_hours or Decimal("40")) / (t.full_time_hours or Decimal("40"))).quantize(Decimal("0.0001"))
         changed.append("workload")
+    if fields & {"weekly_hours", "week_hours", "day_rules", "work_time_mode"} and hasattr(t, "day_rules"):
+        summed = p.work_time_mode == "02"
+        t.day_rules = None if summed else (p.day_rules or None)
+        t.week_hours = None if summed or p.day_rules else ([float(x) for x in p.week_hours] if p.week_hours else None)
+        changed += ["day_rules", "week_hours"]
     if fields & {"lpk_code", "lpk4", "position_name"} and (p.lpk_code or p.position_name):
         pos, _ = Position.objects.get_or_create(company=m.company, name=(p.position_name or p.lpk_code)[:150],
                                                 defaults={"lpk_code": (p.lpk_code or p.lpk4)[:6]})
@@ -754,6 +971,13 @@ def reset(m):
                                        Position, PositionGroup)
     if m.status == "confirmed":
         raise ValueError("Pilnas DU perėjimas patvirtintas - pirmiausia atšaukite")
+    if _kind(m) == "resume":                          # po pertraukos: darbuotojai jau DokSkene - jų netrinam
+        m.files.all().delete()
+        m.people.all().delete()
+        m.other_payments.all().delete()
+        m.summary = {}
+        m.save(update_fields=["summary", "updated_at"])
+        return m
     ids = [i for i in m.people.values_list("employee_id", flat=True) if i]
     used = set(PayrollEmployeeResult.objects.filter(employee_id__in=ids).values_list("employee_id", flat=True))
     PayrollHistoryMonth.objects.filter(employee_id__in=ids).exclude(employee_id__in=used).delete()
@@ -777,10 +1001,38 @@ def reset(m):
 # VDU iš Sodros duomenų (kai VDU iš senos programos neįvestas)
 # ============================================================
 
-VDU_HIGH, VDU_LOW = Decimal("1.10"), Decimal("0.90")   # mėnesio pajamos vs alga (pagal dirbtą dalį mėnesio)
-VDU_HIGH_NOBASE, VDU_LOW_NOBASE = Decimal("1.15"), Decimal("0.85")   # be algos - lyginama su kitų mėnesių vidurkiu
+VDU_HIGH, VDU_LOW = Decimal("1.01"), Decimal("0.99")   # mėnesio pajamos vs alga (pagal dirbtą dalį mėnesio) - net mažas skirtumas
+VDU_HIGH_NOBASE, VDU_LOW_NOBASE = Decimal("1.05"), Decimal("0.95")   # be algos - lyginama su kitų mėnesių vidurkiu
 MONTHS_GEN = ("sausio", "vasario", "kovo", "balandžio", "gegužės", "birželio", "liepos", "rugpjūčio", "rugsėjo",
               "spalio", "lapkričio", "gruodžio")
+
+
+def _clean_vdu_months(v):
+    """
+    VDU pagal mėnesius - buhalterio įvestas mėnesio VDU (€/d. arba €/val.) vietoj apskaičiuoto iš Sodros:
+    {"2026-09": {"rate": "79,50"}} arba {"2026-08": {"ok": true}} - patikrinta, Sodros duomenys tinka. Tuščia -> None.
+    """
+    if not isinstance(v, dict):
+        return None
+    out = {}
+    for ym, row in v.items():
+        if not re.match(r"^\d{4}-\d{2}$", str(ym)) or not isinstance(row, dict):
+            continue
+        clean = {}
+        x = row.get("rate")
+        if x not in (None, ""):
+            try:
+                d = Decimal(str(x).replace(",", ".").replace(" ", ""))
+            except ArithmeticError:
+                raise ValueError(f"{ym}: neteisingas skaičius „{x}“")
+            if d <= 0 or d > Decimal("9999"):
+                raise ValueError(f"{ym}: neteisingas VDU „{x}“")
+            clean["rate"] = str(d.quantize(Decimal("0.01")))
+        if row.get("ok"):
+            clean["ok"] = True
+        if clean:
+            out[str(ym)] = clean
+    return out or None
 
 
 def _vdu_window(m):
@@ -810,7 +1062,10 @@ def _vdu_inputs(r, m):
 
 
 def _person_week(p):
-    """Darbo valandos Pr..Sk: pagal įvestą savaitės grafiką arba tolygiai Pr–Pn."""
+    """Darbo valandos Pr..Sk: pagal įvestą savaitės grafiką arba tolygiai Pr–Pn (arba mėnesio dienų taisyklės)."""
+    if getattr(p, "day_rules", None) and getattr(p, "work_time_mode", "01") != "02":
+        from ..day_rules import RuleWeek
+        return RuleWeek(p.day_rules)
     try:
         w = _clean_week(getattr(p, "week_hours", None))
     except ValueError:
@@ -843,13 +1098,13 @@ def vdu_auto(m, p):
     hourly = getattr(p, "work_time_mode", "01") == "02" or p.pay_form == "hourly"
     week = _person_week(p)
 
+    from ..work_calendar import base_hours, scheduled_hours
+
     def day_units(d):
-        h = week[d.weekday()]
-        if h <= 0 or is_holiday(d):
+        # savaitės grafikas arba mėnesio dienos; šventė - 0, prieššventinė - 1 val. trumpiau
+        if base_hours(week, d) <= 0 or (is_holiday(d) and not hasattr(week, "hours_on")):
             return ZERO
-        if is_pre_holiday(d):
-            h = max(h - 1, ZERO)
-        return h if hourly else Decimal("1")
+        return scheduled_hours(d, week) if hourly else Decimal("1")
 
     off, sick = {}, {}
     for s_, e_, kind in data.get("off") or []:
@@ -868,6 +1123,7 @@ def vdu_auto(m, p):
         ym = f"{y}-{mo:02d}"
         if lo <= hi:
             units, norm, excluded, reasons = ZERO, ZERO, 0, {}
+            days_n, hours_n = 0, ZERO                       # abu vienetai - DokSkenui (dienos ir valandinis VDU)
             for d in _dates(first, last):
                 u = day_units(d)
                 if u <= 0:
@@ -881,12 +1137,15 @@ def vdu_auto(m, p):
                     reasons[why] = reasons.get(why, 0) + 1
                     continue
                 units += u
+                days_n += 1
+                hours_n += scheduled_hours(d, week)
             inc = data["income"].get(ym)
-            if inc is None and units > 0:                   # dirbo, bet pajamų nėra - trūksta S50 / SAM
+            income = Decimal(inc) if inc is not None else None
+            if income is None and units > 0:                # dirbo, bet pajamų nėra - trūksta S50 / SAM
                 missing.append(ym)
-            months.append({"ym": ym, "y": y, "mo": mo, "income": Decimal(inc) if inc is not None else None,
+            months.append({"ym": ym, "y": y, "mo": mo, "income": income,
                            "units": units, "norm": norm, "excluded": excluded, "reasons": reasons,
-                           "partial": (lo, hi) != (first, last)})
+                           "days": days_n, "hours": hours_n, "partial": (lo, hi) != (first, last)})
         y, mo = _month_add(y, mo, 1)
 
     used = [x for x in months if x["income"] is not None and x["units"] > 0]
@@ -897,6 +1156,13 @@ def vdu_auto(m, p):
 
     base = Decimal(str(p.base_amount)) if p.base_amount not in (None, "") else None
     unit_word = "val." if hourly else "d."
+
+    def months_out():
+        return [{"ym": x["ym"], "income": str(x["income"]) if x["income"] is not None else None,
+                 "units": str(_q(x["units"]) if hourly else int(x["units"])), "unit": unit_word,
+                 "days": x["days"], "hours": str(_q(x["hours"])), "excluded": x["excluded"],
+                 "flag": x.get("flag"),
+                 "rate": str(_q(x["rate"])) if "rate" in x else None} for x in months]
     flags, notes = [], []
 
     # palyginimo bazė: alga, jei ją įvedė bukalteris; kitaip - pilnų (be nebuvimų) mėnesių pajamų mediana,
@@ -925,19 +1191,22 @@ def vdu_auto(m, p):
         median = rates[len(rates) // 2]
         for x in used:
             k, hi_k, lo_k = ratio(x, median)
+            pct = int(((k - 1) * 100).quantize(Decimal("1")))
             if k > hi_k:
-                flags.append(f"{x['ym']}: pajamos didesnės nei įprastai – galėjo būti premija, priedas, viršvalandžiai "
-                             f"ar atostoginiai. Jei taip – įveskite VDU iš senos programos")
+                x["flag"] = (f"pajamos {pct:+d} % didesnės nei įprastai – premija, viršvalandžiai ar atostoginiai? "
+                             "Patikrinkite šio mėnesio VDU senoje programoje")
             elif k < lo_k:
-                flags.append(f"{x['ym']}: pajamos mažesnės nei įprastai – galėjo būti nemokamos atostogos, prastova "
-                             f"ar pravaikštos (Sodra jų nemato). Jei taip – įveskite VDU iš senos programos")
+                x["flag"] = (f"pajamos {pct:+d} % mažesnės nei įprastai – nemokamos atostogos, prastova ar pravaikštos? "
+                             "Patikrinkite šio mėnesio VDU senoje programoje")
+            if x.get("flag"):
+                flags.append(f"{x['ym']}: {x['flag']}")
 
     else:
         # 3 mėn. nedirbo (liga, vaiko priežiūra) - VDU pagal pareiginę algą
         last_norm = months[-1]["norm"] if months else ZERO
         if base is None:
-            return {"value": None, "unit": "hour" if hourly else "day", "status": "check", "months": [],
-                    "flags": ["Nėra duomenų VDU apskaičiuoti – įveskite VDU iš senos programos"], "notes": []}
+            return {"value": None, "unit": "hour" if hourly else "day", "status": "check", "months": months_out(),
+                    "flags": ["Nėra duomenų VDU apskaičiuoti iš Sodros ataskaitų"], "notes": []}
         value = _q(base if p.pay_form == "hourly" else (base / last_norm if last_norm else ZERO))
         notes.append("Per 3 mėnesius nedirbo – VDU apskaičiuotas pagal pareiginę algą")
     last_ym = f"{b.year}-{b.month:02d}"
@@ -948,22 +1217,88 @@ def vdu_auto(m, p):
     for ym in missing:
         if ym == last_ym and used:
             notes.append(f"{ym}: Sodroje dar nėra (SAM teikiamas iki kito mėn. 15 d.) – VDU apskaičiuotas iš ankstesnių "
-                         f"mėnesių. Įkėlus naują S50, perskaičiuosime")
+                         f"mėnesių. Įkėlus naują S50 – perskaičiuosime")
         else:
-            flags.append(f"{ym}: nėra pajamų duomenų (S50 ar SAM) – mėnuo neįskaičiuotas")
-    if hourly and getattr(p, "work_time_mode", "01") == "02":
-        flags.append("Suminė apskaita: valandos imtos pagal grafiką, ne faktiškai dirbtos – jei buvo viršvalandžių, "
-                     "patikrinkite VDU senoje programoje")
+            flags.append(f"{ym}: nėra pajamų duomenų (S50 ar SAM)")
+        for x in months:
+            if x["ym"] == ym:
+                x["flag"] = "Sodroje šio mėnesio pajamų nėra – įveskite uždarbį iš senos programos"
     if p.start_date and p.start_date > a:
         notes.append(f"Dirba nuo {p.start_date} – VDU už dirbtą laiką")
     return {
         "value": str(value), "unit": "hour" if hourly else "day", "status": "check" if flags else "ok",
         "flags": flags, "notes": notes,
-        "months": [{"ym": x["ym"], "income": str(x["income"]) if x["income"] is not None else None,
-                    "units": str(_q(x["units"]) if hourly else int(x["units"])), "unit": unit_word,
-                    "excluded": x["excluded"],
-                    "rate": str(_q(x["rate"])) if "rate" in x else None} for x in months],
+        "months": months_out(),
     }
+
+
+def vdu_state(m, p):
+    """
+    VDU perėjimui pagal mėnesius: kiekvieno iš 3 mėn. VDU (€/d. arba €/val.) - apskaičiuotas iš Sodros
+    (pajamos / darbo dienos pagal kalendorių, be ligos ir nebuvimų) arba įvestas buhalterio (vdu_months).
+    Dienos (valandos) imamos automatiškai - jos reikalingos tik mėnesiams sujungti (pirmi 3 mėn. DokSkene).
+    Neaiškus mėnuo pažymimas - prašome patikrinti, bet perėjimo neblokuojame.
+    Grąžina vdu_auto + {rows, effective, effective_unit, check, check_count, reasons} arba None (VDU nereikia).
+    """
+    a = vdu_auto(m, p)
+    if a is None:
+        return None
+    edits = getattr(p, "vdu_months", None) or {}
+    unit = a["unit"]
+    hourly_pay = p.pay_form == "hourly" or getattr(p, "work_time_mode", "01") == "02"
+    reasons = []
+    if p.pay_form == "hourly":
+        reasons.append("Valandinis atlygis – Sodra nemato, kiek valandų dirbta. Patikrinkite kiekvieno mėnesio VDU senoje programoje")
+    elif getattr(p, "work_time_mode", "01") == "02":
+        reasons.append("Suminė apskaita – Sodra nemato faktiškai dirbtų valandų. Patikrinkite kiekvieno mėnesio VDU senoje programoje")
+    else:
+        hint = ((m.summary or {}).get("summed_hint") or {}).get(p.person_code)
+        if hint:
+            reasons.append(f"Galbūt suminė apskaita: {hint}. Jei taip – perjunkite į suminę")
+
+    rows, tot_inc, tot_units, check_count = [], ZERO, ZERO, 0
+    gap = {f"{y}-{mo:02d}" for y, mo in resume_gap(m)} if _kind(m) == "resume" else None
+    if gap is not None and any(x["ym"] not in gap for x in a["months"]):
+        a = dict(a, notes=list(a.get("notes") or []) + ["Kiti VDU mėnesiai – iš DokSkenas skaičiavimų"])
+    for x in a["months"]:
+        if gap is not None and x["ym"] not in gap:
+            continue                                  # DokSkenas mėnuo - VDU iš DokSkenas
+        e = edits.get(x["ym"]) or {}
+        days, hours = Decimal(x["days"]), Decimal(x["hours"])
+        units = hours if unit == "hour" else days
+        sodra_rate = (Decimal(x["income"]) / units) if x["income"] is not None and units > 0 else None
+        rate = Decimal(e["rate"]) if "rate" in e else sodra_rate
+        touched = bool(e.get("ok") or "rate" in e)
+        flag = None
+        if not touched and units > 0:
+            if x.get("flag"):
+                flag = x["flag"]
+            elif x["income"] is None:
+                flag = "Sodroje šio mėnesio pajamų nėra – įveskite VDU iš senos programos"
+            elif hourly_pay:
+                flag = "VDU apskaičiuotas pagal valandas be viršvalandžių – patikrinkite senoje programoje"
+        auto_flag = x.get("flag") or ("Sodroje šio mėnesio pajamų nėra" if x["income"] is None and units > 0 else None)
+        if flag:
+            check_count += 1
+        inc = rate * units if rate is not None else None
+        rows.append({"ym": x["ym"], "rate": str(_q(rate)) if rate is not None else None,
+                     "sodra_rate": str(_q(sodra_rate)) if sodra_rate is not None else None,
+                     "sodra_income": x["income"], "units": str(_q(units)), "days": str(days), "hours": str(_q(hours)),
+                     "income": str(_q(inc)) if inc is not None else None, "excluded": x["excluded"],
+                     "edited": "rate" in e, "ok": bool(e.get("ok")), "flag": flag, "auto_flag": auto_flag})
+        if inc is not None and units > 0:
+            tot_inc += inc
+            tot_units += units
+
+    eff = (tot_inc / tot_units) if tot_units > 0 else None
+    legacy = getattr(p, "vdu_override", None)               # įvesta Excel šablone (VDU iš senos programos)
+    if legacy not in (None, "") and not edits:
+        eff = Decimal(str(legacy))
+    if eff is None and a.get("value"):
+        eff = Decimal(a["value"])
+    return dict(a, rows=rows, effective=str(_q(eff)) if eff else None, effective_unit=unit,
+                legacy=str(legacy) if legacy not in (None, "") and not edits else None,
+                check=bool(check_count), check_count=check_count, reasons=reasons)
 
 
 def _worked(y, mo, workload=Decimal("1")):
@@ -984,6 +1319,36 @@ def _worked_from(y, mo, start=None, end=None):
     return days, Decimal(days * 8)
 
 
+def _apply_vdu_months(m, p, e):
+    """
+    VDU pagal mėnesius (Sodros duomenys arba buhalterio įvesti) -> PayrollHistoryMonth.vdu_*:
+    pirmus 3 mėn. DokSkene VDU skaičiuojamas iš tikrų mėnesių sumų (ne „vienas VDU x dienos“).
+    Įvestas vienas VDU iš senos programos (vdu_override) - paliekama kaip buvo.
+    """
+    from docscanner_app.models import PayrollHistoryMonth
+    st = vdu_state(m, p)
+    if not st or st["legacy"] or not hasattr(PayrollHistoryMonth, "vdu_income"):
+        return                                        # vienas VDU iš Excel (senos programos) - VDU x dienos (kaip buvo)
+    gap = {f"{y}-{mo:02d}" for y, mo in resume_gap(m)} if _kind(m) == "resume" else None
+    for x in st["rows"]:
+        if gap is not None and x["ym"] not in gap:
+            continue                                  # DokSkenas mėnuo - VDU iš DokSkenas skaičiavimų
+        units = Decimal(x["units"])
+        if x.get("income") is None or units <= 0:
+            continue
+        y, mo = int(x["ym"][:4]), int(x["ym"][5:7])
+        vals = {"vdu_income": Decimal(x["income"]), "vdu_days": int(Decimal(x["days"])), "vdu_hours": Decimal(x["hours"])}
+        if hasattr(PayrollHistoryMonth, "vdu_meta"):         # kortelei: iš kur VDU ir ar buvo įspėjimas
+            vals["vdu_meta"] = {k: v for k, v in (("manual", x["rate"] if x["edited"] else None),
+                                                  ("flag", x["auto_flag"]), ("ok", x["ok"] or None)) if v}
+        n = PayrollHistoryMonth.objects.filter(employee=e, year=y, month=mo).update(**vals)
+        if not n:                                     # Sodroje mėnesio nėra, uždarbis įvestas ranka
+            wd, wh = _worked_from(y, mo, p.start_date, p.end_date)
+            PayrollHistoryMonth.objects.create(employee=e, company=m.company, year=y, month=mo, income=ZERO,
+                                               paid_year=y, paid_month=mo, worked_days=wd, worked_hours=wh,
+                                               source="vdu", **vals)
+
+
 def _apply_gpm_ytd(m, p, e):
     """GPM iš senos programos (šių metų mėnesiai iki perėjimo) - paskirstomas pagal pajamas vietoj GPM313 dalijimo."""
     from docscanner_app.models import PayrollHistoryMonth
@@ -992,6 +1357,9 @@ def _apply_gpm_ytd(m, p, e):
         return
     rows = list(PayrollHistoryMonth.objects.filter(employee=e, year=m.du_start.year, month__lt=m.du_start.month)
                 .order_by("month"))
+    if _kind(m) == "resume":                          # po pertraukos - tik pertraukos mėnesiai
+        g = set(resume_gap(m))
+        rows = [h for h in rows if (h.year, h.month) in g]
     income = sum((h.income for h in rows), ZERO)
     if not income:
         return
@@ -1032,7 +1400,17 @@ def _employee_for(m, p):
         c0 = e.contracts.filter(status="active").order_by("-start_date").first()
         if c0:
             _apply_summed(m, p, c0)
+    if _kind(m) == "resume" and e.contracts.exists():
+        _resume_apply(m, p, e)
     if not e.contracts.exists():
+        _create_contract(m, p, e)
+    return e
+
+
+def _create_contract(m, p, e):
+    from docscanner_app.models import ContractTerms, EmploymentContract, Position
+    gone = not p.employed
+    if True:
         start = p.start_date or date(m.du_start.year, 1, 1)
         c = EmploymentContract.objects.create(
             employee=e, start_date=start, signed_date=start, sodra_contract_type=p.contract_type or "01",
@@ -1056,13 +1434,15 @@ def _employee_for(m, p):
         _apply_summed(m, p, c)
         summed = getattr(p, "work_time_mode", "") == "02"
         week = {}
-        if p.week_hours and not summed and "week_hours" in {f.name for f in ContractTerms._meta.get_fields()}:
+        if getattr(p, "day_rules", None) and not summed:
+            week = {"day_rules": p.day_rules}                                  # tam tikromis mėnesio dienomis
+        elif p.week_hours and not summed and "week_hours" in {f.name for f in ContractTerms._meta.get_fields()}:
             week = {"week_hours": [float(x) for x in p.week_hours]}          # faktinės valandos Pr–S (kaip kortelėje)
         ContractTerms.objects.create(contract=c, valid_from=start, position=pos, pay_form=p.pay_form or "monthly",
                                      base_amount=p.base_amount or ZERO, workload=(hours / Decimal("40")).quantize(Decimal("0.0001")),
                                      full_time_hours=Decimal("40"), **week,
                                      work_regime="summed" if summed else (p.work_regime or "standard"))
-    return e
+    return c
 
 
 def _apply_opening(m, p, e):
@@ -1072,10 +1452,8 @@ def _apply_opening(m, p, e):
     if getattr(p, "has_disability", False) != e.has_disability:
         e.has_disability = p.has_disability
         changed.append("has_disability")
-    vdu = getattr(p, "vdu_override", None)
-    if not vdu:                                       # neįvestas - apskaičiuotas iš Sodros duomenų
-        auto = vdu_auto(m, p)
-        vdu = Decimal(auto["value"]) if auto and auto.get("value") and Decimal(auto["value"]) > 0 else None
+    st = vdu_state(m, p)                              # Sodros / senos programos / pagal mėnesius
+    vdu = Decimal(st["effective"]) if st and st.get("effective") else None
     if vdu:
         mode = getattr(p, "work_time_mode", "01")
         e.opening_vdu = vdu
@@ -1223,6 +1601,11 @@ def confirm(m, user):
             paid_total[paid_month(e, y, mo)] += v
 
     people = {p.person_code: p for p in m.people.filter(include=True)}
+    resume = _kind(m) == "resume"
+    gap = set(resume_gap(m)) if resume else set()
+    if resume:
+        for run in _gap_drafts(m, gap):                 # pertraukos juodraščiai - skaičiuota kitoje programoje
+            run.delete()
     emp_objs = {}
     for code, p in people.items():
         e = _employee_for(m, p)
@@ -1231,7 +1614,7 @@ def confirm(m, user):
         emp_objs[code] = e
         hist = r.employees.get(code)
         for (y, mo), inc in sorted((hist.income if hist else {}).items()):
-            if (y, mo) >= (s.year, s.month):
+            if (y, mo) >= (s.year, s.month) or (resume and (y, mo) not in gap):
                 continue
             py, pm = paid_month(hist, y, mo)
             if p.npd_mode == "none":
@@ -1245,6 +1628,7 @@ def confirm(m, user):
                 defaults={"company": m.company, "income": inc, "gpm": gpm, "paid_year": py, "paid_month": pm,
                           "worked_days": wd, "worked_hours": wh, "source": "sam"})
         _apply_gpm_ytd(m, p, e)
+        _apply_vdu_months(m, p, e)
         if p.vacation_balance is not None and p.employed:
             set_vacation_balance(e, s - timedelta(days=1), p.vacation_balance, "Perkelta iš ankstesnės programos")
         _transition_absence(m, p, e)
@@ -1278,7 +1662,7 @@ def confirm(m, user):
                     due_date=date(s.year, s.month, 15))
 
     # DK (kol nėra pilnos apskaitos - neįrašoma)
-    acct = _accounting_info(m) if DK_ENABLED else {"mode": "none"}
+    acct = _accounting_info(m) if DK_ENABLED and not resume else {"mode": "none"}
     je_ids = []
     on = s - timedelta(days=1)
     if acct["mode"] == "gap" and m.gap_mode == "auto":
@@ -1307,10 +1691,13 @@ def confirm(m, user):
     from ..services import auto_create_groups
     auto_create_groups(m.company)                 # SDUP: pareigybių grupės ir algų ribos - automatiškai
     m.status, m.confirmed_at, m.journal_entry_ids = "confirmed", timezone.now(), je_ids
-    m.save(update_fields=["status", "confirmed_at", "journal_entry_ids", "updated_at"])
-    st = _settings(m.company)                 # DU DokSkenas pradžia = perėjimo mėnuo (lieka ir atidarius perėjimą iš naujo)
-    st.du_start = m.du_start.replace(day=1)
-    st.save(update_fields=["du_start"])
+    if resume:
+        m.summary = dict(m.summary or {}, resume_gap=[f"{y}-{mo:02d}" for y, mo in sorted(gap)])
+    m.save(update_fields=["status", "confirmed_at", "journal_entry_ids", "summary", "updated_at"])
+    if not resume:
+        st = _settings(m.company)             # DU DokSkenas pradžia = perėjimo mėnuo (lieka ir atidarius perėjimą iš naujo)
+        st.du_start = m.du_start.replace(day=1)
+        st.save(update_fields=["du_start"])
     logger.info("[Payroll migration] company=%s confirmed: %s employees, JE %s", m.company_id, len(people), je_ids)
     return m
 
@@ -1355,6 +1742,19 @@ def _gap_entry(m, user, y, mo, emp_objs, people, r):
 @transaction.atomic
 def reopen(m):
     from docscanner_app.models import JournalEntry, PayrollHistoryMonth, PayrollPayment, PayrollRun
+    if _kind(m) == "resume":
+        s = m.du_start
+        if any((y, mo) >= (s.year, s.month) for y, mo in _dok_months(m.company)):
+            raise ValueError("Po naujo perėjimo jau yra patvirtintų DU - perėjimo atšaukti negalima")
+        gap = [tuple(map(int, x.split("-"))) for x in (m.summary or {}).get("resume_gap") or []]
+        for y, mo in gap:                              # tik šio perėjimo įrašyta istorija
+            PayrollHistoryMonth.objects.filter(company=m.company, year=y, month=mo).delete()
+        ly, lm = _month_add(s.year, s.month, -1)
+        PayrollPayment.objects.filter(company=m.company, run__isnull=True, year=ly, month=lm,
+                                      kind__in=("employee", "gpm", "sodra"), allocations__isnull=True).delete()
+        m.status, m.confirmed_at = "draft", None
+        m.save(update_fields=["status", "confirmed_at", "updated_at"])
+        return m
     if PayrollRun.objects.filter(company=m.company, status__in=("approved", "paid", "closed")).exists():
         raise ValueError("Jau yra patvirtintų DU DokSkenas - perėjimo atšaukti negalima")
     PayrollPayment.objects.filter(company=m.company, run__isnull=True,

@@ -40,7 +40,137 @@ const parseNum = (v) => {
   return parseFloat(String(v).replace(',', '.')) || 0;
 };
 const fmt2 = (n) => n.toFixed(2).replace('.', ',');
-const round2 = (n) => Math.round(n * 100) / 100;
+// ── Pinigų aritmetika: viskas centais, apvalinimas ROUND_HALF_UP ──
+const roundHalfUp = (v) => {
+  const x = Number(v) || 0;
+  const s = x < 0 ? -1 : 1;
+  return s * Math.floor(Math.abs(x) + 0.5 + 1e-6);
+};
+const toCents = (v) => roundHalfUp((Number(v) || 0) * 100);
+const round2 = (n) => toCents(n) / 100;
+const round4 = (n) => roundHalfUp((Number(n) || 0) * 10000) / 10000;
+const fmt4 = (n) => String(round4(n)).replace('.', ',');
+
+// Hamilton (didžiausios liekanos) metodas: total centų paskirstomas pagal svorius (centais)
+const hamiltonCents = (totalC, weightsC) => {
+  const T = BigInt(Math.abs(totalC));
+  const ws = weightsC.map((w) => BigInt(Math.abs(w)));
+  const W = ws.reduce((s, w) => s + w, 0n);
+  if (!T || !W) return weightsC.map(() => 0);
+  const base = ws.map((w) => (T * w) / W);
+  const rem = ws.map((w) => (T * w) % W);
+  const rest = Number(T - base.reduce((s, x) => s + x, 0n));
+  const order = rem.map((r, i) => [r, i]).sort((a, b) => (a[0] === b[0] ? a[1] - b[1] : (b[0] > a[0] ? 1 : -1)));
+  for (let j = 0; j < rest; j++) base[order[j][1]] += 1n;
+  return base.map(Number);
+};
+
+const PRICE_MODES = {
+  kaina_be_pvm: 'Kaina be PVM',
+  kaina_su_pvm: 'Kaina su PVM',
+  suma_su_pvm: 'Suma su PVM',
+};
+
+// Vienos eilutės skaičiavimas pagal įvedimo būdą. Visos sumos grąžinamos eurais (2 sk.)
+const calcLineAmounts = (li, { mode, rate, withDiscount }) => {
+  const qty = parseNum(li.quantity);
+  const r = Number(rate) || 0;
+  const dv = withDiscount ? parseNum(li.discount_value) : 0;
+  const isPct = li.discount_type === 'percent';
+  const toNetC = (grossC) => roundHalfUp((grossC * 100) / (100 + r));
+  let beforeC; let discC; let netC; let vatC; let grossC; let priceNet; let priceGross;
+  let discWoC; let discWithC;
+
+  if (mode === 'kaina_su_pvm') {
+    priceGross = parseNum(li.price_gross);
+    beforeC = toCents(qty * priceGross);
+    discC = Math.min(beforeC, isPct ? roundHalfUp((beforeC * dv) / 100) : toCents(dv));
+    grossC = beforeC - discC;
+    netC = toNetC(grossC);
+    vatC = grossC - netC;
+    priceNet = round4((priceGross * 100) / (100 + r));
+    discWithC = discC;
+    discWoC = toNetC(beforeC) - netC;
+  } else if (mode === 'suma_su_pvm') {
+    grossC = toCents(parseNum(li.gross_input));
+    if (isPct) beforeC = dv >= 100 ? grossC : roundHalfUp((grossC * 100) / (100 - dv));
+    else beforeC = grossC + toCents(dv);
+    discC = beforeC - grossC;
+    netC = toNetC(grossC);
+    vatC = grossC - netC;
+    priceGross = qty ? round4(beforeC / 100 / qty) : 0;
+    priceNet = qty ? round4((beforeC / 100) * 100 / (100 + r) / qty) : 0;
+    discWithC = discC;
+    discWoC = toNetC(beforeC) - netC;
+  } else {
+    priceNet = parseNum(li.price);
+    beforeC = toCents(qty * priceNet);
+    discC = Math.min(beforeC, isPct ? roundHalfUp((beforeC * dv) / 100) : toCents(dv));
+    netC = beforeC - discC;
+    vatC = roundHalfUp((netC * r) / 100);
+    grossC = netC + vatC;
+    priceGross = round4((priceNet * (100 + r)) / 100);
+    discWoC = discC;
+    discWithC = (beforeC + roundHalfUp((beforeC * r) / 100)) - grossC;
+  }
+
+  return {
+    qty, rate: r, priceNet, priceGross,
+    beforeC, discC, netC, vatC, grossC, discWoC, discWithC,
+    before: beforeC / 100, disc: discC / 100,
+    net: netC / 100, vat: vatC / 100, gross: grossC / 100,
+    discWo: discWoC / 100, discWith: discWithC / 100,
+  };
+};
+
+// Nuolaida visai sąskaitai: visada taikoma sumai be PVM, paskirstoma eilutėms (Hamilton),
+// eilutės PVM perskaičiuojamas nuo sumos po nuolaidos, antraštė = eilučių suma
+const calcDocTotals = (lines, { discountValue, discountType, withDiscount }) => {
+  const weights = lines.map((l) => l.netC);
+  const sumBaseC = weights.reduce((s, w) => s + w, 0);
+  let discC = 0;
+  if (withDiscount) {
+    const dv = parseNum(discountValue);
+    discC = discountType === 'percent' ? roundHalfUp((sumBaseC * dv) / 100) : toCents(dv);
+  }
+  const requestedC = discC;
+  discC = Math.max(0, Math.min(discC, sumBaseC));
+  const shares = hamiltonCents(discC, weights);
+
+  const after = lines.map((l, i) => {
+    if (!shares[i]) return { netC: l.netC, vatC: l.vatC, grossC: l.grossC, rate: l.rate };
+    const netA = l.netC - shares[i];
+    const vatA = roundHalfUp((netA * l.rate) / 100);
+    return { netC: netA, vatC: vatA, grossC: netA + vatA, rate: l.rate };
+  });
+
+  const netC = after.reduce((s, a) => s + a.netC, 0);
+  const vatC = after.reduce((s, a) => s + a.vatC, 0);
+  const grossC = after.reduce((s, a) => s + a.grossC, 0);
+  const groups = {};
+  after.forEach((a) => {
+    if (!groups[a.rate]) groups[a.rate] = { netC: 0, vatC: 0 };
+    groups[a.rate].netC += a.netC;
+    groups[a.rate].vatC += a.vatC;
+  });
+  const vatBreakdown = Object.entries(groups)
+    .map(([rate, g]) => ({ rate: parseFloat(rate), discountedNet: g.netC / 100, vat: g.vatC / 100 }))
+    .sort((a, b) => b.rate - a.rate);
+
+  return {
+    sumLines: sumBaseC / 100,
+    totalDiscount: discC / 100,
+    discountTooBig: requestedC > sumBaseC,
+    discWo: discC / 100,
+    discWith: (lines.reduce((s, l) => s + l.grossC, 0) - grossC) / 100,
+    base: netC / 100,
+    vat: vatC / 100,
+    grand: grossC / 100,
+    vatBreakdown,
+    after,
+  };
+};
+
 const allowDec = (v) => v === '' || /^[0-9]*[,.]?[0-9]*$/.test(v);
 const cleanNum = (v) => {
   if (v == null) return '';
@@ -57,6 +187,21 @@ const toEditorNum = (value, invoiceType, fallback = 0) => {
 
   return String(resolved);
 };
+
+// Nuolaidos atstatymas iš API: procentais, jei buvo įvesta procentais, kitaip suma
+const discountFromApi = (pct, amount, invoiceType) => (
+  pct != null && pct !== ''
+    ? { discount_type: 'percent', discount_value: String(parseNum(pct)).replace('.', ',') }
+    : { discount_type: 'amount', discount_value: toEditorNum(amount, invoiceType, 0) }
+);
+
+const PRICE_MODE_HELP = (
+  <Box>
+    <Box sx={{ mb: 0.75 }}><strong>Kaina be PVM</strong> - įvedate vieneto kainą be PVM, PVM pridedamas prie sumos.</Box>
+    <Box sx={{ mb: 0.75 }}><strong>Kaina su PVM</strong> - įvedate vieneto kainą su PVM. Suma = kaina × kiekis, nuolaida mažina sumą.</Box>
+    <Box><strong>Suma su PVM</strong> - įvedate galutinę eilutės sumą su PVM. Suma fiksuota: keičiant kiekį ar nuolaidą perskaičiuojama kaina.</Box>
+  </Box>
+);
 
 const CURRENCY_SYMBOLS = {
   'EUR': '€', 'USD': '$', 'GBP': '£', 'PLN': 'zł', 'JPY': '¥',
@@ -242,6 +387,7 @@ const emptyLine = () => ({
   quantity: '1',
   unit: 'vnt',
   price: '0',
+  price_gross: '0',
   discount_value: '0',
   discount_type: 'percent',
   vat_percent: '',
@@ -509,7 +655,7 @@ const InvoiceEditorPage = () => {
   const [totalDiscountType, setTotalDiscountType] = useState('percent');
   const [totalDiscountValue, setTotalDiscountValue] = useState('0');
   const [showPerLineVat, setShowPerLineVat] = useState(false);
-  const [showGrossInput, setShowGrossInput] = useState(false);
+  const [priceInputMode, setPriceInputMode] = useState('kaina_be_pvm');
   const [showNote, setShowNote] = useState(false);
   const [showOrderNumber, setShowOrderNumber] = useState(false);
 
@@ -613,7 +759,7 @@ const InvoiceEditorPage = () => {
 
         u('invoice_type', isVatPayer ? 'pvm_saskaita' : 'saskaita');
 
-        setLineItems([{
+        setLineItems([syncLine({
           ...emptyLine(),
           fixed_asset: data.fixed_asset_id,
           prekes_pavadinimas: data.name || '',
@@ -622,7 +768,7 @@ const InvoiceEditorPage = () => {
           unit: unitCode,
           price: String(data.suggested_price ?? 0).replace('.', ','),
           preke_paslauga: data.preke_paslauga || 'preke',
-        }]);
+        }, 'kaina_be_pvm')]);
         setShowTotalDiscount(false);
         showMsg('Užpildyta iš ilgalaikio turto kortelės. Patikslinkite pirkėją ir kainą.', 'info');
       } catch (e) {
@@ -678,8 +824,7 @@ const InvoiceEditorPage = () => {
         vat_percent: product.vat_percent != null ? String(product.vat_percent) : li.vat_percent,
         preke_paslauga: product.preke_paslauga || li.preke_paslauga || 'preke',
       };
-      if (grossMode) next.gross_input = calcGrossFromPrice(next);
-      return next;
+      return syncLine(next, 'kaina_be_pvm');
     }));
     setLinesFromSearch((prev) => new Set(prev).add(lineIndex));
   };
@@ -778,7 +923,10 @@ const InvoiceEditorPage = () => {
   const isPvm = form.pvm_tipas === 'taikoma';
   const showPvmSelector = form.invoice_type === 'isankstine';
   const showVatOptions = isPvm && form.invoice_type !== 'saskaita';
-  const grossMode = showGrossInput && showVatOptions;
+  // Kainos įvedimo būdas: be PVM sąskaitose - tik kaina be PVM
+  const inputMode = showVatOptions ? priceInputMode : 'kaina_be_pvm';
+  const grossMode = inputMode === 'suma_su_pvm';
+  const priceGrossMode = inputMode === 'kaina_su_pvm';
 
   const showNumberEditor = isEditable;
   const isAutoNumberMode = isNew || form.status === 'draft';
@@ -986,6 +1134,9 @@ const InvoiceEditorPage = () => {
           auto_sf_series: data.auto_sf_series || '',
           auto_sf_send: data.auto_sf_send || false,
         }));
+        const dupMode = data.price_input_mode || 'kaina_be_pvm';
+        const dupGross = dupMode !== 'kaina_be_pvm';
+        setPriceInputMode(dupMode);
         if (data.line_items?.length) {
           setLineItems(data.line_items.map((li) => ({
             prekes_pavadinimas: li.prekes_pavadinimas || '',
@@ -996,21 +1147,21 @@ const InvoiceEditorPage = () => {
 
             // Price не меняем.
             price: String(li.price ?? 0),
+            price_gross: toEditorNum(li.price_with_vat ?? li.price, type, 0),
 
-            discount_value: toEditorNum(
-              li.discount_wo_vat,
+            ...discountFromApi(
+              li.discount_percent,
+              dupGross && li.discount_with_vat != null ? li.discount_with_vat : li.discount_wo_vat,
               type,
-              0
             ),
-            discount_type: 'amount',
             vat_percent: li.vat_percent != null ? String(li.vat_percent) : '',
             save_to_catalog: false,
             preke_paslauga: li.preke_paslauga || 'preke',
-            gross_input: '',
+            gross_input: dupGross ? fmt2(Math.abs(parseNum(li.total)) || (Math.abs(parseNum(li.subtotal)) + Math.abs(parseNum(li.vat)))) : '',
           })));
           if (
             data.line_items.some(
-              (li) => Math.abs(parseFloat(li.discount_wo_vat || 0)) > 0
+              (li) => Math.abs(parseFloat(li.discount_wo_vat || 0)) > 0 || parseNum(li.discount_percent) > 0
             )
           ) {
             setShowLineDiscount(true);
@@ -1027,7 +1178,11 @@ const InvoiceEditorPage = () => {
           setPaymentLink({ enabled: true, provider: data.payment_link_provider });
         }
 
-        if (Math.abs(parseFloat(data.invoice_discount_wo_vat || 0)) > 0) {
+        if (parseNum(data.invoice_discount_percent) > 0) {
+          setShowTotalDiscount(true);
+          setTotalDiscountValue(String(parseNum(data.invoice_discount_percent)).replace('.', ','));
+          setTotalDiscountType('percent');
+        } else if (Math.abs(parseFloat(data.invoice_discount_wo_vat || 0)) > 0) {
           setShowTotalDiscount(true);
 
           setTotalDiscountValue(
@@ -1135,6 +1290,9 @@ const InvoiceEditorPage = () => {
           issued_by: data.issued_by || prev.issued_by,
           received_by: data.received_by || prev.received_by,
         }));
+        const recMode = data.price_input_mode || 'kaina_be_pvm';
+        const recGross = recMode !== 'kaina_be_pvm';
+        setPriceInputMode(recMode);
         if (data.line_items?.length) {
           setLineItems(data.line_items.map((li) => ({
             prekes_pavadinimas: li.prekes_pavadinimas || '',
@@ -1143,15 +1301,28 @@ const InvoiceEditorPage = () => {
             quantity: String(li.quantity ?? 1),
             unit: li.unit || 'vnt',
             price: String(li.price ?? 0),
-            discount_value: String(li.discount_wo_vat || 0),
-            discount_type: 'amount',
+            price_gross: String(li.price_with_vat ?? li.price ?? 0),
+            ...discountFromApi(
+              li.discount_percent,
+              recGross && li.discount_with_vat != null ? li.discount_with_vat : (li.discount_wo_vat || 0),
+              data.invoice_type,
+            ),
             vat_percent: li.vat_percent != null ? String(li.vat_percent) : '',
             save_to_catalog: false,
             preke_paslauga: li.preke_paslauga || 'preke',
-            gross_input: '',
+            gross_input: li.total != null ? fmt2(Math.abs(parseNum(li.total))) : '',
           })));
-          if (data.line_items.some((li) => parseFloat(li.discount_wo_vat || 0) > 0)) setShowLineDiscount(true);
+          if (data.line_items.some((li) => parseFloat(li.discount_wo_vat || 0) > 0 || parseNum(li.discount_percent) > 0)) setShowLineDiscount(true);
           if (data.line_items.some((li) => li.vat_percent != null)) setShowPerLineVat(true);
+        }
+        if (parseNum(data.invoice_discount_percent) > 0) {
+          setShowTotalDiscount(true);
+          setTotalDiscountValue(String(parseNum(data.invoice_discount_percent)).replace('.', ','));
+          setTotalDiscountType('percent');
+        } else if (parseNum(data.invoice_discount_wo_vat) > 0) {
+          setShowTotalDiscount(true);
+          setTotalDiscountValue(String(parseNum(data.invoice_discount_wo_vat)).replace('.', ','));
+          setTotalDiscountType('amount');
         }
         if (data.note) setShowNote(true);
         if (data.buyer_delivery_address) setShowBuyerDelivery(true);
@@ -1397,6 +1568,7 @@ const InvoiceEditorPage = () => {
           auto_sf_send: data.auto_sf_send || false,
           send_payment_reminders: data.send_payment_reminders || false,
         });
+        let loadedMode = data.price_input_mode || 'kaina_be_pvm';
         if (data.line_items?.length) {
           setLineItems(data.line_items.map((li) => ({
             fixed_asset: li.fixed_asset || null,
@@ -1408,13 +1580,9 @@ const InvoiceEditorPage = () => {
 
             // Цена кредитной остаётся положительной и в БД, и в редакторе.
             price: String(li.price ?? 0),
+            price_gross: toEditorNum(li.price_with_vat ?? li.price, data.invoice_type, 0),
 
-            discount_value: toEditorNum(
-              li.discount_wo_vat,
-              data.invoice_type,
-              0
-            ),
-            discount_type: 'amount',
+            ...discountFromApi(li.discount_percent, li.discount_wo_vat, data.invoice_type),
             vat_percent: li.vat_percent != null ? String(li.vat_percent) : '',
             save_to_catalog: false,
             preke_paslauga: li.preke_paslauga || 'preke',
@@ -1422,7 +1590,7 @@ const InvoiceEditorPage = () => {
           })));
           if (
             data.line_items.some(
-              (li) => Math.abs(parseFloat(li.discount_wo_vat || 0)) > 0
+              (li) => Math.abs(parseFloat(li.discount_wo_vat || 0)) > 0 || parseNum(li.discount_percent) > 0
             )
           ) {
             setShowLineDiscount(true);
@@ -1434,18 +1602,30 @@ const InvoiceEditorPage = () => {
             const pct = li.vat_percent != null ? parseFloat(li.vat_percent) : parseFloat(data.vat_percent || 0);
             return Math.abs(Math.abs(vat) - round2(Math.abs(net) * pct / 100)) >= 0.005;
           });
-          if (grossUsed) {
-            setShowGrossInput(true);
+          // Seni juodraščiai be price_input_mode: atpažįstame pagal PVM apvalinimą
+          loadedMode = data.price_input_mode || (grossUsed ? 'suma_su_pvm' : 'kaina_be_pvm');
+          setPriceInputMode(loadedMode);
+          if (loadedMode !== 'kaina_be_pvm') {
             setLineItems((prev) => prev.map((row, idx) => {
               const li = data.line_items[idx];
               if (!li) return row;
-              const total = round2(Math.abs(parseFloat(li.subtotal || 0)) + Math.abs(parseFloat(li.vat || 0)));
-              return { ...row, gross_input: total ? fmt2(total) : '' };
+              const total = round2(Math.abs(parseNum(li.total)) || (Math.abs(parseNum(li.subtotal)) + Math.abs(parseNum(li.vat))));
+              return {
+                ...row,
+                gross_input: total ? fmt2(total) : '',
+                discount_value: li.discount_percent == null && li.discount_with_vat != null
+                  ? toEditorNum(li.discount_with_vat, data.invoice_type, 0)
+                  : row.discount_value,
+              };
             }));
           }
         }
         if (data.note) setShowNote(true);
-        if (Math.abs(parseFloat(data.invoice_discount_wo_vat || 0)) > 0) {
+        if (parseNum(data.invoice_discount_percent) > 0) {
+          setShowTotalDiscount(true);
+          setTotalDiscountValue(String(parseNum(data.invoice_discount_percent)).replace('.', ','));
+          setTotalDiscountType('percent');
+        } else if (Math.abs(parseFloat(data.invoice_discount_wo_vat || 0)) > 0) {
           setShowTotalDiscount(true);
 
           setTotalDiscountValue(
@@ -1468,6 +1648,7 @@ const InvoiceEditorPage = () => {
         }
 
         originalNumberRef.current = data.document_number || '';
+        captureBaselineRef.current = true;
         prevTypeRef.current = data.invoice_type || 'pvm_saskaita';
         if (data.note) {
           noteIsTemplateRef.current = data.note === noteTemplate(data.language || 'lt', data.document_series, data.document_number);
@@ -1624,81 +1805,68 @@ const InvoiceEditorPage = () => {
     else if (searchActiveLine > i) setSearchActiveLine(searchActiveLine - 1);
   };
 
-  const calcPriceFromGross = (li) => {
-    const gross = parseNum(li.gross_input);
-    const qty = parseNum(li.quantity) || 1;
-    const vatPct = showPerLineVat
-      ? (li.vat_percent !== '' ? parseNum(li.vat_percent) : 0)
-      : (isPvm ? parseNum(form.vat_percent) : 0);
-    const net = isPvm ? gross / (1 + vatPct / 100) : gross;
-    let price;
-    if (showLineDiscount && li.discount_type === 'percent') {
-      const dv = parseNum(li.discount_value);
-      price = dv >= 100 ? 0 : net / (qty * (1 - dv / 100));
-    } else if (showLineDiscount) {
-      price = (net + parseNum(li.discount_value)) / qty;
-    } else {
-      price = net / qty;
-    }
-    return String(Math.round(Math.max(0, price) * 10000) / 10000).replace('.', ',');
+  const lineRate = (li) => (showPerLineVat
+    ? (li.vat_percent !== '' ? parseNum(li.vat_percent) : 0)
+    : (isPvm ? parseNum(form.vat_percent) : 0));
+
+  const calcLine = (li, mode = inputMode) => calcLineAmounts(li, {
+    mode,
+    rate: isPvm ? lineRate(li) : 0,
+    withDiscount: showLineDiscount,
+  });
+
+  // Įvestas laukas (anchor) lieka, kiti du eilutės laukai perskaičiuojami
+  const syncLine = (li, anchor = inputMode) => {
+    const c = calcLine(li, anchor);
+    return {
+      ...li,
+      price: anchor === 'kaina_be_pvm' ? li.price : fmt4(c.priceNet),
+      price_gross: anchor === 'kaina_su_pvm' ? li.price_gross : fmt4(c.priceGross),
+      gross_input: anchor === 'suma_su_pvm' ? li.gross_input : (c.gross ? fmt2(c.gross) : ''),
+    };
   };
 
-  const calcGrossFromPrice = (li) => {
-    const gross = parseNum(li.quantity) * parseNum(li.price);
-    let disc = 0;
-    if (showLineDiscount) {
-      const dv = parseNum(li.discount_value);
-      disc = li.discount_type === 'percent' ? gross * dv / 100 : dv;
+  // Perjungiant režimą parenkama artimiausia kaina (4 sk.), su kuria eilutės sumos nesikeičia.
+  // Jei abiejų sumų išlaikyti neįmanoma (be PVM režime PVM skaičiuojamas nuo neto),
+  // pirmenybė sumai su PVM, po to sumai be PVM.
+  const convertLine = (li, fromMode, toMode) => {
+    const base = syncLine(li, fromMode);
+    if (toMode === fromMode || toMode === 'suma_su_pvm') return base;
+    const prev = calcLine(base, fromMode);
+    const field = toMode === 'kaina_su_pvm' ? 'price_gross' : 'price';
+    const start = round4(parseNum(base[field]));
+    let grossFit = null;
+    let netFit = null;
+    for (let k = 0; k <= 2000; k += 1) {
+      for (const sign of (k ? [1, -1] : [1])) {
+        const p = round4(start + (sign * k) / 10000);
+        if (p < 0) continue;
+        const cand = { ...base, [field]: fmt4(p) };
+        const c = calcLine(cand, toMode);
+        if (c.grossC === prev.grossC && c.netC === prev.netC) return cand;
+        if (!grossFit && c.grossC === prev.grossC) grossFit = cand;
+        if (!netFit && c.netC === prev.netC) netFit = cand;
+      }
     }
-    const net = round2(Math.max(0, gross - disc));
-    const vatPct = showPerLineVat
-      ? (li.vat_percent !== '' ? parseNum(li.vat_percent) : 0)
-      : (isPvm ? parseNum(form.vat_percent) : 0);
-    const vatAmt = isPvm ? net * vatPct / 100 : 0;
-    const total = round2(net + vatAmt);
-    return total ? fmt2(total) : '';
+    return grossFit || netFit || base;
   };
-
-  const GROSS_DEPS = ['quantity', 'discount_value', 'discount_type', 'vat_percent', 'gross_input'];
 
   const uLine = (i, f, v) => {
-    const errorMap = { prekes_pavadinimas: 'name', prekes_kodas: 'code', quantity: 'qty', unit: 'unit', price: 'price', gross_input: 'price' };
+    const errorMap = { prekes_pavadinimas: 'name', prekes_kodas: 'code', quantity: 'qty', unit: 'unit', price: 'price', price_gross: 'price', gross_input: 'price' };
     if (errorMap[f]) {
       setFieldErrors((p) => { const n = { ...p }; delete n[`line_${i}_${errorMap[f]}`]; return n; });
     }
     setLineItems((p) => p.map((li, idx) => {
       if (idx !== i) return li;
-      const next = { ...li, [f]: v };
-      if (grossMode && GROSS_DEPS.includes(f) && next.gross_input) {
-        next.price = calcPriceFromGross(next);
-      }
-      return next;
+      return syncLine({ ...li, [f]: v });
     }));
   };
 
   // ── Calculations ──
-  const lineSums = useMemo(() => {
-    return lineItems.map((li) => {
-      const qty = parseNum(li.quantity);
-      const price = parseNum(li.price);
-      const gross = qty * price;
-      let lineDiscount = 0;
-      if (showLineDiscount) {
-        const dv = parseNum(li.discount_value);
-        lineDiscount = li.discount_type === 'percent' ? gross * dv / 100 : dv;
-      }
-      const net = Math.max(0, gross - lineDiscount);
-      const vatPct = showPerLineVat ? (li.vat_percent !== '' ? parseNum(li.vat_percent) : 0) : (isPvm ? parseNum(form.vat_percent) : 0);
-      const netR = round2(net);
-      let vatAmt = isPvm ? netR * vatPct / 100 : 0;
-      let total = round2(netR + vatAmt);
-      if (isPvm && grossMode && li.gross_input) {
-        total = round2(parseNum(li.gross_input));
-        vatAmt = total - netR;
-      }
-      return { gross: round2(gross), lineDiscount: round2(lineDiscount), net: netR, vatPct, vatAmt: round2(vatAmt), total };
-    });
-  }, [lineItems, showLineDiscount, showPerLineVat, isPvm, form.vat_percent, grossMode]);
+  const lineSums = useMemo(() => lineItems.map((li) => {
+    const c = calcLine(li);
+    return { ...c, vatPct: c.rate, vatAmt: c.vat, total: c.gross, lineDiscount: c.discWo };
+  }), [lineItems, showLineDiscount, showPerLineVat, isPvm, form.vat_percent, inputMode]);
 
   const saleAssetLine = useMemo(
     () => lineItems.findIndex((li) => li.fixed_asset),
@@ -1730,56 +1898,56 @@ const InvoiceEditorPage = () => {
     return () => clearTimeout(t);
   }, [saleAssetLine, lineItems, lineSums, form.status, form.invoice_date, form.invoice_type, form.currency]);
 
-  const handleGrossToggle = (checked) => setShowGrossInput(checked);
+  const handlePriceModeChange = (_, v) => {
+    if (!v || v === inputMode) return;
+    // Naujo režimo laukas parenkamas taip, kad eilutės sumos nepasikeistų
+    setLineItems((p) => p.map((li) => convertLine(li, inputMode, v)));
+    setPriceInputMode(v);
+  };
 
-  const grossModeRef = useRef(false);
+  // Pasikeitus režimui / PVM % - išvestiniai eilutės laukai perskaičiuojami
   useEffect(() => {
-    const justEnabled = grossMode && !grossModeRef.current;
-    grossModeRef.current = grossMode;
-    if (!grossMode) return;
-    if (justEnabled) {
-      setLineItems((p) => p.map((li) => ({ ...li, gross_input: calcGrossFromPrice(li) })));
-      return;
-    }
-    setLineItems((p) => p.map((li) => (
-      li.gross_input ? { ...li, price: calcPriceFromGross(li) } : li
-    )));
-  }, [grossMode, form.vat_percent, isPvm, showPerLineVat, showLineDiscount]);
+    setLineItems((p) => p.map((li) => syncLine(li)));
+  }, [inputMode, form.vat_percent, isPvm, showPerLineVat, showLineDiscount]);
 
-  const totals = useMemo(() => {
-    const sumNet = lineSums.reduce((s, l) => s + l.net, 0);
-    let totalDisc = 0;
-    if (showTotalDiscount) {
-      const dv = parseNum(totalDiscountValue);
-      totalDisc = totalDiscountType === 'percent' ? sumNet * dv / 100 : dv;
-    }
-    totalDisc = round2(Math.min(totalDisc, sumNet));
-    const afterDisc = round2(sumNet - totalDisc);
-    const groups = {};
-    lineSums.forEach((ls) => {
-      const rate = ls.vatPct;
-      if (!groups[rate]) groups[rate] = { net: 0, vat: 0 };
-      groups[rate].net += ls.net;
-      groups[rate].vat += ls.vatAmt;
-    });
-    const vatBreakdown = Object.entries(groups)
-      .map(([rate, g]) => {
-        const r = parseFloat(rate);
-        const ratio = sumNet > 0 ? g.net / sumNet : 0;
-        const discountedNet = round2(g.net - totalDisc * ratio);
-        const vat = totalDisc > 0
-          ? round2(discountedNet * r / 100)
-          : round2(g.vat);
-        return { rate: r, discountedNet, vat };
-      })
-      .sort((a, b) => b.rate - a.rate);
-    const vatTotal = totalDisc > 0
-      ? round2(vatBreakdown.reduce((s, g) => s + g.vat, 0))
-      : round2(lineSums.reduce((s, l) => s + l.vatAmt, 0));
-    return { sumLines: round2(sumNet), totalDiscount: totalDisc, base: afterDisc, vat: vatTotal, grand: round2(afterDisc + vatTotal), vatBreakdown };
-  }, [lineSums, showTotalDiscount, totalDiscountValue, totalDiscountType, isPvm, form.vat_percent]);
+  const totals = useMemo(() => calcDocTotals(lineSums, {
+    discountValue: totalDiscountValue,
+    discountType: totalDiscountType,
+    withDiscount: showTotalDiscount,
+  }), [lineSums, showTotalDiscount, totalDiscountValue, totalDiscountType]);
 
-  const buildPayload = () => ({
+  // Esamos sąskaitos redagavimas: jei eilutės ir sumos nepakeistos, jų nesiunčiame -
+  // išsaugoti skaičiavimai (ir seni dokumentai) lieka nepaliesti
+  const linesSig = useMemo(() => JSON.stringify({
+    l: lineItems.map((li, i) => [
+      li.prekes_pavadinimas, li.prekes_kodas, li.prekes_barkodas, li.unit,
+      li.preke_paslauga, li.fixed_asset || null, li.vat_percent,
+      lineSums[i]?.netC, lineSums[i]?.vatC, lineSums[i]?.grossC, lineSums[i]?.discWoC,
+    ]),
+    t: [totals.base, totals.vat, totals.grand, totals.discWo],
+  }), [lineItems, lineSums, totals]);
+  const baselineSigRef = useRef(null);
+  const captureBaselineRef = useRef(false);
+  useEffect(() => {
+    if (loading || !captureBaselineRef.current) return;
+    captureBaselineRef.current = false;
+    baselineSigRef.current = linesSig;
+  }, [loading, linesSig]);
+  const linesUnchanged = !isNew && baselineSigRef.current !== null && baselineSigRef.current === linesSig;
+
+  const buildPayload = () => {
+    const payload = buildFullPayload();
+    if (linesUnchanged) {
+      [
+        'price_input_mode', 'amount_wo_vat', 'vat_amount', 'amount_with_vat',
+        'invoice_discount_wo_vat', 'invoice_discount_with_vat', 'invoice_discount_percent',
+        'line_items',
+      ].forEach((k) => { delete payload[k]; });
+    }
+    return payload;
+  };
+
+  const buildFullPayload = () => ({
     invoice_type: form.invoice_type,
     document_series: form.document_series,
     document_number: (customNumberMode || !isAutoNumberMode) ? form.document_number : '',
@@ -1812,10 +1980,13 @@ const InvoiceEditorPage = () => {
     buyer_extra_info: form.buyer_extra_info,
     buyer_delivery_address: form.buyer_delivery_address,
     buyer_country: form.buyer_country, buyer_country_iso: form.buyer_country_iso,
-    amount_wo_vat: round2(totals.base),
-    vat_amount: round2(totals.vat),
-    amount_with_vat: round2(totals.grand),
-    invoice_discount_wo_vat: round2(totals.totalDiscount),
+    price_input_mode: inputMode,
+    amount_wo_vat: totals.base,
+    vat_amount: totals.vat,
+    amount_with_vat: totals.grand,
+    invoice_discount_wo_vat: totals.discWo,
+    invoice_discount_with_vat: totals.discWith,
+    invoice_discount_percent: showTotalDiscount && totalDiscountType === 'percent' ? parseNum(totalDiscountValue) : null,
     issued_by: form.issued_by, received_by: form.received_by,
     auto_create_sf_on_paid: form.invoice_type === 'isankstine' ? form.auto_create_sf_on_paid : false,
     auto_sf_series: form.auto_create_sf_on_paid ? form.auto_sf_series : '',
@@ -1828,11 +1999,15 @@ const InvoiceEditorPage = () => {
       prekes_barkodas: li.prekes_barkodas,
       quantity: parseNum(li.quantity),
       unit: li.unit,
-      price: parseNum(li.price),
-      subtotal: round2(lineSums[i]?.net || 0),
-      vat: round2(lineSums[i]?.vatAmt || 0),
+      price: lineSums[i]?.priceNet ?? parseNum(li.price),
+      price_with_vat: lineSums[i]?.priceGross ?? null,
+      subtotal: lineSums[i]?.net || 0,
+      vat: lineSums[i]?.vat || 0,
+      total: lineSums[i]?.gross || 0,
       vat_percent: showPerLineVat && li.vat_percent !== '' ? parseNum(li.vat_percent) : null,
-      discount_wo_vat: round2(lineSums[i]?.lineDiscount || 0),
+      discount_wo_vat: lineSums[i]?.discWo || 0,
+      discount_with_vat: lineSums[i]?.discWith || 0,
+      discount_percent: showLineDiscount && li.discount_type === 'percent' ? parseNum(li.discount_value) : null,
       preke_paslauga: li.preke_paslauga || '',
       fixed_asset: li.fixed_asset || null,
       kredito_saskaita: li.fixed_asset
@@ -1903,6 +2078,9 @@ const InvoiceEditorPage = () => {
     buyer_extra_info: form.buyer_extra_info,
     buyer_delivery_address: form.buyer_delivery_address,
     issued_by: form.issued_by, received_by: form.received_by,
+    price_input_mode: inputMode,
+    invoice_discount_wo_vat: showTotalDiscount ? totals.discWo : 0,
+    invoice_discount_percent: showTotalDiscount && totalDiscountType === 'percent' ? parseNum(totalDiscountValue) : null,
     line_items: lineItems.map((li, i) => ({
       sort_order: i,
       prekes_pavadinimas: li.prekes_pavadinimas,
@@ -1910,14 +2088,18 @@ const InvoiceEditorPage = () => {
       prekes_barkodas: li.prekes_barkodas,
       quantity: parseNum(li.quantity),
       unit: li.unit,
-      price: parseNum(li.price),
+      price: lineSums[i]?.priceNet ?? parseNum(li.price),
+      price_with_vat: lineSums[i]?.priceGross ?? null,
+      total: lineSums[i]?.gross || 0,
       vat_percent: showPerLineVat && li.vat_percent !== '' ? parseNum(li.vat_percent) : null,
-      discount_wo_vat: round2(lineSums[i]?.lineDiscount || 0),
+      discount_wo_vat: lineSums[i]?.discWo || 0,
+      discount_with_vat: lineSums[i]?.discWith || 0,
+      discount_percent: showLineDiscount && li.discount_type === 'percent' ? parseNum(li.discount_value) : null,
       preke_paslauga: li.preke_paslauga || '',
     })),
   });
-  // NOTE: periodinėse sąskaitose suma su PVM neišsaugoma —
-  // generuojant sąskaitą PVM skaičiuojamas pagal tarifą.
+  // NOTE: generuojant periodinę sąskaitą eilutės skaičiuojamos tuo pačiu
+  // būdu (utils/invoice_math.py: calc_recurring_lines), todėl suma sutampa su peržiūra.
 
   const handleSave = async (andAction) => {
     setFieldErrors({});
@@ -2039,6 +2221,8 @@ const InvoiceEditorPage = () => {
         if (!li.unit.trim()) { lineErrors.push(`Eilutė ${n}: mato vienetas`); fe[`line_${idx}_unit`] = true; }
         if (grossMode) {
           if (!li.gross_input || parseNum(li.gross_input) <= 0) { lineErrors.push(`Eilutė ${n}: suma su PVM`); fe[`line_${idx}_price`] = true; }
+        } else if (priceGrossMode) {
+          if (li.price_gross === '' || li.price_gross == null) { lineErrors.push(`Eilutė ${n}: kaina su PVM`); fe[`line_${idx}_price`] = true; }
         } else if (li.price === '' || li.price === null || li.price === undefined) { lineErrors.push(`Eilutė ${n}: kaina`); fe[`line_${idx}_price`] = true; }
       });
       if (lineErrors.length > 0) { errs.push(...lineErrors); fe.line_items = true; }
@@ -2046,7 +2230,7 @@ const InvoiceEditorPage = () => {
       if (errs.length > 0) { showMsg(`Užpildykite: ${errs.join(', ')}`, 'error'); return; }
     }
 
-    if (showTotalDiscount && totals.totalDiscount > totals.sumLines) {
+    if (showTotalDiscount && totals.discountTooBig) {
       showMsg('Nuolaida negali viršyti bendros sumos be PVM', 'error'); return;
     }
 
@@ -2395,8 +2579,9 @@ const InvoiceEditorPage = () => {
   // ═══════════════════════════════════════════════════════════
   if (loading) return <Box sx={{ display: 'flex', justifyContent: 'center', mt: 8 }}><CircularProgress /></Box>;
 
-  const priceLabel = isPvm ? 'Kaina be PVM *' : 'Kaina *';
-  const sumLabel = isPvm ? 'Suma be PVM' : 'Suma';
+  const priceLabel = !isPvm ? 'Kaina *' : priceGrossMode ? 'Kaina su PVM *' : 'Kaina be PVM *';
+  const sumLabel = !isPvm ? 'Suma' : inputMode === 'kaina_be_pvm' ? 'Suma be PVM' : 'Suma su PVM';
+  const lineSumValue = (ls) => (inputMode === 'kaina_be_pvm' ? ls.net : ls.gross) || 0;
   const noSeriesSelected = !form.document_series;
 
   const renderNameField = (i, li) => {
@@ -3218,7 +3403,15 @@ const InvoiceEditorPage = () => {
               <FormControlLabel control={<Switch checked={showPerLineVat} disabled={assetSaleLocked} onChange={(e) => setShowPerLineVat(e.target.checked)} size="small" />} label={<Typography variant="body2">Skirtingi PVM %</Typography>} />
             )}
             {showVatOptions && isEditable && (
-              <FormControlLabel control={<Switch checked={showGrossInput} disabled={assetSaleLocked} onChange={(e) => handleGrossToggle(e.target.checked)} size="small" />} label={<Typography variant="body2">Įvesti sumą su PVM</Typography>} />
+              <Box sx={{ display: 'inline-flex', alignItems: 'center' }}>
+                <ToggleButtonGroup size="small" exclusive value={inputMode} onChange={handlePriceModeChange}
+                  disabled={assetSaleLocked} sx={personTypeGroupSx}>
+                  {Object.entries(PRICE_MODES).map(([k, v]) => (
+                    <ToggleButton key={k} value={k}>{v}</ToggleButton>
+                  ))}
+                </ToggleButtonGroup>
+                <InlineHelpTooltip title={PRICE_MODE_HELP} />
+              </Box>
             )}
           </Box>
 
@@ -3334,8 +3527,8 @@ const InvoiceEditorPage = () => {
                         onChange={(v) => uLine(i, 'quantity', v)} disabled={!isEditable || Boolean(li.fixed_asset) || isAssetLineLocked(li)} maxDecimals={5}
                         error={!!fieldErrors[`line_${i}_qty`]} />
                       {renderUnitField(i, li, 120)}
-                      <DebouncedNumField size="small" label={priceLabel} sx={{ width: 110 }} value={li.price}
-                        onChange={(v) => uLine(i, 'price', v)} disabled={!isEditable || grossMode || isAssetLineLocked(li)} maxDecimals={4}
+                      <DebouncedNumField size="small" label={priceLabel} sx={{ width: 110 }} value={priceGrossMode ? li.price_gross : li.price}
+                        onChange={(v) => uLine(i, priceGrossMode ? 'price_gross' : 'price', v)} disabled={!isEditable || grossMode || isAssetLineLocked(li)} maxDecimals={4}
                         error={!grossMode && !!fieldErrors[`line_${i}_price`]} />
 
                       {grossMode && (
@@ -3348,7 +3541,7 @@ const InvoiceEditorPage = () => {
                       {showLineDiscount && (
                         <Box sx={{ display: 'flex', alignItems: 'flex-end', gap: 0.5 }}>
                           <DebouncedNumField size="small" label="Nuolaida" sx={{ width: 90 }} value={li.discount_value}
-                            onChange={(v) => uLine(i, 'discount_value', v)} disabled={!isEditable || isAssetLineLocked(li)} />
+                            onChange={(v) => uLine(i, 'discount_value', v)} disabled={!isEditable || isAssetLineLocked(li)} maxDecimals={2} />
                           <ToggleButtonGroup size="small" exclusive value={li.discount_type}
                             onChange={(_, v) => { if (v) uLine(i, 'discount_type', v); }}
                             sx={{ height: 40, '& .MuiToggleButton-root': { height: 40, px: 1, fontSize: 12, fontWeight: 600 } }}>
@@ -3401,7 +3594,7 @@ const InvoiceEditorPage = () => {
                         pr: 1,
                         color: '#333',
                       }}>
-                        {sumLabel}: {fmt2(ls.net || 0)} {sym}
+                        {sumLabel}: {fmt2(lineSumValue(ls))} {sym}
                       </Typography>
                     </Box>
                   </Box>
@@ -3446,14 +3639,14 @@ const InvoiceEditorPage = () => {
                       <Grid2 size={6}><DebouncedField size="small" fullWidth label="Barkodas" value={li.prekes_barkodas} onChange={(v) => uLine(i, 'prekes_barkodas', v)} disabled={!isEditable || isAssetLineLocked(li)} /></Grid2>
                       <Grid2 size={4}><DebouncedNumField size="small" fullWidth label="Kiekis" value={li.quantity} onChange={(v) => uLine(i, 'quantity', v)} disabled={!isEditable || Boolean(li.fixed_asset) || isAssetLineLocked(li)} maxDecimals={5} error={!!fieldErrors[`line_${i}_qty`]} /></Grid2>
                       <Grid2 size={4}>{renderUnitField(i, li)}</Grid2>
-                      <Grid2 size={4}><DebouncedNumField size="small" fullWidth label={priceLabel} value={li.price} onChange={(v) => uLine(i, 'price', v)} disabled={!isEditable || grossMode || isAssetLineLocked(li)} maxDecimals={4} error={!grossMode && !!fieldErrors[`line_${i}_price`]} /></Grid2>
+                      <Grid2 size={4}><DebouncedNumField size="small" fullWidth label={priceLabel} value={priceGrossMode ? li.price_gross : li.price} onChange={(v) => uLine(i, priceGrossMode ? 'price_gross' : 'price', v)} disabled={!isEditable || grossMode || isAssetLineLocked(li)} maxDecimals={4} error={!grossMode && !!fieldErrors[`line_${i}_price`]} /></Grid2>
                       {grossMode && (
                         <Grid2 size={12}><DebouncedNumField size="small" fullWidth label="Suma su PVM *" value={li.gross_input} onChange={(v) => uLine(i, 'gross_input', v)} disabled={!isEditable} maxDecimals={2} error={!!fieldErrors[`line_${i}_price`]} /></Grid2>
                       )}
                       {showLineDiscount && (
                         <Grid2 size={12}>
                           <Box sx={{ display: 'flex', gap: 0.5, alignItems: 'flex-end' }}>
-                            <DebouncedNumField size="small" fullWidth label="Nuolaida" value={li.discount_value} onChange={(v) => uLine(i, 'discount_value', v)} disabled={!isEditable} />
+                            <DebouncedNumField size="small" fullWidth label="Nuolaida" value={li.discount_value} onChange={(v) => uLine(i, 'discount_value', v)} disabled={!isEditable} maxDecimals={2} />
                             <ToggleButtonGroup size="small" exclusive value={li.discount_type} onChange={(_, v) => { if (v) uLine(i, 'discount_type', v); }}
                               sx={{ height: 40, '& .MuiToggleButton-root': { height: 40, px: 1, fontSize: 12, fontWeight: 600 } }}>
                               <ToggleButton value="percent">%</ToggleButton>
@@ -3487,7 +3680,7 @@ const InvoiceEditorPage = () => {
                       <Grid2 size={12}>
                         <Box sx={{ display: 'flex', justifyContent: 'space-between', p: 1, borderRadius: 1.5, border: `1px dashed ${P.border}`, background: P.bg }}>
                           <Typography fontSize={14}>{sumLabel}</Typography>
-                          <Typography fontWeight={800}>{fmt2(ls.net || 0)} {sym}</Typography>
+                          <Typography fontWeight={800}>{fmt2(lineSumValue(ls))} {sym}</Typography>
                         </Box>
                       </Grid2>
                     </Grid2>
@@ -3520,16 +3713,21 @@ const InvoiceEditorPage = () => {
           <Collapse in={showTotalDiscount}>
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1, maxWidth: 350 }}>
               <Typography variant="body2" sx={{ minWidth: 90 }}>Nuolaida:</Typography>
-              <DebouncedNumField size="small" fullWidth value={totalDiscountValue} onChange={setTotalDiscountValue} disabled={!isEditable} />
+              <DebouncedNumField size="small" fullWidth value={totalDiscountValue} onChange={setTotalDiscountValue} disabled={!isEditable} maxDecimals={2} />
               <ToggleButtonGroup size="small" exclusive value={totalDiscountType} onChange={(_, v) => { if (v) setTotalDiscountType(v); }}
                 sx={{ height: 40, '& .MuiToggleButton-root': { height: 40, px: 1.5, fontSize: 13, fontWeight: 600 } }}>
                 <ToggleButton value="percent">%</ToggleButton>
                 <ToggleButton value="amount">{sym}</ToggleButton>
               </ToggleButtonGroup>
             </Box>
-            {totals.totalDiscount > totals.sumLines && (
+            {isPvm && (
+              <Typography variant="caption" sx={{ color: P.textMuted, mb: 1, display: 'block' }}>
+                Nuolaida taikoma sumai be PVM, PVM perskaičiuojamas nuo sumos po nuolaidos
+              </Typography>
+            )}
+            {totals.discountTooBig && (
               <Typography variant="caption" color="error" sx={{ mb: 1, display: 'block' }}>
-                Nuolaida negali viršyti sumos be PVM ({fmt2(totals.sumLines)} {sym})
+                Nuolaida negali viršyti sumos{isPvm ? ' be PVM' : ''} ({fmt2(totals.sumLines)} {sym})
               </Typography>
             )}
           </Collapse>
@@ -4116,4 +4314,4 @@ const SumRow = ({ label, value, bold, primary, indent }) => (
   </Box>
 );
 
-export default InvoiceEditorPage;
+export default InvoiceEditorPage;

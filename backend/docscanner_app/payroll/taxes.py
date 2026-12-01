@@ -54,6 +54,7 @@ class TaxInput:
 
     # Darbuotojas
     npd_mode: str = NPD_STANDARD
+    npd_fixed: object = None                 # NPD ranka šiam mėnesiui (Decimal; 0 - netaikyti), None - pagal npd_mode
     pension_accumulation: bool = False
     progressive_request: bool = False        # prašymas taikyti progresinį GPM per metus
     gpm_taxable_ytd: Decimal = ZERO          # apmokestinamų pajamų suma nuo metų pradžios (progresiniam)
@@ -253,7 +254,7 @@ def calculate(P, inp):
 
     # NPD
     npd_base = inp.income_standard + inp.income_sick
-    npd_calc = calc_npd(npd_base, P, inp.npd_mode)
+    npd_calc = inp.npd_fixed if inp.npd_fixed is not None else calc_npd(npd_base, P, inp.npd_mode)
     r.npd_total = min(npd_calc, npd_base)
     r.npd_standard, r.npd_sick = split_npd(r.npd_total, inp.income_standard, inp.income_sick)
 

@@ -69,7 +69,7 @@ app.conf.beat_schedule = {
     },
     "poll-submitted-declarations": {
         "task": "docscanner_app.payroll.declarations.tasks.poll_submitted_declarations",
-        "schedule": crontab(minute="*/30"),
+        "schedule": crontab(minute="*/10"),
     },
     "auto-draft-rosters": {
         "task": "docscanner_app.payroll.roster.tasks.auto_draft_rosters",
@@ -78,6 +78,10 @@ app.conf.beat_schedule = {
     "remind-due-declarations": {
         "task": "docscanner_app.payroll.declarations.tasks.remind_due_declarations",
         "schedule": crontab(hour=8, minute=0),
+    },
+    "du-plano-darbuotoju-kiekis": {
+        "task": "docscanner_app.payroll.billing.sync_payroll_subscriptions",
+        "schedule": crontab(hour=3, minute=0),
     },
 }
 

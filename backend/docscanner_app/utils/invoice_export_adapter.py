@@ -127,14 +127,10 @@ class InvoiceLineItemAdapter:
         if name == "vat":
             val = self._li.vat
             if val is not None:
-                # Если subtotal скорректирован — пересчитываем vat тоже
+                # Если subtotal скорректирован — берём vat из того же распределения
                 adj = self._doc._adjusted_lines.get(self._li.pk)
                 if adj:
-                    vat_pct = self.vat_percent
-                    if vat_pct:
-                        return (adj["subtotal"] * Decimal(str(vat_pct)) / Decimal("100")).quantize(
-                            Decimal("0.01"), rounding=ROUND_HALF_UP
-                        )
+                    return adj["vat"]
                 return val
             inv = self._doc._invoice
             if (inv.pvm_tipas or "taikoma") == "netaikoma":
@@ -151,11 +147,7 @@ class InvoiceLineItemAdapter:
         if name == "total":
             adj = self._doc._adjusted_lines.get(self._li.pk)
             if adj:
-                subtotal = adj["subtotal"]
-                vat = self.vat
-                return (Decimal(str(subtotal)) + Decimal(str(vat))).quantize(
-                    Decimal("0.01"), rounding=ROUND_HALF_UP
-                )
+                return adj["total"]
             val = self._li.total
             if val is not None:
                 return val
@@ -257,51 +249,29 @@ class InvoiceExportAdapter:
         self._pvm_line_map = pvm_map if pvm_map else None
 
         # --- Предрассчёт скорректированных сумм строк ---
-        # subtotal строк уже после строковых скидок.
-        # invoice_discount_wo_vat тоже уже вычтен из amount_wo_vat.
-        # Распределяем документную скидку на строки пропорционально.
-        self._adjusted_lines = {}  # {li.pk: {"price": Decimal, "subtotal": Decimal}}
+        # subtotal/vat/total строк — после строковой скидки, до документной.
+        # Документная скидка распределяется тем же методом, что и в редакторе
+        # (utils/invoice_math.py: Hamilton, в режимах su PVM — от bruto),
+        # поэтому Σ строк == шапка до цента.
+        self._adjusted_lines = {}  # {li.pk: {"price", "subtotal", "vat", "total"}}
 
-        doc_discount = Decimal(str(invoice.invoice_discount_wo_vat or 0))
-        if abs(doc_discount) > 0 and line_items_raw:
-            sum_subtotals = sum(
-                Decimal(str(li.subtotal or 0)) for li in line_items_raw
+        from docscanner_app.utils.invoice_math import (
+            compute_invoice_totals, has_document_discount,
+            is_legacy_invoice, reconcile_lines_to_header,
+        )
+
+        if line_items_raw and has_document_discount(invoice):
+            per_line, _header = compute_invoice_totals(invoice, line_items_raw)
+            if is_legacy_invoice(invoice):
+                # Seni dokumentai: eilutės priderinamos prie išsaugotos antraštės
+                per_line = reconcile_lines_to_header(invoice, per_line)
+            self._adjusted_lines = per_line
+
+            logger.debug(
+                "[InvAdapter] invoice=%s mode=%s adjusted_lines=%s",
+                invoice.pk, getattr(invoice, "price_input_mode", ""),
+                {k: {f: str(x) for f, x in v.items()} for k, v in per_line.items()},
             )
-            if abs(sum_subtotals) > 0:
-                distributed = Decimal("0")
-                for i, li in enumerate(line_items_raw):
-                    li_subtotal = Decimal(str(li.subtotal or 0))
-                    li_qty = Decimal(str(li.quantity or 1))
-
-                    if i == len(line_items_raw) - 1:
-                        line_disc = doc_discount - distributed
-                    else:
-                        share = li_subtotal / sum_subtotals
-                        line_disc = (doc_discount * share).quantize(
-                            Decimal("0.01"), rounding=ROUND_HALF_UP
-                        )
-                        distributed += line_disc
-
-                    new_subtotal = (li_subtotal - line_disc).quantize(
-                        Decimal("0.01"), rounding=ROUND_HALF_UP
-                    )
-                    new_price = (
-                        (new_subtotal / li_qty).quantize(
-                            Decimal("0.0001"), rounding=ROUND_HALF_UP
-                        )
-                        if li_qty != 0 else Decimal("0")
-                    )
-
-                    self._adjusted_lines[li.pk] = {
-                        "price": new_price,
-                        "subtotal": new_subtotal,
-                    }
-
-                logger.debug(
-                    "[InvAdapter] invoice=%s doc_discount=%s adjusted_lines=%s",
-                    invoice.pk, doc_discount,
-                    {k: str(v) for k, v in self._adjusted_lines.items()},
-                )
 
     # --- Core identity ---
 
@@ -520,4 +490,4 @@ class InvoiceExportAdapter:
 # ──────────────────────────────────────────────
 
 def adapt_invoices_for_export(invoices, user=None) -> list[InvoiceExportAdapter]:
-    return [InvoiceExportAdapter(inv, user=user) for inv in invoices]
+    return [InvoiceExportAdapter(inv, user=user) for inv in invoices]

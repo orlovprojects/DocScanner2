@@ -179,9 +179,36 @@ def check_roster_for_timesheet(company, year, month, rows=None):
 # ------------------------------------------------------------
 
 def _migration_start(company):
+    """Pirmojo perėjimo pradžia (po pertraukos darytas naujas perėjimas jos nekeičia)."""
+    from datetime import date
     from docscanner_app.models import PayrollMigration
-    mg = PayrollMigration.objects.filter(company=company, status="confirmed").only("du_start").first()
-    return mg.du_start.replace(day=1) if mg and mg.du_start else None
+    mg = PayrollMigration.objects.filter(company=company).first()
+    if not mg:
+        return None
+    hist = getattr(mg, "history", None) or []
+    if hist and hist[0].get("du_start"):
+        return date.fromisoformat(hist[0]["du_start"]).replace(day=1)
+    return mg.du_start.replace(day=1) if mg.status == "confirmed" and mg.du_start else None
+
+
+def external_months(company):
+    """
+    Mėnesiai po DU pradžios, kurių DU skaičiuotas kitoje programoje (pertraukos tarp perėjimų):
+    jiems nekuriami atlyginimai, nelaukiama deklaracijų. -> {(y, m)}
+    """
+    from docscanner_app.models import PayrollMigration
+    mg = PayrollMigration.objects.filter(company=company).first()
+    if not mg:
+        return set()
+    out = set()
+    gaps = [h.get("gap") or [] for h in (getattr(mg, "history", None) or [])]
+    if mg.status == "confirmed":
+        gaps.append((mg.summary or {}).get("resume_gap") or [])
+    for g in gaps:
+        for ym in g:
+            y, m = str(ym).split("-")
+            out.add((int(y), int(m)))
+    return out
 
 
 def _guess_start(company):
@@ -281,7 +308,7 @@ def default_month(company):
     if start > cur:
         return start
     closed = {(y, m) for y, m in PayrollRun.objects.filter(company=company, kind="regular", status__in=CLOSED_STATUSES)
-              .values_list("year", "month")}
+              .values_list("year", "month")} | external_months(company)
     y, m = start.year, start.month
     while (y, m) <= (cur.year, cur.month):
         if (y, m) not in closed:

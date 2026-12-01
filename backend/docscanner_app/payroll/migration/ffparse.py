@@ -71,9 +71,10 @@ def _pages(xml):
     out = []
     for m in re.finditer(r'<Page PageDefName="([^"]+)"[^>]*>(.*?)</Page>', xml, re.S):
         f = {}
-        for k, v in re.findall(r'<Field Name="([^"]+)">([^<]*)</Field>', m.group(2)):
+        # ABBYY eFormFiller rašo ir Text="..." atributą: <Field Name="G5" Text="4885,77">4885,77</Field>
+        for k, v in re.findall(r'<Field Name="([^"]+)"[^>]*?(?<!/)>([^<]*)</Field>', m.group(2)):
             f[k] = v.strip()
-        for k in re.findall(r'<Field Name="([^"]+)"\s*/>', m.group(2)):
+        for k in re.findall(r'<Field Name="([^"]+)"[^>]*/>', m.group(2)):
             f.setdefault(k, "")
         out.append((m.group(1), f))
     return out
