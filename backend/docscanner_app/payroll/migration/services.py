@@ -29,7 +29,7 @@ EDITABLE = ("lpk_code", "position_name", "base_amount", "vacation_balance", "unp
             "work_time_mode", "lpk4", "has_disability", "vdu_override", "children", "summed_period_months",
             "summed_period_start", "summed_worked_hours", "summed_absence_hours", "summed_paid_overtime",
             "transition_state", "transition_until", "vacation_prepaid_amount", "pay_once_a_month", "advance_amount",
-            "gpm_ytd", "transition_from", "week_hours", "birth_date", "gender", "day_rules", "vdu_months")
+            "gpm_ytd", "transition_from", "week_hours", "birth_date", "gender", "day_rules", "vdu_months", "grindys_exempt_reason")
 DECIMAL_FIELDS = ("base_amount", "vacation_balance", "unpaid_amount", "weekly_hours", "vdu_override",
                   "summed_worked_hours", "summed_absence_hours", "summed_paid_overtime", "vacation_prepaid_amount",
                   "advance_amount", "gpm_ytd")
@@ -549,6 +549,161 @@ def _required_months(m, company_start=None, mode=None):
     return sam, g313
 
 
+# ============================================================
+# NPD pagal darbuotojus (GPM313) ir Sodros minimalių įmokų išimtis (S50)
+# ============================================================
+
+def _paid_month_fn(r):
+    """(darbuotojo istorija, y, m) -> išmokėjimo mėnuo (kaip confirm)."""
+    lag = r.lag if r.lag is not None else 1
+
+    def paid(hist_e, y, mo):
+        if (y, mo) in r.paid_same_month:
+            return y, mo
+        if lag and not (r.final_same_month and hist_e and hist_e.end and (hist_e.end.year, hist_e.end.month) == (y, mo)):
+            return _month_add(y, mo, lag)
+        return y, mo
+    return paid
+
+
+def _params(on):
+    """DU parametrai mėnesiui arba None (seniems metams parametrų gali nebūti)."""
+    try:
+        from ..parameters import get_params
+        return get_params(on)
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def _mva(on):
+    try:
+        from ..parameters import get_params
+        return get_params(on).mva
+    except Exception:                                   # noqa: BLE001
+        return Decimal("7.05")
+
+
+def _gpm_std(inc, P):
+    from ..taxes import calc_npd
+    npd = min(calc_npd(inc, P), inc)
+    return _q((inc - npd) * Decimal("0.20"))
+
+
+NPD_MAX_PEOPLE = 14                                   # 2^14 derinių - daugiau neieškome
+
+
+def _npd_detect(r):
+    """
+    Kuriems darbuotojams NPD netaikytas: kiekvienam išmokėjimo mėnesiui ieškome vienintelio derinio, kai
+    sum(GPM su NPD / be NPD) = GPM313 G6+G7 (±0,02 €). Nepavyksta ar keli deriniai - mėnuo nenustatytas.
+    -> ({kodas: {ym: True(netaikytas)/False}}, {(py, pm): {kodas: gpm}})
+    """
+    paid = _paid_month_fn(r)
+    by_paid = defaultdict(dict)                       # (py, pm) -> {kodas: (pajamos, pajamų mėnesių skaičius)}
+    for code, e in r.employees.items():
+        for (y, mo), inc in e.income.items():
+            if inc <= 0:
+                continue
+            k = paid(e, y, mo)
+            prev = by_paid[k].get(code)
+            by_paid[k][code] = (inc + (prev[0] if prev else ZERO), (prev[1] if prev else 0) + 1, (y, mo))
+    sick = set(r.sick_suspect or [])
+    status, exact = defaultdict(dict), {}
+    for k, g in r.gpm313.items():
+        people = by_paid.get(k) or {}
+        if not people or len(people) > NPD_MAX_PEOPLE or any(n > 1 for _, n, _ in people.values()):
+            continue
+        if any(src in sick for _, _, src in people.values()):
+            continue                                  # darbdavio ligos išmoka GPM313, bet ne S50
+        target = g["G6"] + g["G7"]
+        codes = list(people)
+        std, none = [], []
+        Ps = {c: _params(date(*people[c][2], 1)) for c in codes}
+        if any(P is None for P in Ps.values()):
+            continue
+        for c in codes:
+            inc, _, (y, mo) = people[c]
+            P = Ps[c]
+            std.append(_gpm_std(inc, P))
+            none.append(_q(inc * Decimal("0.20")))
+        base = sum(std, ZERO)
+        diffs = [n - st for n, st in zip(none, std)]
+        hits = []
+        for mask in range(1 << len(codes)):
+            tot = base + sum((diffs[i] for i in range(len(codes)) if mask >> i & 1), ZERO)
+            if abs(tot - target) <= Decimal("0.02"):
+                hits.append(mask)
+                if len(hits) > 1:
+                    break
+        if len(hits) != 1:
+            continue
+        mask = hits[0]
+        ym = f"{k[0]}-{k[1]:02d}"
+        exact[k] = {}
+        for i, c in enumerate(codes):
+            off = bool(mask >> i & 1)
+            status[c][ym] = off
+            exact[k][c] = none[i] if off else std[i]
+    return dict(status), exact
+
+
+def _npd_verdict(months):
+    """{ym: netaikytas} -> (npd_mode | None, pastaba)"""
+    if not months:
+        return None, ""
+    seq = [months[k] for k in sorted(months)]
+    mode = "none" if seq[-1] else "standard"
+    if len(set(seq)) > 1:
+        on = [k for k in sorted(months) if not months[k]]
+        off = [k for k in sorted(months) if months[k]]
+        return mode, (f"NPD taikytas ne visus mėnesius (taikytas: {', '.join(on[-3:])}; netaikytas: {', '.join(off[-3:])}) – "
+                      f"paimtas paskutinio mėnesio")
+    return mode, ""
+
+
+def _grindys_detect(e, s):
+    """
+    Sodros minimalių įmokų (nuo MMA) išimtis: visą mėnesį dirbo, pajamos < MMA, o S50 nėra papildomų pajamų iki MMA
+    (PapilUzm = 0) - išimtis taikyta. -> "exempt" | "applies" | None (nežinoma)
+    """
+    extra = getattr(e, "extra", None)
+    if extra is None:
+        return None                                   # senas analizatorius - PapilUzm neskaitomas
+    low = []
+    for (y, mo), inc in sorted(e.income.items()):
+        if (y, mo) >= (s.year, s.month) or inc <= 0 or (y, mo) not in e.contrib:
+            continue
+        first = date(y, mo, 1)
+        last = date(*_month_add(y, mo, 1), 1) - timedelta(days=1)
+        if (e.start and e.start > first) or (e.end and e.end < last):
+            continue                                  # ne visas mėnuo - MMA proporcinga, nelyginam
+        P = _params(first)
+        if P is not None and inc < P.mma:
+            low.append(extra.get((y, mo), ZERO))
+    low = low[-6:]
+    if not low:
+        return None
+    if any(x > 0 for x in low):
+        return "applies"
+    return "exempt" if len(low) >= 2 else None
+
+
+def _grindys_reason_guess(code, on):
+    """Iš asmens kodo: jaunesnis nei 24 m. / pensinio amžiaus; kitaip - dirba pas kitą darbdavį."""
+    try:
+        c = str(code)
+        century = {"1": 1800, "2": 1800, "3": 1900, "4": 1900, "5": 2000, "6": 2000}[c[0]]
+        born = date(century + int(c[1:3]), int(c[3:5]), int(c[5:7]))
+    except (KeyError, ValueError, IndexError):
+        return "other_employer"
+    age = on.year - born.year - ((on.month, on.day) < (born.month, born.day))
+    if age < 24:
+        return "under_24"
+    if age >= 65:
+        return "pension"
+    return "other_employer"
+
+
 def _net_estimate(income, pension, npd_none):
     rate = EMPLOYEE_RATE + (PENSION_RATE if pension else ZERO)
     gpm = _q(income * Decimal("0.20")) if npd_none else None
@@ -598,6 +753,12 @@ def analyze(m):
     salary_check = {}                                   # {asmens kodas: {reason, suggested}} - pasiūlyta alga gali būti netiksli
     not_employees = []                                  # S31 be pabaigos, bet nėra S29 ir pajamų (pvz. MB nariai)
     summed_hint = {}                                    # {asmens kodas: priežastis} - galbūt suminė apskaita (tik užuomina)
+    try:
+        npd_status, _ = _npd_detect(r)
+    except Exception:                                   # noqa: BLE001 - užuomina, ne būtina
+        logger.warning("NPD nustatymas pagal GPM313 nepavyko", exc_info=True)
+        npd_status = {}
+    npd_check, grindys_check = {}, {}
     for code, e in r.employees.items():
         p = existing.get(code) or PayrollMigrationEmployee(migration=m, person_code=code)
         auto = {
@@ -605,6 +766,7 @@ def analyze(m):
             "sd_series": e.sd_series, "sd_number": e.sd_number, "is_foreigner": is_foreign_key(code),
             "lpk4": e.lpk4, "contract_type": e.contract_reason or "01", "pension": e.pension,
             "npd_mode": "none" if e.npd_none else "standard",
+            **({"grindys_exempt_reason": None} if not getattr(e, "extra", None) is None else {}),
             "include": not (e.end and e.end < date(s.year - (1 if s.month <= 3 else 0), 1, 1)),
             "employed": not (e.end and e.end < s),
         }
@@ -649,6 +811,15 @@ def analyze(m):
         hint = _summed_hint(e, s)
         if hint and not (e.end and e.end < s):
             summed_hint[code] = hint
+        mode, note = _npd_verdict(npd_status.get(code) or {})
+        if mode and not e.npd_none:
+            auto["npd_mode"] = mode
+            npd_check[code] = {"mode": mode, "note": note, "months": npd_status.get(code)}
+        gr = _grindys_detect(e, s)
+        if gr == "exempt":
+            auto["grindys_exempt_reason"] = _grindys_reason_guess(code, s)
+        if gr:
+            grindys_check[code] = gr
         if resume:                                      # esamas DokSkenas darbuotojas - duomenys iš DokSkenas
             from docscanner_app.models import Employee
             emp = (Employee.objects.filter(company=m.company, sd_series=e.sd_series, sd_number=e.sd_number).first()
@@ -735,6 +906,8 @@ def analyze(m):
         "salary_check": salary_check, "gpm_split_estimated": gpm_split_estimated,
         "vdu_inputs": _vdu_inputs(r, m),
         "summed_hint": summed_hint,
+        "npd_check": npd_check, "grindys_check": grindys_check,
+        "mva": str(_mva(s)),
         # S15 rekomenduojamas: GPM313 rodo darbdavio apmokėtas ligos dienas, o S15 neįkeltas
         "sick_suspect": [f"{y}-{mo:02d}" for y, mo in r.sick_suspect] if not r.s15 else [],
         "vacation_date": (s - timedelta(days=1)).isoformat(),
@@ -879,6 +1052,10 @@ def update_person(m, pid, data):
                     edited.add("weekly_hours")
             if k == "vdu_months":
                 v = _clean_vdu_months(v)
+            if k == "grindys_exempt_reason":
+                v = v or None
+                if v not in (None, "other_employer", "pension", "under_24", "participation", "childcare"):
+                    raise ValueError("Neteisinga minimalių įmokų išimties priežastis")
             if k == "gender" and v not in ("M", "F"):
                 v = ""
             if k == "email":
@@ -1394,6 +1571,10 @@ def _employee_for(m, p):
             pay_once_a_month=getattr(p, "pay_once_a_month", False),
             advance_amount=None if getattr(p, "pay_once_a_month", False) else getattr(p, "advance_amount", None))
     _apply_opening(m, p, e)
+    if hasattr(p, "grindys_exempt_reason") and getattr(p, "grindys_exempt_reason", None) != e.grindys_exempt_reason \
+            and (getattr(p, "grindys_exempt_reason", None) or "grindys_exempt_reason" in (p.edited or [])):
+        e.grindys_exempt_reason = p.grindys_exempt_reason or None   # Sodros minimalių įmokų išimtis
+        e.save(update_fields=["grindys_exempt_reason", "updated_at"])
     if e.contracts.exists() and getattr(p, "work_time_mode", "") and m.mode == "sdup":
         e.contracts.filter(status="active").update(work_time_mode=p.work_time_mode)
     if e.contracts.exists():
@@ -1586,6 +1767,10 @@ def confirm(m, user):
 
     # GPM pagal mėnesius: NPD netaikytas -> 20 %; kitaip - GPM313 suma proporcingai pajamoms
     gpm_by_paid = {ym: g["G6"] + g["G7"] for ym, g in r.gpm313.items()}
+    try:
+        _, gpm_exact = _npd_detect(r)                   # mėnesiai, kai GPM313 išsiskaido tiksliai pagal darbuotojus
+    except Exception:                                   # noqa: BLE001
+        gpm_exact = {}
 
     def paid_month(hist_e, y, mo):
         """Išmokėjimo mėnuo: pagal poslinkį, bet atleidimo mėnesio DU (galutinis atsiskaitymas) - tą patį mėnesį."""
@@ -1617,7 +1802,9 @@ def confirm(m, user):
             if (y, mo) >= (s.year, s.month) or (resume and (y, mo) not in gap):
                 continue
             py, pm = paid_month(hist, y, mo)
-            if p.npd_mode == "none":
+            if code in gpm_exact.get((py, pm), {}):
+                gpm = gpm_exact[(py, pm)][code]
+            elif p.npd_mode == "none":
                 gpm = _q(inc * Decimal("0.20"))
             else:
                 total = paid_total[(py, pm)]

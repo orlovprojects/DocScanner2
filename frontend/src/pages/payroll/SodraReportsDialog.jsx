@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import {
-  Alert, Box, Button, Chip, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle,
-  Table, TableBody, TableCell, TableHead, TableRow, Typography,
+  Alert, Box, Button, Chip, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, InputAdornment,
+  Table, TableBody, TableCell, TableHead, TableRow, TextField, Typography,
 } from "@mui/material";
 import UploadFileIcon from "@mui/icons-material/UploadFile";
 
@@ -23,15 +23,17 @@ export default function SodraReportsDialog({ open, onClose, onDone, s15Only = fa
   const [files, setFiles] = useState(null);
   const [data, setData] = useState(null);
   const [fixed, setFixed] = useState({});
+  const [pcts, setPcts] = useState({});         // {pažymėjimo nr.: %} - pakeista šiam nedarbingumui
+  const [allPct, setAllPct] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  const reset = () => { setFiles(null); setData(null); setFixed({}); setError(""); };
+  const reset = () => { setFiles(null); setData(null); setFixed({}); setPcts({}); setAllPct(""); setError(""); };
   const close = () => { reset(); onClose(); };
   const send = async (fs, apply) => {
     setBusy(true); setError("");
     try {
-      const r = await payrollApi.sodraReports(fs, apply);
+      const r = await payrollApi.sodraReports(fs, apply, apply ? pctPayload() : null);
       setData(r);
       if (apply) onDone?.();
     } catch (e) { setError(apiError(e)); } finally { setBusy(false); }
@@ -46,8 +48,23 @@ export default function SodraReportsDialog({ open, onClose, onDone, s15Only = fa
   };
 
   const s15 = data?.s15;
+  const PCT_ACTIONS = ["create", "update", "merge", "same"];
+  const pctRows = (s15?.rows || []).filter((r) => r.employer_pays && PCT_ACTIONS.includes(r.action));
+  const pctOf = (r) => pcts[r.document] ?? String(r.pct).replace(".", ",");
+  const pctBad = (v) => { const n = Number(String(v).replace(",", ".")); return !(n >= 62.06 && n <= 100); };
+  const anyBad = pctRows.some((r) => pctBad(pctOf(r)));
+  const pctChanged = pctRows.filter((r) => pcts[r.document] !== undefined
+    && Number(String(pcts[r.document]).replace(",", ".")) !== Number(r.pct));
+  function pctPayload() {
+    return Object.fromEntries(pctChanged.map((r) => [r.document, String(pcts[r.document]).replace(",", ".")]));
+  }
+  const setAll = (v) => {
+    setAllPct(v);
+    if (!pctBad(v)) setPcts(Object.fromEntries(pctRows.map((r) => [r.document, v])));
+  };
   const s47 = data?.s47;
-  const toApply = s15 ? s15.summary.create + s15.summary.update + (s15.summary.merge || 0) + (s15.summary.annul || 0) : 0;
+  const toApply = s15 ? s15.summary.create + s15.summary.update + (s15.summary.merge || 0) + (s15.summary.annul || 0)
+    + pctChanged.filter((r) => r.action === "same").length : 0;
   const parts = (x) => [
     x.create && `sukurta ${x.create}`, x.update && `atnaujinta ${x.update}`, x.merge && `sujungta su rankiniais ${x.merge}`,
     x.annul && `pašalinta anuliuotų ${x.annul}`,
@@ -92,15 +109,48 @@ export default function SodraReportsDialog({ open, onClose, onDone, s15Only = fa
             ) : s15.rows.length === 0 ? (
               <Alert severity="info" sx={{ mb: 1 }}>Šiuo laikotarpiu pažymėjimų nėra.</Alert>
             ) : (
-              <Alert severity="info" sx={{ mb: 1 }}>
-                Bus {parts(s15.summary)}
-                {s15.summary.conflict ? `, konfliktų ${s15.summary.conflict}` : ""}{s15.summary.skip ? `, praleista ${s15.summary.skip}` : ""}.
-                {" "}Nebuvimai bus įrašyti į tabelį ir grafiką (pamainos tomis dienomis – pašalintos arba perbrauktos).
-              </Alert>
+              <>
+                {s15.other_company?.length > 0 && (
+                  <Alert severity="error" sx={{ mb: 1 }}>
+                    Ataskaita kitos įmonės (kodas {s15.other_company.join(", ")}) – patikrinkite, ar pasirinkta tinkama įmonė.
+                  </Alert>
+                )}
+                {s15.not_found_all && !s15.other_company?.length && (
+                  <Alert severity="warning" sx={{ mb: 1 }}>
+                    Nė vieno ataskaitos darbuotojo DokSkene neradome. Patikrinkite, ar įkėlėte šios įmonės ataskaitą ir ar
+                    darbuotojų kortelėse įrašyti asmens kodai.
+                  </Alert>
+                )}
+                <Alert severity={toApply ? "info" : "warning"} sx={{ mb: 1 }}>
+                  {s15.files > 1 && `Failų: ${s15.files}, pažymėjimų: ${s15.rows.length}. `}
+                  {toApply
+                    ? <>Bus pridėta į tabelį: {parts(s15.summary)}{pctChanged.some((r) => r.action === "same") ? `, pakeistas % – ${pctChanged.filter((r) => r.action === "same").length}` : ""}.
+                        {" "}Pamainos tomis dienomis grafike bus pašalintos arba perbrauktos.</>
+                    : "Nėra ką pridėti į tabelį."}
+                  {(s15.summary.same > 0 || s15.summary.conflict > 0 || s15.summary.skip > 0) && (
+                    <Box component="span" sx={{ display: "block", mt: .5 }}>
+                      {[s15.summary.same && `jau įkelta ${s15.summary.same}`, s15.summary.conflict && `konfliktų ${s15.summary.conflict}`,
+                        ...Object.entries(s15.skip_reasons || {}).map(([why, n]) => `praleista ${n} – ${why.charAt(0).toLowerCase()}${why.slice(1)}`)]
+                        .filter(Boolean).join("; ")}
+                    </Box>
+                  )}
+                </Alert>
+              </>
+            )}
+            {!s15.applied && pctRows.length > 0 && (
+              <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, flexWrap: "wrap", mb: 1.5, p: 1.25, borderRadius: 1.5, bgcolor: "#F9FAFB", border: "1px solid #EAECF0" }}>
+                <Typography sx={{ fontSize: 13, color: "#344054", flex: 1, minWidth: 220 }}>
+                  Ligos išmoka už pirmas 2 dienas (moka darbdavys) – pagal nustatymus <b>{String(s15.default_pct).replace(".", ",")} %</b> VDU.
+                  Jei šiems nedarbingumams kitas procentas – pakeiskite eilutėse arba visiems:
+                </Typography>
+                <TextField size="small" label="Visiems" value={allPct} onChange={(e) => setAll(e.target.value.replace(/[^\d,.]/g, ""))}
+                  error={allPct !== "" && pctBad(allPct)} sx={{ width: 110 }}
+                  InputProps={{ endAdornment: <InputAdornment position="end">%</InputAdornment> }} />
+              </Box>
             )}
             {s15.rows.length > 0 && (
               <Table size="small">
-                <TableHead><TableRow>{["Darbuotojas", "Pažymėjimas", "Laikotarpis", "Priežastis", ""].map((h) => <TableCell key={h} sx={{ fontWeight: 700 }}>{h}</TableCell>)}</TableRow></TableHead>
+                <TableHead><TableRow>{["Darbuotojas", "Pažymėjimas", "Laikotarpis", "Priežastis", "Išmoka už 1–2 d.", ""].map((h) => <TableCell key={h} sx={{ fontWeight: 700 }}>{h}</TableCell>)}</TableRow></TableHead>
                 <TableBody>
                   {s15.rows.map((r, i) => (
                     <TableRow key={i}>
@@ -108,6 +158,19 @@ export default function SodraReportsDialog({ open, onClose, onDone, s15Only = fa
                       <TableCell>{r.document}{r.continuation && <Typography variant="caption" color="text.secondary" display="block">tęsinys</Typography>}</TableCell>
                       <TableCell>{r.start} – {r.end}</TableCell>
                       <TableCell>{r.kind}</TableCell>
+                      <TableCell sx={{ whiteSpace: "nowrap" }}>
+                        {r.employer_pays && PCT_ACTIONS.includes(r.action) ? (
+                          s15.applied ? `${String(pctOf(r)).replace(".", ",")} %` : (
+                            <TextField size="small" value={pctOf(r)} error={pctBad(pctOf(r))} sx={{ width: 96 }}
+                              onChange={(e) => setPcts({ ...pcts, [r.document]: e.target.value.replace(/[^\d,.]/g, "") })}
+                              InputProps={{ endAdornment: <InputAdornment position="end">%</InputAdornment> }} />
+                          )
+                        ) : (
+                          <Typography variant="caption" color="text.secondary">
+                            {r.continuation ? "tęsinys – nemoka" : r.employer_pays ? "–" : "moka Sodra"}
+                          </Typography>
+                        )}
+                      </TableCell>
                       <TableCell>
                         <Chip size="small" color={ACTION[r.action].color} label={ACTION[r.action].label} />
                         {r.reason && r.reason.split("; ").map((t) => (
@@ -159,7 +222,7 @@ export default function SodraReportsDialog({ open, onClose, onDone, s15Only = fa
         {data && !s15?.applied && <Button onClick={reset}>Kiti failai</Button>}
         <Button onClick={close}>Uždaryti</Button>
         {s15 && !s15.applied && toApply > 0 && (
-          <Button variant="contained" disabled={busy} onClick={() => send(files, true)}>Įkelti pažymėjimus ({toApply})</Button>
+          <Button variant="contained" disabled={busy || anyBad} onClick={() => send(files, true)}>Pridėti į tabelį ({toApply})</Button>
         )}
       </DialogActions>
     </Dialog>

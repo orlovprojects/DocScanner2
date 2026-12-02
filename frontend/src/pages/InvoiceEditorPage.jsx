@@ -178,14 +178,20 @@ const cleanNum = (v) => {
   if (s === '0' || s.startsWith('0,') || s.startsWith('0.')) return s;
   return s.replace(/^0+(?=\d)/, '');
 };
+// Skaičius redaktoriui: visada su kableliu, be nereikalingų nulių ("15.9900" -> "15,99")
+const editorNum = (value) => {
+  if (value === null || value === undefined || value === '') return '';
+  return String(parseNum(value)).replace('.', ',');
+};
+
 const toEditorNum = (value, invoiceType, fallback = 0) => {
   const resolved = value ?? fallback;
 
   if (invoiceType === 'kreditine') {
-    return String(Math.abs(parseNum(resolved)));
+    return editorNum(Math.abs(parseNum(resolved)));
   }
 
-  return String(resolved);
+  return editorNum(resolved);
 };
 
 // Nuolaidos atstatymas iš API: procentais, jei buvo įvesta procentais, kitaip suma
@@ -766,7 +772,7 @@ const InvoiceEditorPage = () => {
           prekes_kodas: data.inventory_number || '',
           quantity: '1',
           unit: unitCode,
-          price: String(data.suggested_price ?? 0).replace('.', ','),
+          price: editorNum(data.suggested_price ?? 0),
           preke_paslauga: data.preke_paslauga || 'preke',
         }, 'kaina_be_pvm')]);
         setShowTotalDiscount(false);
@@ -819,9 +825,9 @@ const InvoiceEditorPage = () => {
         prekes_pavadinimas: product.prekes_pavadinimas || product.name || '',
         prekes_kodas: product.prekes_kodas || product.code || '',
         prekes_barkodas: product.prekes_barkodas || product.barcode || '',
-        price: String(product.price ?? li.price),
+        price: editorNum(product.price ?? li.price),
         unit: (product.unit || '').split(' ')[0] || li.unit,
-        vat_percent: product.vat_percent != null ? String(product.vat_percent) : li.vat_percent,
+        vat_percent: product.vat_percent != null ? editorNum(product.vat_percent) : li.vat_percent,
         preke_paslauga: product.preke_paslauga || li.preke_paslauga || 'preke',
       };
       return syncLine(next, 'kaina_be_pvm');
@@ -1032,7 +1038,7 @@ const InvoiceEditorPage = () => {
             seller_country: spCountry?.name || 'Lietuva',
             seller_country_iso: sp.country_iso || 'LT',
             currency: settingsData.default_currency || 'EUR',
-            vat_percent: String(settingsData.default_vat_percent ?? 21),
+            vat_percent: editorNum(settingsData.default_vat_percent ?? 21),
             document_series: defaultSeries,
           }));
           if (defaultSeries) fetchNextNumber(defaultSeries, 'pvm_saskaita');
@@ -1061,7 +1067,7 @@ const InvoiceEditorPage = () => {
             seller_country: spCountry?.name || 'Lietuva',
             seller_country_iso: sp.country_iso || 'LT',
             currency: settingsData.default_currency || 'EUR',
-            vat_percent: String(settingsData.default_vat_percent ?? 21),
+            vat_percent: editorNum(settingsData.default_vat_percent ?? 21),
           }));
           if (settingsData.default_payment_days) {
             const d = new Date();
@@ -1096,7 +1102,7 @@ const InvoiceEditorPage = () => {
           invoice_type: type,
           document_series: series,
           pvm_tipas: data.pvm_tipas || prev.pvm_tipas,
-          vat_percent: String(data.vat_percent ?? prev.vat_percent),
+          vat_percent: editorNum(data.vat_percent ?? prev.vat_percent),
           currency: data.currency || prev.currency,
           language: data.language || prev.language,
           note: data.note || '',
@@ -1146,7 +1152,7 @@ const InvoiceEditorPage = () => {
             unit: li.unit || 'vnt',
 
             // Price не меняем.
-            price: String(li.price ?? 0),
+            price: editorNum(li.price ?? 0),
             price_gross: toEditorNum(li.price_with_vat ?? li.price, type, 0),
 
             ...discountFromApi(
@@ -1154,7 +1160,7 @@ const InvoiceEditorPage = () => {
               dupGross && li.discount_with_vat != null ? li.discount_with_vat : li.discount_wo_vat,
               type,
             ),
-            vat_percent: li.vat_percent != null ? String(li.vat_percent) : '',
+            vat_percent: li.vat_percent != null ? editorNum(li.vat_percent) : '',
             save_to_catalog: false,
             preke_paslauga: li.preke_paslauga || 'preke',
             gross_input: dupGross ? fmt2(Math.abs(parseNum(li.total)) || (Math.abs(parseNum(li.subtotal)) + Math.abs(parseNum(li.vat)))) : '',
@@ -1251,7 +1257,7 @@ const InvoiceEditorPage = () => {
           currency: data.currency || prev.currency,
           language: data.language || prev.language,
           pvm_tipas: data.pvm_tipas || prev.pvm_tipas,
-          vat_percent: String(data.vat_percent ?? prev.vat_percent),
+          vat_percent: editorNum(data.vat_percent ?? prev.vat_percent),
           note: data.note || '',
           order_number: data.order_number || '',
           public_link_enabled: data.public_link_enabled ?? true,
@@ -1298,16 +1304,16 @@ const InvoiceEditorPage = () => {
             prekes_pavadinimas: li.prekes_pavadinimas || '',
             prekes_kodas: li.prekes_kodas || '',
             prekes_barkodas: li.prekes_barkodas || '',
-            quantity: String(li.quantity ?? 1),
+            quantity: editorNum(li.quantity ?? 1),
             unit: li.unit || 'vnt',
-            price: String(li.price ?? 0),
-            price_gross: String(li.price_with_vat ?? li.price ?? 0),
+            price: editorNum(li.price ?? 0),
+            price_gross: editorNum(li.price_with_vat ?? li.price ?? 0),
             ...discountFromApi(
               li.discount_percent,
               recGross && li.discount_with_vat != null ? li.discount_with_vat : (li.discount_wo_vat || 0),
               data.invoice_type,
             ),
-            vat_percent: li.vat_percent != null ? String(li.vat_percent) : '',
+            vat_percent: li.vat_percent != null ? editorNum(li.vat_percent) : '',
             save_to_catalog: false,
             preke_paslauga: li.preke_paslauga || 'preke',
             gross_input: li.total != null ? fmt2(Math.abs(parseNum(li.total))) : '',
@@ -1530,7 +1536,7 @@ const InvoiceEditorPage = () => {
           currency: data.currency || 'EUR',
           language: data.language || 'lt',
           pvm_tipas: data.pvm_tipas || 'taikoma',
-          vat_percent: String(data.vat_percent ?? 21),
+          vat_percent: editorNum(data.vat_percent ?? 21),
           note: data.note || '',
           public_link_enabled: data.public_link_enabled ?? true,
           seller_name: data.seller_name || '', seller_id: data.seller_id || '',
@@ -1579,11 +1585,11 @@ const InvoiceEditorPage = () => {
             unit: li.unit || 'vnt',
 
             // Цена кредитной остаётся положительной и в БД, и в редакторе.
-            price: String(li.price ?? 0),
+            price: editorNum(li.price ?? 0),
             price_gross: toEditorNum(li.price_with_vat ?? li.price, data.invoice_type, 0),
 
             ...discountFromApi(li.discount_percent, li.discount_wo_vat, data.invoice_type),
-            vat_percent: li.vat_percent != null ? String(li.vat_percent) : '',
+            vat_percent: li.vat_percent != null ? editorNum(li.vat_percent) : '',
             save_to_catalog: false,
             preke_paslauga: li.preke_paslauga || 'preke',
             gross_input: '',

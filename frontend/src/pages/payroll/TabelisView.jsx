@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Alert, Badge, Box, Button, Checkbox, Chip, Collapse, FormControlLabel, ListItemIcon, Menu, MenuItem, Popover, Radio, RadioGroup, Dialog, DialogActions, DialogContent, DialogTitle, Divider, IconButton,
+  Alert, Badge, Box, Button, Checkbox, Chip, Collapse, FormControlLabel, ListItemIcon, Menu, MenuItem, Popover, Radio, RadioGroup, Dialog, DialogActions, DialogContent, DialogTitle, Divider, IconButton, InputAdornment,
   Stack, TextField, ToggleButton, ToggleButtonGroup, Tooltip, Typography,
 } from "@mui/material";
 import SearchIcon from "@mui/icons-material/Search";
@@ -142,6 +142,63 @@ function ChoiceCard({ active, onClick, title, subtitle, icon, color = "#2E6BE6",
         </Box>
       </Stack>
       {active && children && <Box sx={{ px: 1.5, pb: 1.5 }} onClick={(e) => e.stopPropagation()}>{children}</Box>}
+    </Box>
+  );
+}
+
+// Ligos įrašo keitimas tabelyje: laikotarpis (įvesto ranka) ir darbdavio mokamų 2 dienų išmokos %
+function SickEditor({ eventId, busy, run }) {
+  const [ev, setEv] = useState(null);
+  const [f, setF] = useState({ pct: "", start: "", end: "" });
+  useEffect(() => {
+    let alive = true;
+    payrollApi.getAbsence(eventId).then((x) => {
+      if (!alive) return;
+      setEv(x);
+      setF({ pct: x.sick_pay_pct ? String(Number(x.sick_pay_pct)).replace(".", ",") : "", start: x.start_date, end: x.end_date });
+    }).catch(() => setEv(false));
+    return () => { alive = false; };
+  }, [eventId]);
+  if (!ev) return null;
+  const fromSodra = !!ev.sick_leave_number;
+  const pctNum = Number(String(f.pct).replace(",", "."));
+  const pctBad = f.pct !== "" && !(pctNum >= 62.06 && pctNum <= 100);
+  const changed = (f.pct === "" ? null : pctNum) !== (ev.sick_pay_pct ? Number(ev.sick_pay_pct) : null)
+    || f.start !== ev.start_date || f.end !== ev.end_date;
+  const save = () => run(() => payrollApi.updateAbsence(ev.id, {
+    sick_pay_pct: f.pct === "" ? null : pctNum.toFixed(2),
+    ...(fromSodra ? {} : { start_date: f.start, end_date: f.end }),
+  }));
+  return (
+    <Box sx={{ mt: 1.5, p: 1.5, borderRadius: 2, border: "1px solid #EAECF0" }}>
+      <Typography sx={{ fontSize: 12.5, color: "#475467", mb: 1.25 }}>
+        {fromSodra ? `Pažymėjimas ${ev.sick_leave_number} (iš Sodros) · ${ev.start_date} – ${ev.end_date}` : "Įvesta ranka"}
+        {ev.parent_event ? " · tęsinys" : ""}
+      </Typography>
+      <Stack direction="row" gap={1} flexWrap="wrap" alignItems="flex-start">
+        {!fromSodra && (
+          <>
+            <DatePicker label="Nuo" value={dayjs(f.start)} format="YYYY-MM-DD"
+              onChange={(v) => v && v.isValid() && setF({ ...f, start: v.format("YYYY-MM-DD"), end: f.end < v.format("YYYY-MM-DD") ? v.format("YYYY-MM-DD") : f.end })}
+              slotProps={{ textField: { size: "small", sx: { width: 150 } } }} />
+            <DatePicker label="Iki" value={dayjs(f.end)} format="YYYY-MM-DD" minDate={dayjs(f.start)}
+              onChange={(v) => v && v.isValid() && setF({ ...f, end: v.format("YYYY-MM-DD") })}
+              slotProps={{ textField: { size: "small", sx: { width: 150 } } }} />
+          </>
+        )}
+        {ev.employer_pays_first_days ? (
+          <TextField size="small" label="Išmoka už 1–2 d. (darbdavys)" value={f.pct} placeholder="pagal nustatymus" error={pctBad}
+            helperText={pctBad ? "Nuo 62,06 iki 100 %" : "Tuščia – pagal DU nustatymus"} sx={{ width: 190 }}
+            onChange={(e) => setF({ ...f, pct: e.target.value.replace(/[^\d,.]/g, "") })}
+            InputProps={{ endAdornment: <InputAdornment position="end">%</InputAdornment> }} />
+        ) : (
+          <Typography sx={{ fontSize: 12, color: "#667085", alignSelf: "center" }}>
+            {ev.parent_event ? "Tęsinys – darbdavys nemoka, išmoką moka Sodra." : "Darbdavys nemoka – išmoką moka Sodra."}
+          </Typography>
+        )}
+        <Button variant="contained" disableElevation size="small" disabled={busy || !changed || pctBad} onClick={save}
+          sx={{ textTransform: "none", fontWeight: 650, borderRadius: 1.5, alignSelf: "flex-start", mt: .25 }}>Išsaugoti</Button>
+      </Stack>
     </Box>
   );
 }
@@ -336,6 +393,7 @@ function DayDialog({ value, info, typeColor, onClose, onChanged, onOpenTrip }) {
             </Stack>
           ) : ev ? (
             // Jau pažymėtas nebuvimas / komandiruotė
+            <>
             <Stack direction="row" alignItems="center" gap={1.5} sx={{ p: 1.75, borderRadius: 2, bgcolor: ev.bg }}>
               <Box sx={{ width: 40, height: 40, borderRadius: "50%", bgcolor: ev.col, display: "grid", placeItems: "center", flexShrink: 0 }}>
                 <ev.Icon sx={{ fontSize: 22, color: "#FFFFFF" }} />
@@ -355,6 +413,8 @@ function DayDialog({ value, info, typeColor, onClose, onChanged, onOpenTrip }) {
                   sx={{ textTransform: "none", fontWeight: 650, borderRadius: 1.5, bgcolor: "#FFFFFF" }}>Pašalinti</Button>
               )}
             </Stack>
+            {day.event_kind === "sick" && day.event_id && <SickEditor eventId={day.event_id} busy={busy} run={run} />}
+            </>
           ) : (
             <Stack gap={1.5}>
               <Box sx={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 1 }}>

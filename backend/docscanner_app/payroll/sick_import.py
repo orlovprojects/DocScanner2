@@ -113,6 +113,43 @@ def parse(content):
     return out, True
 
 
+def employer_code(content):
+    """Ataskaitos draudėjo (įmonės) kodas, jei nurodytas: <Institucija kodas=...>, ImonesKodas, DraudejoKodas."""
+    try:
+        xml = content.decode("utf-8", errors="ignore") if isinstance(content, bytes) else content
+        root = ET.fromstring(xml.encode("utf-8"))
+    except ET.ParseError:
+        return ""
+    for el in root.iter():
+        n = _local(el.tag)
+        if n == "Institucija" and el.attrib.get("kodas"):
+            return re.sub(r"\D", "", el.attrib["kodas"])
+        if n in ("ImonesKodas", "JuridinioAsmensKodas") and (el.text or "").strip():
+            return re.sub(r"\D", "", el.text)
+    return ""
+
+
+def parse_many(contents):
+    """Keli S15 failai -> vienas pažymėjimų sąrašas (tas pats pažymėjimas keliuose failuose - vieną kartą)."""
+    out, seen, ok_any, codes = [], set(), False, set()
+    for content in contents:
+        certs, ok = parse(content)
+        if not ok:
+            continue
+        ok_any = True
+        code = employer_code(content)
+        if code:
+            codes.add(code)
+        for c in certs:
+            key = (c.doc_no, c.start, c.end, c.annulled)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(c)
+    out.sort(key=lambda c: (c.person_code, c.start))
+    return out, ok_any, codes
+
+
 # Sodros paskyros S15 ataskaita (lentelė): <Eilute> su AsmensKodas, PazymejimoTipas, LaikotarpisNuo / Iki,
 # NedarbingumoPriezastis (tekstu), ArPazymejimasPanaikintas
 TEXT_REASONS = ((r"darbe|kelyje", "6"), (r"buityje", "7"), (r"profesin", "5"), (r"slaug", "4"),
@@ -197,7 +234,40 @@ def _fmt(d1, d2):
     return f"{d1:%m-%d}–{d2:%m-%d}"
 
 
-def run_import(company, content, apply=False):
+def _pct(v):
+    from decimal import Decimal, InvalidOperation
+    try:
+        d = Decimal(str(v).replace(",", ".")).quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError):
+        raise ValueError(f"Neteisingas ligos išmokos procentas „{v}“")
+    if not (Decimal("62.06") <= d <= Decimal("100")):
+        raise ValueError("Ligos išmoka – nuo 62,06 iki 100 % VDU")
+    return d
+
+
+def _contract_cover(e, start, end):
+    """Ar laikotarpis patenka į darbo sutartį: "full" / "partial" / "none"."""
+    far = date(2999, 12, 31)
+    spans = [(c.start_date, getattr(c, "effective_end", None) or c.termination_date or far)
+             for c in e.contracts.exclude(status="draft") if c.start_date]
+    if not spans:
+        return "full"                                 # sutarties dar nėra (pvz. perėjimas) - netikrinam
+    if any(a <= start and end <= b for a, b in spans):
+        return "full"
+    return "partial" if any(a <= end and start <= b for a, b in spans) else "none"
+
+
+def _digits(v):
+    return re.sub(r"\D", "", str(v or ""))
+
+
+def _norm_name(v):
+    import unicodedata
+    t = unicodedata.normalize("NFKD", str(v or "")).encode("ascii", "ignore").decode().lower()
+    return " ".join(sorted(t.split()))
+
+
+def run_import(company, content, apply=False, pcts=None):
     """
     Peržiūra (apply=False) arba įrašymas. Be naujų / atnaujintų pažymėjimų:
       * rankiniu būdu įvesta liga tomis pačiomis dienomis (be pažymėjimo nr.) - sujungiama, o ne dubliuojama (merge);
@@ -205,19 +275,40 @@ def run_import(company, content, apply=False):
       * kitas nebuvimas tomis dienomis (nemokamos, vaiko priežiūros ir pan.) - konfliktas, neįrašoma;
       * anuliuotas Sodroje pažymėjimas - nebuvimas pašalinamas;
       * po kiekvieno pakeitimo atnaujinamas grafikas (pamainos pašalinamos / perbraukiamos, kaip ir įvedant ranka).
+    pcts: {pažymėjimo nr.: %} - darbdavio mokamų 2 dienų ligos išmokos procentas šiam nedarbingumui
+    (lygus nustatymų procentui - nesaugomas, galios nustatymai).
     """
     from django.db import transaction
     from docscanner_app.models import AbsenceEvent, Employee, PayrollRun
     from .services import release_roster_absence, sync_roster_absence
     from .work_calendar import work_days_between
-    certs, ok = parse(content)
+    contents = content if isinstance(content, (list, tuple)) else [content]
+    certs, ok, report_codes = parse_many(contents)
     if not ok:
         raise ValueError("Tai ne Sodros S15 ataskaita (nedarbingumo pažymėjimai)")
-    employees = {e.personal_code: e for e in Employee.objects.filter(company=company) if e.personal_code}
+    staff = list(Employee.objects.filter(company=company))
+    employees = {_digits(e.personal_code): e for e in staff if _digits(e.personal_code)}
+    by_name = {}
+    for e in staff:
+        by_name.setdefault(_norm_name(f"{e.first_name} {e.last_name}"), []).append(e)
+    matched_by_name = set()
+    for c in certs:                                   # asmens kodas nesutampa - bandom pagal vardą (vienintelis)
+        if c.person_code not in employees and c.name:
+            cand = by_name.get(_norm_name(c.name)) or []
+            if len(cand) == 1 and not _digits(cand[0].personal_code):
+                employees[c.person_code] = cand[0]
+                matched_by_name.add(c.person_code)
+    own_code = _digits(getattr(company, "company_code", "") or getattr(company, "code", ""))
+    other_company = sorted(x for x in report_codes if own_code and x != own_code)
     existing_qs = AbsenceEvent.objects.filter(employee__company=company).exclude(sick_leave_number="")
     existing = {ev.sick_leave_number: (ev.id, ev.start_date, ev.end_date) for ev in existing_qs}
     rows = plan(certs, existing, employees)
     closed = {(r.year, r.month) for r in PayrollRun.objects.filter(company=company, status__in=("approved", "paid", "closed"))}
+    from decimal import Decimal
+    from .services import _settings
+    default_pct = Decimal(str(getattr(_settings(company), "sick_pay_pct", None) or "62.06")).quantize(Decimal("0.01"))
+    pcts = {k: _pct(v) for k, v in (pcts or {}).items() if v not in (None, "")}
+    ex_pct = {ev.sick_leave_number: ev.sick_pay_pct for ev in existing_qs if getattr(ev, "sick_pay_pct", None) is not None}
 
     for r in rows:
         c = r["cert"]
@@ -225,6 +316,10 @@ def run_import(company, content, apply=False):
         if r["action"] not in ("create", "update"):
             continue
         e = employees[c.person_code]
+        cover = _contract_cover(e, c.start, c.end)
+        if cover == "none":
+            r.update(action="skip", reason="Ne darbo sutarties laikotarpiu")
+            continue
         overlap = list(AbsenceEvent.objects.filter(employee=e, status="approved", start_date__lte=c.end, end_date__gte=c.start)
                        .exclude(sick_leave_number=c.doc_no))
         manual_sick = [x for x in overlap if x.kind == "sick" and not x.sick_leave_number]
@@ -251,11 +346,23 @@ def run_import(company, content, apply=False):
                          "nepanaudotos dienos grįš į likutį")
         if {(c.start.year, c.start.month), (c.end.year, c.end.month)} & closed:
             notes.append("DU už šį mėnesį jau patvirtintas – atidarykite ir perskaičiuokite")
+        if cover == "partial":
+            notes.append("Dalis laikotarpio – ne darbo sutarties metu (įrašysime tik sutarties dienas tabelyje)")
         r["reason"] = "; ".join(notes)
 
+    for r in rows:
+        c = r["cert"]
+        if r["action"] == "skip" and r["reason"] == "Darbuotojas nerastas" and c.name \
+                and by_name.get(_norm_name(c.name)):
+            r["reason"] = "Darbuotojas nerastas pagal asmens kodą (yra toks vardas, bet kitas kodas – patikrinkite kortelę)"
+        if r["cert"].person_code in matched_by_name and r["action"] not in ("skip", "conflict"):
+            r["reason"] = "; ".join(x for x in ("Rastas pagal vardą ir pavardę (DokSkene nėra asmens kodo)", r["reason"]) if x)
     summary = {"create": 0, "update": 0, "merge": 0, "annul": 0, "same": 0, "skip": 0, "conflict": 0}
+    skip_reasons = {}
     for r in rows:
         summary[r["action"]] += 1
+        if r["action"] == "skip":
+            skip_reasons[r["reason"] or "Praleista"] = skip_reasons.get(r["reason"] or "Praleista", 0) + 1
 
     if apply:
         with transaction.atomic():
@@ -272,7 +379,13 @@ def run_import(company, content, apply=False):
                     continue
                 e = employees[c.person_code]
                 if r["action"] == "same":
-                    last_event[c.person_code] = AbsenceEvent.objects.get(id=existing[c.doc_no][0])
+                    ev = AbsenceEvent.objects.get(id=existing[c.doc_no][0])
+                    if c.doc_no in pcts and hasattr(ev, "sick_pay_pct"):      # pakeistas tik %
+                        new = None if pcts[c.doc_no] == default_pct else pcts[c.doc_no]
+                        if ev.sick_pay_pct != new:
+                            ev.sick_pay_pct = new
+                            ev.save(update_fields=["sick_pay_pct"])
+                    last_event[c.person_code] = ev
                     continue
                 # 1) atostogos, į kurias patenka liga - sutrumpinti / padalyti / pašalinti
                 for vid in r["vacation_ids"]:
@@ -307,6 +420,8 @@ def run_import(company, content, apply=False):
                             work_days=work_days_between(c.start, c.end), source="sodra_xml", status="approved",
                             employer_pays_first_days=(c.kind == "NEDP" and c.reason in EMPLOYER_PAYS and not parent),
                             parent_event=parent, comment=f"S15: {c.reason_label}")
+                if c.doc_no in pcts and hasattr(AbsenceEvent, "sick_pay_pct"):   # % šiam nedarbingumui
+                    vals["sick_pay_pct"] = None if pcts[c.doc_no] == default_pct else pcts[c.doc_no]
                 if r["action"] in ("update", "merge"):
                     ev = AbsenceEvent.objects.get(id=existing[c.doc_no][0] if r["action"] == "update" else r["merge_id"])
                     old = (ev.start_date, ev.end_date)
@@ -320,10 +435,20 @@ def run_import(company, content, apply=False):
                     sync_roster_absence(ev)
                 last_event[c.person_code] = ev
 
-    return {"summary": summary, "applied": bool(apply), "rows": [{
+    def _row_pct(c):
+        if c.doc_no in pcts:
+            return str(pcts[c.doc_no])
+        return str(ex_pct.get(c.doc_no) or default_pct)
+
+    return {"summary": summary, "applied": bool(apply), "default_pct": str(default_pct),
+            "skip_reasons": skip_reasons, "files": len(contents),
+            "other_company": other_company, "not_found_all": bool(rows) and summary["skip"] == len(rows)
+            and all(r["reason"] == "Darbuotojas nerastas" for r in rows), "rows": [{
         "employee": (employees[r["cert"].person_code].full_name if r["cert"].person_code in employees
                      else (r["cert"].name or r["cert"].person_code[:3] + "…")),
         "document": r["cert"].doc_no, "kind": r["cert"].reason_label,
         "start": r["cert"].start, "end": r["cert"].end, "action": r["action"], "reason": r["reason"],
         "continuation": r["continuation"], "vacation": bool(r.get("vacation_ids")),
+        "employer_pays": bool(r["cert"].kind == "NEDP" and r["cert"].reason in EMPLOYER_PAYS and not r["continuation"]),
+        "pct": _row_pct(r["cert"]),
     } for r in rows]}

@@ -1633,6 +1633,7 @@ def _migration_payload(m):
             "start_date": p.start_date, "end_date": p.end_date, "lpk4": p.lpk4, "lpk_code": p.lpk_code,
             "position_name": p.position_name, "contract_type": p.contract_type, "pension": p.pension,
             "npd_mode": p.npd_mode, "base_amount": p.base_amount, "vacation_balance": p.vacation_balance,
+            "grindys_exempt_reason": getattr(p, "grindys_exempt_reason", None),
             "unpaid_amount": p.unpaid_amount, "include": p.include, "employee": p.employee_id,
             "employed": p.employed, "pay_form": p.pay_form, "weekly_hours": p.weekly_hours,
             "work_time_mode": getattr(p, "work_time_mode", "01"),
@@ -1845,20 +1846,38 @@ class SodraReportsView(PayrollCompanyMixin, APIView):
             raise ValidationError("Pasirinkite Sodros ataskaitas (.xml)")
         out = {"s15": None, "s47": None, "unknown": []}
         apply = str(request.data.get("apply")) == "1"
+        from .admin_tools import archive_upload
+        s15_files = []                                   # visi S15 kartu - kitaip paskutinis failas užrašytų ankstesnius
         for f in files:
             content = f.read()
-            from .admin_tools import archive_upload
             rows = sodra_tariffs.parse(content)
             if rows is not None:
                 out["s47"] = sodra_tariffs.run_check(company, rows)
                 archive_upload(company, request.user, "s47", f.name, content, form="S47", meta={"rows": len(rows)})
                 continue
             try:
-                out["s15"] = sick_import.run_import(company, content, apply=apply)
-                archive_upload(company, request.user, "sick_import", f.name, content, form="S15")
-            except (ValueError, ET.ParseError) as e:
+                certs, ok = sick_import.parse(content)
+            except ET.ParseError as e:
+                ok, err = False, str(e)
+            else:
+                err = "" if ok else "Ne S15 ataskaita"
+            if not ok:
                 out["unknown"].append(f.name)
-                archive_upload(company, request.user, "sick_import", f.name, content, ok=False, error=str(e))
+                archive_upload(company, request.user, "sick_import", f.name, content, ok=False, error=err)
+                continue
+            s15_files.append((f.name, content))
+        if s15_files:
+            import json as _json
+            try:
+                pcts = _json.loads(request.data.get("pcts") or "{}")
+            except ValueError:
+                pcts = {}
+            try:
+                out["s15"] = sick_import.run_import(company, [c for _, c in s15_files], apply=apply, pcts=pcts)
+            except ValueError as e:
+                raise ValidationError(str(e))
+            for name, content in s15_files:
+                archive_upload(company, request.user, "sick_import", name, content, form="S15")
         if apply and out["s15"]:
             from .roster.repair import affected_rosters
             out["rosters"] = affected_rosters(company)

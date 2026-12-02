@@ -42,6 +42,7 @@ class EmpHistory:
     income: dict = field(default_factory=dict)       # (y, m) -> pajamos (Sodros bazė)
     rates: dict = field(default_factory=dict)        # (y, m) -> tarifas
     contrib: dict = field(default_factory=dict)      # (y, m) -> įmokos
+    extra: dict = field(default_factory=dict)        # (y, m) -> S50 PapilUzm (papildomos pajamos iki MMA)
     absences: list = field(default_factory=list)     # (forma, pradžia, pabaiga, kodas)
     pension: bool = False
     fixed_term: bool = False
@@ -99,6 +100,8 @@ def _merge_foreign(r):
                 dst._src[k].setdefault(ym, v)
         for ym, v in src.contrib.items():
             dst.contrib.setdefault(ym, v)
+        for ym, v in src.extra.items():
+            dst.extra.setdefault(ym, v)
         for ym, v in src.rates.items():
             dst.rates.setdefault(ym, v)
         for item in src.absences:
@@ -159,9 +162,11 @@ def build(parsed_list):
                 if k in s50_seen and k not in file_s50:      # senesnio failo duomenys - pakeičiami
                     e._src["S50"][ym] = ZERO
                     e.contrib[ym] = ZERO
+                    e.extra[ym] = ZERO
                 file_s50.add(k)
                 e._src["S50"][ym] = e._src["S50"].get(ym, ZERO) + row["income"]
                 e.rates[ym], e.contrib[ym] = row["rate"], e.contrib.get(ym, ZERO) + row["contrib"]
+                e.extra[ym] = e.extra.get(ym, ZERO) + (row.get("extra") or ZERO)
                 if row.get("pran") == "2-SD":
                     e.sd2_months.add(ym)
             elif f in ("1-SD", "S2", "S29", "S31"):

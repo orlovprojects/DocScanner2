@@ -8460,6 +8460,7 @@ class PayrollMigrationEmployee(models.Model):
     is_foreigner = models.BooleanField(default=False)                  # be LT asmens kodo: person_code = "SD" + SD numeris
     birth_date = models.DateField(null=True, blank=True)
     gender = models.CharField(max_length=1, blank=True, default="")    # M / F
+    grindys_exempt_reason = models.CharField(max_length=20, null=True, blank=True)   # Sodros minimalių įmokų išimtis
 
     class Meta:
         unique_together = ("migration", "person_code")

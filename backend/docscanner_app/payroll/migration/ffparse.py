@@ -142,7 +142,8 @@ def _parse_report(xml, file_name):
                 if not (t.get("Menuo") or "").isdigit() or year is None:
                     continue                                    # „Viso“ eilutės
                 p.rows.append({"person": per, "year": year, "month": int(t["Menuo"]), "income": dec(t.get("Uzm")),
-                               "rate": dec(t.get("Tarifas")), "contrib": dec(t.get("Imk")), "pran": t.get("Pran", "")})
+                               "rate": dec(t.get("Tarifas")), "contrib": dec(t.get("Imk")), "pran": t.get("Pran", ""),
+                               "extra": dec(t.get("PapilUzm"))})
     elif form == "S29":
         for block in re.findall(r"<Tarifas>(.*?)</Tarifas>", xml, re.S):
             rate = dec(_tags(block).get("TarifoReiksme"))

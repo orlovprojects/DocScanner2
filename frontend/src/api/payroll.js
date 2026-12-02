@@ -61,6 +61,8 @@ export const payrollApi = {
   absences: (params) => api.get(`${P}/absences/`, { params }).then((r) => r.data),
   createAbsence: (data) => api.post(`${P}/absences/`, data).then((r) => r.data),
   deleteAbsence: (id) => api.delete(`${P}/absences/${id}/`),
+  getAbsence: (id) => api.get(`${P}/absences/${id}/`).then((r) => r.data),
+  updateAbsence: (id, data) => api.patch(`${P}/absences/${id}/`, data).then((r) => r.data),
 
   // tabelis
   timesheet: (year, month) => api.get(`${P}/timesheet/`, { params: { year, month } }).then((r) => r.data),
@@ -111,10 +113,11 @@ export const payrollApi = {
   linkTransaction: (id, data) => api.post(`${P}/payments/${id}/link-transaction/`, data).then((r) => r.data),
   bankAccounts: () => api.get("invoicing/bank-accounts/").then((r) => r.data),
   // Sodros ataskaitos S15 / S47 (nebūtina)
-  sodraReports: (files, apply) => {
+  sodraReports: (files, apply, pcts) => {
     const fd = new FormData();
     Array.from(files).forEach((f) => fd.append("files", f));
     fd.append("apply", apply ? "1" : "0");
+    if (pcts) fd.append("pcts", JSON.stringify(pcts));
     return api.post(`${P}/sodra-reports/`, fd).then((r) => r.data);
   },
   sodraFix: (employee_id, field, value) =>

@@ -42,6 +42,22 @@ const WORK_MODES = [
   ["05", "Individualus darbo laiko režimas"],
 ];
 const NPD = [["standard", "Taikomas"], ["none", "Netaikomas"], ["d30_55", "30–55 % dalyvumo"], ["d0_25", "0–25 % dalyvumo"]];
+const GRINDYS = [["applies", "Taikomos"], ["other_employer", "Netaikomos – dirba pas kitą darbdavį"], ["pension", "Netaikomos – gauna pensiją"],
+  ["under_24", "Netaikomos – jaunesnis nei 24 m."], ["participation", "Netaikomos – 0–55 % dalyvumo"],
+  ["childcare", "Netaikomos – gauna vaiko priežiūros išmoką"]];
+// Alga mažesnė už minimalų valandinį atlygį (MVA) pagal nurodytą darbo laiką -> darbo laikas greičiausiai neteisingas
+function lowPay(p, mva) {
+  const base = Number(p.base_amount), m = Number(mva || 0);
+  if (!(base > 0) || !m || !p.employed || !p.include) return null;
+  if (p.pay_form === "hourly") return base < m ? { hourly: true } : null;
+  const monthHours = Number(p.weekly_hours || 40) * 52 / 12;
+  if (base / monthHours >= m) return null;
+  const maxH = base / m;
+  return { monthHours: Math.round(monthHours), maxHours: maxH.toFixed(1).replace(".", ","),
+    text: `Alga ${String(base).replace(".", ",")} € – tai daugiausiai ${maxH.toFixed(1).replace(".", ",")} val. per mėnesį `
+      + `(min. valandinis atlygis ${String(m).replace(".", ",")} €), o nurodyta ${String(p.weekly_hours || 40).replace(".", ",")} val./sav. `
+      + `(≈ ${Math.round(monthHours)} val./mėn.). Nurodykite tikrą darbo laiką – mažai valandų dirbantiems patogiausia „Tam tikromis mėnesio dienomis“.` };
+}
 
 const HELP = {
   profession: "Profesija iš Lietuvos profesijų klasifikatoriaus (6 skaitmenys). Pagal ją sudaromos pareigybių grupės – SDUP ir darbo apmokėjimo sistemai.",
@@ -773,8 +789,10 @@ function PersonDialog({ p, data, locked, onPerson, onClose, onNext, onKids }) {
               note={warn ? <Box component="span" sx={{ color: "warning.dark" }}>⚠ Pagal Sodrą – patikrinkite: {warn}</Box> : null}>
               <Num value={p.base_amount} width="100%" disabled={locked} error={!(Number(p.base_amount) > 0)} suffix="€"
                 onSave={(v) => set({ base_amount: v })} /></FL>
-            <FL label="Norma, val. per sav." req help={HELP.norm}><Num value={p.weekly_hours} width="100%" disabled={locked || (!summed && isMonthly(p.day_rules))}
-              error={!(Number(p.weekly_hours) > 0)} onSave={(v) => set({ weekly_hours: v })} /></FL>
+            <FL label="Norma, val. per sav." req help={HELP.norm}
+              note={lowPay(p, data.summary?.mva)?.text ? <Box component="span" sx={{ color: "error.main" }}>{lowPay(p, data.summary?.mva).text}</Box> : null}>
+              <Num value={p.weekly_hours} width="100%" disabled={locked || (!summed && isMonthly(p.day_rules))}
+              error={!(Number(p.weekly_hours) > 0) || !!lowPay(p, data.summary?.mva)} onSave={(v) => set({ weekly_hours: v })} /></FL>
           </Box>
           <Box sx={{ ...grid2, mt: 2 }}>
             <FL label="Kaip dirba?" req help={HELP.regime}
@@ -869,8 +887,18 @@ function PersonDialog({ p, data, locked, onPerson, onClose, onNext, onKids }) {
 
         <Block title="Mokesčiai ir išmokėjimas">
           <Box sx={grid2}>
-            <FL label="NPD" help={HELP.npd}><Sel value={p.npd_mode || "standard"} options={NPD} width="100%" disabled={locked}
+            <FL label="NPD" help={HELP.npd}
+              note={data.summary?.npd_check?.[p.person_code]
+                ? <Box component="span" sx={{ color: data.summary.npd_check[p.person_code].note ? "warning.dark" : "text.secondary" }}>
+                    Pagal GPM313: NPD {data.summary.npd_check[p.person_code].mode === "none" ? "netaikytas" : "taikytas"}
+                    {data.summary.npd_check[p.person_code].note ? ` – ${data.summary.npd_check[p.person_code].note}` : ""}</Box> : null}>
+              <Sel value={p.npd_mode || "standard"} options={NPD} width="100%" disabled={locked}
               onChange={(v) => set({ npd_mode: v, has_disability: DALYV.includes(v) ? true : DALYV.includes(p.npd_mode) ? false : !!p.has_disability })} /></FL>
+            <FL label="Sodros minimalios įmokos (nuo MMA)"
+              note={data.summary?.grindys_check?.[p.person_code] === "exempt" ? "Pagal S50 išimtis taikyta – patikrinkite priežastį"
+                : data.summary?.grindys_check?.[p.person_code] === "applies" ? "Pagal S50 minimalios įmokos taikytos" : null}>
+              <Sel value={p.grindys_exempt_reason || "applies"} options={GRINDYS} width="100%" disabled={locked}
+                onChange={(v) => set({ grindys_exempt_reason: v === "applies" ? null : v })} /></FL>
             <FL label="Dalyvumo lygis" help={HELP.disability} note={DALYV.includes(p.npd_mode) ? "Pagal pasirinktą NPD" : null}>
               <Sel value={String(!!p.has_disability || DALYV.includes(p.npd_mode))} width="100%" disabled={locked || DALYV.includes(p.npd_mode)}
                 options={[["false", "Nenustatytas"], ["true", "Nustatytas (0–55 %)"]]} onChange={(v) => set({ has_disability: v === "true" })} /></FL>
@@ -1015,7 +1043,13 @@ function PeopleStep({ data, locked, busy, onPerson, onAction, onExcel }) {
                     <TableCell><Num value={p.weekly_hours} width={70} disabled={locked || (p.work_time_mode !== "02" && isMonthly(p.day_rules))}
                       error={!(Number(p.weekly_hours) > 0)} onSave={(v) => set({ weekly_hours: v })} />
                       {p.work_time_mode !== "02" && <Typography sx={{ fontSize: 11, color: "text.secondary", mt: 0.4, whiteSpace: "nowrap" }}>
-                        {isMonthly(p.day_rules) ? "mėnesio dienomis" : weekShort(weekOf(p))}</Typography>}</TableCell>
+                        {isMonthly(p.day_rules) ? "mėnesio dienomis" : weekShort(weekOf(p))}</Typography>}
+                      {lowPay(p, data.summary?.mva) && (
+                        <Tooltip arrow title={<Typography sx={{ fontSize: 12.5 }}>{lowPay(p, data.summary?.mva).text || "Valandinis atlygis mažesnis už minimalų."}</Typography>}>
+                          <Typography sx={{ fontSize: 11.5, color: "error.main", mt: 0.5, cursor: "help", whiteSpace: "nowrap" }}>
+                            ⚠ {lowPay(p, data.summary?.mva).maxHours ? `maks. ${lowPay(p, data.summary?.mva).maxHours} val./mėn.` : "< min. val. atlygis"}
+                          </Typography>
+                        </Tooltip>)}</TableCell>
                     <TableCell><Seg value={p.work_time_mode === "02" ? "summed" : "standard"} disabled={locked}
                       options={[["standard", "Stand."], ["summed", "Suminė"]]} onChange={(v) => set({ work_time_mode: v === "summed" ? "02" : "01" })} />
                       {p.work_time_mode !== "02" && data.summary?.summed_hint?.[p.person_code] && (
