@@ -610,7 +610,13 @@ const vduCheck = (p) => !!p.vdu_auto?.check;
 // Neaiškūs mėnesiai pažymimi - patikrinti rekomenduojama, bet perėjimo neblokuoja.
 function VduBlock({ p, locked, set }) {
   const a = p.vdu_auto;
-  if (!a) return null;
+  if (!a) {
+    return (
+      <Typography sx={{ fontSize: 12.5, color: "text.secondary", mt: 0.5 }}>
+        {p.vdu_override ? `Įvesta: ${toComma(p.vdu_override)}` : "Sodros duomenų šiam laikotarpiui nėra – įkelkite S50 (arba SAM) už šiuos mėnesius."}
+      </Typography>
+    );
+  }
   const empUnit = a.unit === "hour" ? "€/val." : "€/d.";
   const edits = p.vdu_months || {};
   const ymLabel = (ym) => `${ym.slice(0, 4)} ${MONTHS_NOM[Number(ym.slice(5, 7)) - 1]}`;

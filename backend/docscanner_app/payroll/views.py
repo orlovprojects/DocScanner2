@@ -1624,7 +1624,12 @@ def _summed_default(m):
 
 def _migration_payload(m):
     from .lpk import all_clusters, all_professions
-    from .migration.services import _dok_months as ms_dok_months, vdu_state
+    from .migration.services import _dok_months as ms_dok_months, analyze as ms_analyze, vdu_state
+    if m.status != "confirmed" and "vdu_inputs" not in (m.summary or {}) and m.files.exists():
+        try:                                              # senesnė analizė be VDU duomenų - perskaičiuojam vieną kartą
+            ms_analyze(m)
+        except Exception:                                 # noqa: BLE001 - puslapis turi atsidaryti
+            logger.warning("Perėjimo analizė (VDU duomenims) nepavyko: migration=%s", m.id, exc_info=True)
     people = []
     for p in m.people.all():
         people.append({
