@@ -320,7 +320,7 @@ def cancel(trip):
     return trip
 
 
-def month_lines(employee, year, month, monthly_salary, mma):
+def month_lines(employee, year, month, monthly_salary, mma, hourly_rate=None, mva=None):
     """DU eilutės (DPN / DPA) už mėnesio komandiruočių dienas + sumokėtas avansas (išskaičiuojamas)."""
     from docscanner_app.models import BusinessTrip
     from .run import Line
@@ -338,7 +338,7 @@ def month_lines(employee, year, month, monthly_salary, mma):
             advance += t.advance_payment.paid_amount
     if not (lt or foreign):
         return [], ZERO
-    free, taxable = tax_split(lt, foreign, monthly_salary, mma)
+    free, taxable = tax_split(lt, foreign, monthly_salary, mma, hourly_rate=hourly_rate, mva=mva)
     note = "Komandiruotės " + ", ".join(numbers)
     lines = []
     if free:

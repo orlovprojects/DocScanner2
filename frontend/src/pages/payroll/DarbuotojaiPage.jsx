@@ -7,6 +7,7 @@ import {
 } from "@mui/material";
 import AddIcon from "@mui/icons-material/Add";
 import LockOutlinedIcon from "@mui/icons-material/LockOutlined";
+import WarningAmberRoundedIcon from "@mui/icons-material/WarningAmberRounded";
 import CloseIcon from "@mui/icons-material/Close";
 import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
 import SearchIcon from "@mui/icons-material/Search";
@@ -754,6 +755,7 @@ function VduHistoryBlock({ emp, fallback }) {
   if (!st) return fallback;
   const unit = st.unit === "hour" ? "€/val." : "€/d.";
   const ymLabel = (ym) => `${ym.slice(0, 4)} ${VDU_MONTHS_LT[Number(ym.slice(5, 7)) - 1]}`;
+  const ymShort = (ym) => VDU_MONTHS_LT[Number(ym.slice(5, 7)) - 1];
   const send = async (key, data) => {
     setBusy(key); setErr("");
     try { setSt(await payrollApi.setEmployeeVduHistory(emp.id, data)); setDraft({}); }
@@ -767,16 +769,27 @@ function VduHistoryBlock({ emp, fallback }) {
   const checks = st.months.filter((m) => m.flag).length;
   const manual = st.months.some((m) => m.source !== "auto");
   const approved = st.dependent.filter((d) => d.approved);
-  const open = st.dependent.filter((d) => !d.approved);
-  const depRange = `${st.dependent[0].ym} – ${st.dependent[st.dependent.length - 1].ym}`;
+  const first = st.months[0].ym, last = st.months[st.months.length - 1].ym;
+  const period = first.slice(0, 4) === last.slice(0, 4)
+    ? `${first.slice(0, 4)} ${ymShort(first)}–${ymShort(last)}` : `${ymLabel(first)} – ${ymLabel(last)}`;
+  const dep = st.dependent;
+  const depText = `${dep[0].ym} – ${dep[dep.length - 1].ym}`;
+  const tip = "Vidutinis darbo užmokestis už 3 mėnesius iki perėjimo – iš Sodros ataskaitų arba įvestas iš senos programos. "
+    + `Pagal jį skaičiuojamos atostoginės, ligos išmoka už 1–2 d., mamadieniai ir kitos VDU išmokos ${depText} atlyginimuose. `
+    + "Vėliau VDU skaičiuojamas tik iš DokSkenas atlyginimų.";
+  const SOURCE = {
+    auto: { label: "Iš Sodros", bg: "#F2F4F7", color: "#475467" },
+    manual: { label: "Įvesta ranka", bg: "#EFF8FF", color: "#175CD3" },
+    legacy: { label: "Iš perėjimo", bg: "#F4F3FF", color: "#5925DC" },
+  };
 
   if (st.locked) {
     return (
-      <Section title="VDU iki DokSkenas" desc={`Buvo naudojamas ${depRange} – visi šie mėnesiai patvirtinti, todėl keisti nebereikia`}>
+      <Section title="VDU iki perėjimo į DokSkenas" tip={tip} desc={`${period} · ${depText} atlyginimai patvirtinti – keisti nebereikia`}>
         <Stack direction="row" alignItems="center" gap={1}>
           <LockOutlinedIcon sx={{ fontSize: 16, color: "#98A2B3" }} />
           <Typography sx={{ fontSize: 13, color: "#475467" }}>
-            {st.months.map((m) => `${ymLabel(m.ym)}: ${toComma(m.rate)}`).join(" · ")} {unit}
+            {st.months.map((m) => `${ymShort(m.ym)} ${toComma(m.rate)}`).join(" · ")} {unit}
           </Typography>
         </Stack>
       </Section>
@@ -784,52 +797,68 @@ function VduHistoryBlock({ emp, fallback }) {
   }
 
   return (
-    <Section title="VDU iki DokSkenas" desc={`Mėnesiai, skaičiuoti kitoje programoje · naudojami ${depRange} VDU`}
-      action={checks > 0 && <Chip size="small" label={`${checks} mėn. patikrinti`} sx={{ bgcolor: "#FFFAEB", color: "#B54708", fontWeight: 500 }} />}>
+    <Section title="VDU iki perėjimo į DokSkenas" tip={tip} desc={`${period} · skaičiuota kitoje programoje`}
+      action={checks > 0 && <Chip size="small" label={`Patikrinkite (${checks})`}
+        sx={{ height: 22, bgcolor: "#FFFAEB", color: "#B54708", fontWeight: 500, fontSize: 12 }} />}>
       <Box sx={{ border: "1px solid #EAECF0", borderRadius: 2, overflow: "hidden" }}>
-        {st.months.map((m, i) => (
-          <Box key={m.ym} sx={{ px: 1.5, py: 1, borderTop: i ? "1px solid #EAECF0" : 0, bgcolor: m.flag ? "#FFFAEB" : "#FFFFFF" }}>
-            <Stack direction="row" alignItems="center" gap={1.5} flexWrap="wrap">
-              <Typography sx={{ fontSize: 13, fontWeight: 600, width: 120, color: m.flag ? "#B54708" : "#101828" }}>{ymLabel(m.ym)}</Typography>
-              <TextField size="small" value={draft[m.ym] ?? toComma(m.rate)} disabled={!!busy} sx={{ width: 140, bgcolor: "#FFFFFF" }}
-                inputProps={{ inputMode: "decimal", style: { fontWeight: m.source === "manual" ? 600 : 400 } }}
-                onChange={(e) => setDraft((d) => ({ ...d, [m.ym]: cleanNum(e.target.value) }))}
-                onBlur={() => commit(m)} onKeyDown={(e) => e.key === "Enter" && e.target.blur()}
-                InputProps={{ endAdornment: <InputAdornment position="end">{unit}</InputAdornment> }} />
-              <Typography sx={{ fontSize: 12, color: m.flag ? "#B54708" : m.source === "auto" ? "#667085" : "#175CD3", flex: 1, minWidth: 160 }}>
-                {m.flag ? `⚠ ${m.flag}`
-                  : m.source === "manual" ? `Įvesta ranka${m.sodra_rate ? ` · Sodra: ${toComma(m.sodra_rate)}` : ""}`
-                  : m.source === "legacy" ? `Vienas VDU iš perėjimo${m.sodra_rate ? ` · Sodra: ${toComma(m.sodra_rate)}` : ""}`
-                  : `Automatiškai iš Sodros${m.ok ? " · patikrinta" : ""}`}
-              </Typography>
+        {st.months.map((m, i) => {
+          const src = SOURCE[m.source] || SOURCE.auto;
+          return (
+            <Box key={m.ym} sx={{ px: 1.75, py: 1.25, borderTop: i ? "1px solid #F2F4F7" : 0,
+              borderLeft: "3px solid", borderLeftColor: m.flag ? "#FDB022" : "transparent" }}>
+              <Stack direction="row" alignItems="center" gap={1.5} flexWrap="wrap">
+                <Typography sx={{ fontSize: 13.5, fontWeight: 600, color: "#101828", width: 118 }}>{ymLabel(m.ym)}</Typography>
+                <TextField size="small" value={draft[m.ym] ?? toComma(m.rate)} disabled={!!busy} sx={{ width: 132 }}
+                  inputProps={{ inputMode: "decimal", style: { fontWeight: m.source === "manual" ? 600 : 400, fontSize: 14 } }}
+                  onChange={(e) => setDraft((d) => ({ ...d, [m.ym]: cleanNum(e.target.value) }))}
+                  onBlur={() => commit(m)} onKeyDown={(e) => e.key === "Enter" && e.target.blur()}
+                  InputProps={{ endAdornment: <InputAdornment position="end"><Typography sx={{ fontSize: 12.5, color: "#98A2B3" }}>{unit}</Typography></InputAdornment> }} />
+                <Chip size="small" label={src.label} sx={{ height: 22, fontSize: 11.5, fontWeight: 500, bgcolor: src.bg, color: src.color }} />
+                {m.source !== "auto" && m.sodra_rate && (
+                  <Typography sx={{ fontSize: 12, color: "#667085" }}>Sodra: {toComma(m.sodra_rate)}</Typography>
+                )}
+                <Box sx={{ flex: 1 }} />
+                {m.source !== "auto" && m.sodra_rate && (
+                  <Button size="small" disabled={!!busy} onClick={() => send(m.ym, { ym: m.ym, reset: true })}
+                    sx={{ textTransform: "none", color: "#475467", fontSize: 12.5, minWidth: 0 }}>
+                    {busy === m.ym ? <CircularProgress size={14} /> : "Grąžinti automatinį"}</Button>
+                )}
+                {m.source === "auto" && m.ok && !m.flag && (
+                  <Typography sx={{ fontSize: 12, color: "#067647" }}>✓ Patikrinta</Typography>
+                )}
+              </Stack>
               {m.flag && (
-                <Button size="small" variant="outlined" disabled={!!busy} onClick={() => send(m.ym, { ym: m.ym, ok: true })}
-                  sx={{ textTransform: "none", borderRadius: 2, color: "#344054", borderColor: "#D0D5DD", bgcolor: "#FFFFFF" }}>
-                  {busy === m.ym ? <CircularProgress size={14} /> : "Patikrinau, tinka"}</Button>
+                <Stack direction="row" alignItems="flex-start" gap={1} sx={{ mt: 0.75, pl: { xs: 0, sm: "130px" } }}>
+                  <WarningAmberRoundedIcon sx={{ fontSize: 16, color: "#F79009", mt: "1px", flexShrink: 0 }} />
+                  <Typography sx={{ fontSize: 12.5, color: "#475467", flex: 1, lineHeight: 1.45 }}>
+                    {m.flag.charAt(0).toUpperCase() + m.flag.slice(1)}
+                  </Typography>
+                  <Button size="small" variant="text" disabled={!!busy} onClick={() => send(m.ym, { ym: m.ym, ok: true })}
+                    sx={{ textTransform: "none", fontSize: 12.5, fontWeight: 600, whiteSpace: "nowrap", minWidth: 0, py: 0 }}>
+                    {busy === m.ym ? <CircularProgress size={14} /> : "Tinka"}</Button>
+                </Stack>
               )}
-              {m.source !== "auto" && m.sodra_rate && (
-                <Button size="small" variant="outlined" disabled={!!busy} onClick={() => send(m.ym, { ym: m.ym, reset: true })}
-                  sx={{ textTransform: "none", borderRadius: 2, color: "#344054", borderColor: "#D0D5DD" }}>
-                  {busy === m.ym ? <CircularProgress size={14} /> : "Grąžinti automatinį"}</Button>
-              )}
-            </Stack>
-          </Box>
-        ))}
+            </Box>
+          );
+        })}
       </Box>
       <Stack direction="row" alignItems="center" gap={1.5} flexWrap="wrap">
-        <Typography sx={{ fontSize: 13.5 }}>VDU 3 mėn.: <b>{st.effective ? `${toComma(st.effective)} ${unit}` : "–"}</b></Typography>
+        <Typography sx={{ fontSize: 13.5, color: "#344054" }}>VDU už 3 mėn.: <b>{st.effective ? `${toComma(st.effective)} ${unit}` : "–"}</b></Typography>
         {manual && (
           <Button size="small" disabled={!!busy} onClick={() => send("all", { reset_all: true })}
-            sx={{ textTransform: "none", ml: "auto", color: "#344054" }}>
+            sx={{ textTransform: "none", ml: "auto", color: "#475467", fontSize: 12.5 }}>
             {busy === "all" ? <CircularProgress size={14} /> : "Visus grąžinti į automatinį"}</Button>
         )}
       </Stack>
+      {st.note && (
+        <Typography sx={{ fontSize: 12.5, color: "#667085" }}>{st.note}</Typography>
+      )}
       {err && <Alert severity="error" sx={{ py: 0 }}>{err}</Alert>}
       {approved.length > 0 && (
-        <Alert severity="info" sx={{ py: 0, "& .MuiAlert-message": { fontSize: 12.5 } }}>
-          {approved.map((d) => d.ym).join(", ")} jau patvirtint{approved.length > 1 ? "i" : "as"} – pakeitimas ten atsispindės, jei
-          atrakinsite ir perskaičiuosite.{open.length > 0 && ` ${open.map((d) => d.ym).join(", ")} bus skaičiuojami su nauju VDU.`}
-        </Alert>
+        <Typography sx={{ fontSize: 12.5, color: "#667085" }}>
+          {approved.map((d) => d.ym).join(", ")} jau patvirtint{approved.length > 1 ? "i" : "as"} – pakeitimas ten atsispindės
+          atrakinus ir perskaičiavus.
+        </Typography>
       )}
     </Section>
   );

@@ -129,14 +129,20 @@ def calc_trip(legs, start_dt, end_dt, pct=Decimal("100")):
     return c
 
 
-def tax_split(lt_amount, foreign_amount, monthly_salary, mma, foreign_threshold_mma=Decimal("1.65")):
+def tax_split(lt_amount, foreign_amount, monthly_salary, mma, foreign_threshold_mma=Decimal("1.65"),
+              hourly_rate=None, mva=None):
     """
     Mėnesio dienpinigių apmokestinimas -> (neapmokestinama, apmokestinama).
     monthly_salary - darbuotojui nustatytas DU (mėnesinė alga arba valandinis x mėnesio norma).
+    Valandiniam užsienio riba tikrinama pagal VTA >= MVA x 1,65 (VMI), ne pagal mėnesio sumą.
     """
     half = q2(Decimal(monthly_salary) / 2)
     lt_free = min(lt_amount, half)
-    if Decimal(monthly_salary) >= q2(Decimal(mma) * foreign_threshold_mma):
+    if hourly_rate is not None and mva:
+        full = Decimal(hourly_rate) >= Decimal(mva) * foreign_threshold_mma
+    else:
+        full = Decimal(monthly_salary) >= q2(Decimal(mma) * foreign_threshold_mma)
+    if full:
         foreign_free = foreign_amount
     else:
         foreign_free = min(foreign_amount, half)

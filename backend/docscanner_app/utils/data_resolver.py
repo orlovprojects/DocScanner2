@@ -2478,6 +2478,19 @@ def _reconcile_doc_discounts_from_line_sums(doc: Dict[str, Any]) -> None:
     cand_with = Q2(cand_with)
     cand_wo   = Q2(cand_wo)
 
+    # Дельта только в НДС, документ согласован, doc.vat = Q2(wo×vp) → это округление НДС строк, а не скидка
+    doc_vp = d(doc.get("vat_percent"), 2)
+    if (cand_wo == 0 and cand_with != 0
+            and not bool(doc.get("separate_vat"))
+            and doc_vp > 0
+            and _approx(sum_wo, doc_wo)
+            and _approx(Q2(doc_wo + doc_vat), doc_with)
+            and _approx(Q2(sum_vat - doc_vat), cand_with)
+            and Q2(doc_wo * doc_vp / Decimal("100")) == doc_vat
+            and cand_with <= max(Decimal("0.02"), Decimal("0.005") * len(items))):
+        append_log(doc, f"doc-discount: SKIP - Δwith={cand_with} is line VAT rounding, not a discount")
+        return
+
     # Проверка согласованности с НДС: ΣVAT - (disc_with - disc_wo) ≈ doc_vat
     # (интуитивно: если скидка по with больше, чем по wo, НДС строки тоже уменьшается на их разницу)
     vat_expected = Q2(sum_vat - (cand_with - cand_wo))  # ← Q2 вместо Q4
@@ -3893,6 +3906,14 @@ def _redistribute_doc_vat_to_lines(doc: Dict[str, Any]) -> bool:
     if any(d(li.get("vat_percent"), 2) != vp for li in items):
         return False
 
+    # отрицательные строки (скидки) ещё не слиты → int() округлит не в ту сторону
+    if any(d(li.get("subtotal"), 2) < 0 for li in items):
+        return False
+
+    # документ должен быть сам согласован, иначе дельта может быть скидкой, а не округлением
+    if not _approx(Q2(doc_wo + doc_vat), d(doc.get("amount_with_vat"), 2)):
+        return False
+
     # НДС строк от LLM отличается от построчного расчёта → он реально с бумаги, не трогаем
     # (если совпадает с Q2(sub×vp) — LLM просто досчитала сама)
     for li in items:
@@ -4031,6 +4052,12 @@ def resolve_line_items(doc: Dict[str, Any], customer_user=None) -> Dict[str, Any
         sum_wo, sum_vat, sum_with = _aggregate_lines(doc)
         _check_against_doc(doc, sum_wo, sum_vat, sum_with)
         append_log(doc, "reconcile: informational line discounts were zeroed (Σsub==doc.wo)")
+
+    # НДС документа посчитан от итога → разложить по строкам (ДО поиска скидок!)
+    if not doc.get("ar_sutapo", False):
+        if _redistribute_doc_vat_to_lines(doc):
+            sum_wo, sum_vat, sum_with = _aggregate_lines(doc)
+            _check_against_doc(doc, sum_wo, sum_vat, sum_with)
 
     # 3) Если не сошлось — одношаговый swap...
     if not doc.get("ar_sutapo", False):

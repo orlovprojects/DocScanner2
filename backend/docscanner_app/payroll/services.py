@@ -256,12 +256,13 @@ def vdu_history(employee):
     hist = {(h.year, h.month): h for h in PayrollHistoryMonth.objects.filter(employee=employee)}
     hour = getattr(employee, "opening_vdu_unit", "day") == "hour"
     ov = getattr(employee, "opening_vdu", None)
-    rows, tot, units_sum = [], Decimal("0"), Decimal("0")
+    rows, tot, units_sum, incomes = [], Decimal("0"), Decimal("0"), []
     for y, mo in reversed(list(_months_back(du, 3))):
         h = hist.get((y, mo))
         if not h:
             continue
         units = _vdu_units(h, hour)
+        incomes.append(Decimal(str(h.income or 0)))
         meta = getattr(h, "vdu_meta", None) or {}
         sodra = (Decimal(str(h.income)) / units).quantize(Decimal("0.01")) if units > 0 and h.income else None
         if h.vdu_income is not None and units > 0:
@@ -280,6 +281,14 @@ def vdu_history(employee):
             units_sum += units
     if not rows:
         return None
+    # visų mėnesių pajamos vienodos, o įspėjimai rodo nuokrypį nuo dabartinės algos ->
+    # alga pakeista jau po tų mėnesių; Sodros VDU teisingas, tikrinti nereikia
+    note = None
+    if (len(incomes) >= 2 and min(incomes) > 0 and any(r["flag"] for r in rows)
+            and max(incomes) - min(incomes) <= max(incomes) * Decimal("0.01")):
+        for r in rows:
+            r["flag"] = None
+        note = "Visų mėnesių pajamos vienodos – tikėtina, kad dabartinė alga pakeista vėliau. Sodros duomenys tinka."
     runs = {(r.year, r.month): r.status for r in PayrollRun.objects.filter(company=employee.company)}
     dependent = []
     y, mo = du.year, du.month
@@ -289,7 +298,7 @@ def vdu_history(employee):
         y, mo = (y + 1, 1) if mo == 12 else (y, mo + 1)
     return {"unit": "hour" if hour else "day", "du_start": str(du), "months": rows,
             "effective": str((tot / units_sum).quantize(Decimal("0.01"))) if units_sum else None,
-            "dependent": dependent, "locked": all(d["approved"] for d in dependent)}
+            "dependent": dependent, "locked": all(d["approved"] for d in dependent), "note": note}
 
 
 def set_vdu_history(employee, ym=None, rate=None, reset=False, ok=None, reset_all=False):
@@ -788,7 +797,10 @@ def build_employee_input(run, employee, settings):
     primary = segments[-1]
     monthly_salary = (primary.base_amount if primary.pay_form == "monthly"
                       else primary.base_amount * month_norm(run.year, run.month, primary.week, primary.workload).hours)
-    trip_lines, trip_adv = month_lines(employee, run.year, run.month, monthly_salary, get_params(first).mma)
+    P = get_params(first)
+    trip_lines, trip_adv = month_lines(employee, run.year, run.month, monthly_salary, P.mma,
+                                       hourly_rate=None if primary.pay_form == "monthly" else primary.base_amount,
+                                       mva=P.mva)
     if trip_lines:
         inp.extra_lines.extend(trip_lines)
         inp.advance_paid += trip_adv
