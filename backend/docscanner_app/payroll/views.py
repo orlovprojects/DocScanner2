@@ -387,11 +387,16 @@ class AbsenceEventViewSet(PayrollCompanyMixin, viewsets.ModelViewSet):
             if errors:
                 raise ValidationError(errors)
         old_range = (inst.start_date, inst.end_date) if inst is not None else None
-        obj = serializer.save()
+        from .vacation_pay import default_pay_before, sync as sync_vacation_pay
+        extra = {}
+        if inst is None and kind == "vacation" and "pay_before" not in v:      # nenurodyta - pagal DU nustatymus
+            extra["pay_before"] = default_pay_before(self.get_company())
+        obj = serializer.save(**extra)
         obj.work_days = work_days_between(obj.start_date, obj.end_date)
         obj.save(update_fields=["work_days"])
         payroll_services.sync_absence_declarations(obj)
         payroll_services.sync_roster_absence(obj, old_range)
+        obj.pay_warnings = sync_vacation_pay(obj)          # atostoginiai prieš atostogas - išmokėjimas
 
     perform_create = _save
     perform_update = _save
@@ -404,6 +409,8 @@ class AbsenceEventViewSet(PayrollCompanyMixin, viewsets.ModelViewSet):
             raise ValidationError("Apie šį nebuvimą jau pranešta Sodrai. Vietoj ištrynimo pakeiskite pabaigos datą - "
                                   "bus paruoštas patikslinimas.")
         payroll_services.release_roster_absence(instance)        # pašalintos pamainos grąžinamos į grafiką
+        from .vacation_pay import release
+        release(instance)                                         # nesumokėti atostoginiai prieš atostogas
         instance.delete()
 
 
@@ -1625,8 +1632,9 @@ def _summed_default(m):
 def _migration_payload(m):
     from .lpk import all_clusters, all_professions
     from .migration.services import _dok_months as ms_dok_months, analyze as ms_analyze, vdu_state
-    if m.status != "confirmed" and "vdu_inputs" not in (m.summary or {}) and m.files.exists():
-        try:                                              # senesnė analizė be VDU duomenų - perskaičiuojam vieną kartą
+    from .migration.services import ANALYZE_VERSION
+    if m.status != "confirmed" and (m.summary or {}).get("analyze_v") != ANALYZE_VERSION and m.files.exists():
+        try:                                              # senesnė analizė - perskaičiuojam vieną kartą (rankiniai pakeitimai lieka)                                           # senesnė analizė be VDU duomenų - perskaičiuojam vieną kartą
             ms_analyze(m)
         except Exception:                                 # noqa: BLE001 - puslapis turi atsidaryti
             logger.warning("Perėjimo analizė (VDU duomenims) nepavyko: migration=%s", m.id, exc_info=True)
@@ -1639,7 +1647,8 @@ def _migration_payload(m):
             "position_name": p.position_name, "contract_type": p.contract_type, "pension": p.pension,
             "npd_mode": p.npd_mode, "base_amount": p.base_amount, "vacation_balance": p.vacation_balance,
             "grindys_exempt_reason": getattr(p, "grindys_exempt_reason", None),
-            "unpaid_amount": p.unpaid_amount, "include": p.include, "employee": p.employee_id,
+            "unpaid_amount": p.unpaid_amount, "unpaid_edited": "unpaid_amount" in (p.edited or []),
+            "include": p.include, "employee": p.employee_id,
             "employed": p.employed, "pay_form": p.pay_form, "weekly_hours": p.weekly_hours,
             "work_time_mode": getattr(p, "work_time_mode", "01"),
             "has_disability": getattr(p, "has_disability", False), "vdu_override": getattr(p, "vdu_override", None),
@@ -1789,6 +1798,10 @@ class PayrollMigrationView(PayrollCompanyMixin, APIView):
                 ms.remove_person(m, int(request.data["id"]))
             elif a == "person":
                 ms.update_person(m, int(request.data["id"]), request.data.get("data") or {})
+            elif a == "unpaid_set":
+                ms.set_unpaid(m, request.data.get("items") or {})
+            elif a == "unpaid_reset":
+                ms.reset_unpaid(m)
             elif a == "remove_file":
                 ms.remove_file(m, int(request.data["id"]))
                 ms.analyze(m)

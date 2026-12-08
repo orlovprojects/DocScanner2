@@ -155,6 +155,43 @@ def _payroll(company, today, py, pm, todo, deadlines):
                           "authority": "Bankas", "to": to})
 
 
+ADVANCE_TASKS = {      # išmokėti iki komandiruotės / atostogų (nepriklauso nuo DU tvirtinimo)
+    "vac_advance": ("payments", "Išmokėti atostogines prieš atostogas", "DK 127 str."),
+    "trip_advance": ("payments", "Išmokėti komandiruotės avansą", "Nutarimas Nr. 526"),
+    "employee": ("payments", "Išmokėti DU likutį iš ankstesnės programos", "DU perėjimas"),
+}
+ADVANCE_SOON_DAYS = 7
+
+
+def _advances(company, today, todo, deadlines):
+    """Atostoginiai prieš atostogas ir komandiruočių avansai: terminas artėja (7 d.) arba praleistas."""
+    from docscanner_app.models import PayrollPayment
+    qs = (PayrollPayment.objects.filter(company=company, kind__in=ADVANCE_TASKS, due_date__isnull=False,
+                                        due_date__lte=today + timedelta(days=ADVANCE_SOON_DAYS))
+          .exclude(status__in=("paid", "cancelled")).exclude(kind="employee", run__isnull=False)   # DU - per „Atlyginimai“
+          .select_related("employee").order_by("due_date"))
+    groups = {}
+    for p in qs:
+        if p.open_amount > Decimal("0.01"):
+            groups.setdefault(p.kind, []).append(p)
+    for kind, items in groups.items():
+        icon, title, law = ADVANCE_TASKS[kind]
+        due = items[0].due_date
+        late = due < today
+        names = {}
+        for p in items:                                   # atostogos per 2 mėn. - vienas darbuotojas, 2 mokėjimai
+            names[p.employee.full_name if p.employee_id else p.recipient_name] = \
+                names.get(p.employee.full_name if p.employee_id else p.recipient_name, Decimal("0")) + p.open_amount
+        who = ", ".join(f"{n} {a:,.2f} €".replace(",", " ").replace(".", ",") for n, a in list(names.items())[:3])
+        more = f" ir dar {len(names) - 3}" if len(names) > 3 else ""
+        when = f"terminas buvo {due:%m-%d}" if late else f"iki {due:%m-%d}"
+        to = f"/darbo-uzmokestis/atlyginimai?m={_ym(items[0].year, items[0].month)}&step=ismokejimai"
+        todo.append(_item("late" if late else "todo", icon, f"{title} ({len(names)})", f"{who}{more} · {when} ({law})",
+                          "Išmokėti", to, key=f"adv-{kind}"))
+        if not late:
+            deadlines.append({"date": due, "title": title, "sub": who + more, "authority": "Bankas", "to": to})
+
+
 def _declarations(company, today, months, todo, deadlines):
     from .services import declarations_overview
     seen = set()
@@ -243,7 +280,7 @@ def overview(company):
     py, pm = dm.year, dm.month
     todo, deadlines = [], []
     parts = [lambda: _rosters(company, today, todo, deadlines), lambda: _requests(company, today, todo),
-             lambda: _das(company, today, todo, deadlines)]
+             lambda: _das(company, today, todo, deadlines), lambda: _advances(company, today, todo, deadlines)]
     if start is not None:                             # be darbuotojų - nei tabelio, nei DU, nei deklaracijų
         parts += [lambda: _timesheet(company, today, py, pm, todo),
                   lambda: _payroll(company, today, py, pm, todo, deadlines),
@@ -309,6 +346,12 @@ def request_review(req):
             facts.append(["Atostogų likutis", f"{before:f} → {after:f} d.".replace(".", ",")])
             checks.append({"level": "ok", "text": "Atostogų likučio pakanka"} if after >= 0 else
                           {"level": "warn", "text": f"Likučio nepakanka – trūksta {(-after):f} d. (avansu)".replace(".", ",")})
+        if getattr(req, "pay_with_salary", True):
+            facts.append(["Atostoginiai", "Su darbo užmokesčiu (darbuotojo prašymu)"])
+        else:
+            facts.append(["Atostoginiai", "Prieš atostogas"])
+            checks.append({"level": "info", "text": "Patvirtinus bus sukurtas atostoginių išmokėjimas – terminas "
+                                                    "paskutinė darbo diena prieš atostogas (DK 127 str.)."})
 
     if req.kind not in ("pay_info", "dismissal"):
         for ev in AbsenceEvent.objects.filter(employee=e, status="approved", start_date__lte=req.end_date,

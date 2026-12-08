@@ -404,9 +404,12 @@ def _manual_lines(run, employee):
     from docscanner_app.models import PayrollPayment
     # PAY-03: išskaičiuojamas tik FAKTIŠKAI sumokėtas avansas (banko išrašas / rankinė žyma)
     paid = (PayrollPayment.objects
-            .filter(company=run.company, employee=employee, kind="advance", year=run.year, month=run.month)
+            .filter(company=run.company, employee=employee, kind__in=ADVANCE_KINDS, year=run.year, month=run.month)
             .exclude(status="cancelled").aggregate(s=Sum("paid_amount"))["s"] or Decimal("0"))
     return extra, deductions, advance + paid
+
+
+ADVANCE_KINDS = ("advance", "vac_advance")      # išskaičiuojami iš to mėnesio DU (atostoginiai prieš atostogas - irgi)
 
 
 class AdvanceDecisionRequired(Exception):
@@ -420,11 +423,12 @@ def unpaid_advances(run):
     from docscanner_app.models import PayrollPayment
     ids = list(run.results.values_list("employee_id", flat=True))
     out = []
-    for p in (PayrollPayment.objects.filter(company=run.company, kind="advance", year=run.year, month=run.month,
+    for p in (PayrollPayment.objects.filter(company=run.company, kind__in=ADVANCE_KINDS, year=run.year, month=run.month,
                                             employee_id__in=ids)
               .exclude(status__in=("cancelled", "paid")).select_related("employee")):
         if p.open_amount > Decimal("0.01"):
-            out.append({"id": p.id, "employee": p.employee.full_name, "amount": str(p.amount),
+            out.append({"id": p.id, "kind": p.kind, "kind_label": p.get_kind_display(),
+                        "employee": p.employee.full_name, "amount": str(p.amount),
                         "paid": str(p.paid_amount), "open": str(p.open_amount),
                         "due_date": p.due_date.isoformat() if p.due_date else None})
     return out
@@ -438,7 +442,7 @@ def apply_advance_decisions(run, user, decisions):
     st = _settings(run.company)
     warnings = []
     for pid, dec in (decisions or {}).items():
-        p = PayrollPayment.objects.filter(id=int(pid), company=run.company, kind="advance").first()
+        p = PayrollPayment.objects.filter(id=int(pid), company=run.company, kind__in=ADVANCE_KINDS).first()
         if p is None or p.open_amount <= Decimal("0.01"):
             continue
         if dec.get("action") == "paid":
@@ -452,9 +456,14 @@ def apply_advance_decisions(run, user, decisions):
             else:
                 p.status = "cancelled"
                 p.save(update_fields=["status", "updated_at"])
-            warnings.append(f"{p.employee.full_name}: avansas nesumokėtas – visa suma išmokama su atlyginimu. "
-                            "Pagal DK DU mokamas ne rečiau kaip 2 kartus per mėnesį, nebent darbuotojas prašė kartą "
-                            "(tada pažymėkite tai jo kortelėje).")
+            if p.kind == "vac_advance":
+                warnings.append(f"{p.employee.full_name}: atostoginiai prieš atostogas neišmokėti – išmokami su "
+                                "atlyginimu. Pagal DK 127 str. jie mokami prieš atostogas, nebent darbuotojas prašė "
+                                "mokėti su darbo užmokesčiu.")
+            else:
+                warnings.append(f"{p.employee.full_name}: avansas nesumokėtas – visa suma išmokama su atlyginimu. "
+                                "Pagal DK DU mokamas ne rečiau kaip 2 kartus per mėnesį, nebent darbuotojas prašė kartą "
+                                "(tada pažymėkite tai jo kortelėje).")
     return warnings
 
 
@@ -2122,6 +2131,7 @@ def request_preview(employee, kind, start, end, child_id=None):
 
     if kind == "vacation":
         b = vacation_for(employee, start)
+        out["pay_with_salary_default"] = getattr(_settings(employee.company), "vacation_pay_with_salary", True)
         if b:
             pending = sum((r.work_days for r in EmployeeRequest.objects.filter(
                 employee=employee, status="pending", kind="vacation")), Decimal("0"))
@@ -2337,7 +2347,8 @@ def _company_name(company):
 
 
 @transaction.atomic
-def create_request(employee, kind, start, end, comment="", ip=None, user_agent="", child_id=None, attachment=None):
+def create_request(employee, kind, start, end, comment="", ip=None, user_agent="", child_id=None, attachment=None,
+                   pay_with_salary=None):
     from .requests_logic import RequestDocData, render_request_html
     from .savitarna_emails import notify_new_request
     pre = request_preview(employee, kind, start, end, child_id)
@@ -2356,6 +2367,10 @@ def create_request(employee, kind, start, end, comment="", ip=None, user_agent="
         work_days=Decimal(pre.get("work_days", "0")), comment=(comment or "")[:500],
         submitted_ip=ip, submitted_user_agent=(user_agent or "")[:255], child=child,
     )
+    if kind == "vacation" and hasattr(req, "pay_with_salary"):
+        req.pay_with_salary = (getattr(_settings(employee.company), "vacation_pay_with_salary", True)
+                               if pay_with_salary is None else bool(pay_with_salary))
+        req.save(update_fields=["pay_with_salary"])
     if attachment is not None:
         req.attachment = attachment
         req.save(update_fields=["attachment"])
@@ -2364,6 +2379,7 @@ def create_request(employee, kind, start, end, comment="", ip=None, user_agent="
         employee.full_name, terms.position.name if terms and terms.position else "",
         start, end, req.work_days, req.comment, timezone.localtime(now), ip or "",
         child=f"vaikas {child.first_name or ''}, gim. {child.birth_date:%Y-%m-%d}".replace("  ", " ") if child else "",
+        pay_with_salary=getattr(req, "pay_with_salary", True),
     ))
     req.save(update_fields=["html"])
     notify_new_request(req)
@@ -2386,6 +2402,11 @@ def approve_request(req, user, answer=None):
             child=getattr(req, "child", None),
             sodra_reason="04" if req.kind == "study" else "",
         )
+        if req.kind == "vacation" and hasattr(ev, "pay_before"):
+            from .vacation_pay import sync as sync_vacation_pay
+            ev.pay_before = not getattr(req, "pay_with_salary", True)
+            ev.save(update_fields=["pay_before"])
+            warnings += sync_vacation_pay(ev)
         if req.kind == "study":
             warnings.append("Mokymosi atostogos pažymėtos kaip neapmokamos – paruoštas 12-SD (kodas 04). "
                             "Jei jas apmokate, nebuvime pašalinkite 12-SD priežastį.")

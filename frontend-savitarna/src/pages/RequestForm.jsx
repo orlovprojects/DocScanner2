@@ -4,9 +4,11 @@ import {
   Box,
   Button,
   Divider,
+  FormControlLabel,
   MenuItem,
   Paper,
   Stack,
+  Switch,
   TextField,
   Typography,
 } from "@mui/material";
@@ -149,6 +151,9 @@ export default function RequestForm() {
   };
   const kid = kids?.find((k) => String(k.id) === String(child));
   const [pre, setPre] = useState(null);
+  // atostogos: „atostogines prašau išmokėti su darbo užmokesčiu“ (numatyta - pagal darbdavio nustatymus)
+  const [paySalary, setPaySalary] = useState(true);
+  const [payTouched, setPayTouched] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const nav = useNavigate();
@@ -189,7 +194,10 @@ export default function RequestForm() {
           end_date: end,
           child: child || null,
         })
-        .then((r) => setPre(r.data))
+        .then((r) => {
+          setPre(r.data);
+          if (!payTouched && typeof r.data?.pay_with_salary_default === "boolean") setPaySalary(r.data.pay_with_salary_default);
+        })
         .catch(() => setPre(null));
     }, 250);
 
@@ -216,6 +224,7 @@ export default function RequestForm() {
           end_date: end,
           comment,
           child: child || null,
+          ...(kind === "vacation" ? { pay_with_salary: paySalary } : {}),
         });
       }
 
@@ -389,6 +398,33 @@ export default function RequestForm() {
                 </Stack>
               )}
             </Box>
+          )}
+
+          {kind === "vacation" && (
+            <>
+              <Divider />
+              <FormControlLabel
+                sx={{ m: 0, alignItems: "flex-start", gap: 1 }}
+                control={
+                  <Switch
+                    checked={paySalary}
+                    onChange={(e) => { setPaySalary(e.target.checked); setPayTouched(true); }}
+                  />
+                }
+                label={
+                  <Box sx={{ pt: 0.6 }}>
+                    <Typography sx={{ fontSize: "0.84rem", fontWeight: 750, color: "#1F2937" }}>
+                      Atostogines išmokėti su atlyginimu
+                    </Typography>
+                    <Typography sx={{ mt: 0.25, fontSize: "0.74rem", lineHeight: 1.45, color: "text.secondary" }}>
+                      {paySalary
+                        ? "Atostoginiai bus išmokėti kartu su mėnesio atlyginimu."
+                        : "Atostoginiai bus išmokėti prieš atostogas – ne vėliau kaip paskutinę darbo dieną."}
+                    </Typography>
+                  </Box>
+                }
+              />
+            </>
           )}
 
           {!noDates && <Divider />}

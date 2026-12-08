@@ -46,6 +46,7 @@ import "dayjs/locale/lt";
 import { useNavigate } from "react-router-dom";
 
 import { MONTHS, apiError, payrollApi } from "../../api/payroll";
+import VacationPaySwitch, { VacationPayEditor, useVacationPayBefore } from "./VacationPaySwitch";
 import { GridSkeleton, ListSkeleton } from "./PayrollSkeletons";
 import { PALETTE, shiftColor, shiftText } from "./GrafikaiPage";
 import { TripChoiceBanner, tripExcess } from "./TripPeriodChoice";
@@ -227,6 +228,7 @@ function DayDialog({ value, info, typeColor, onClose, onChanged, onOpenTrip }) {
   const [preview, setPreview] = useState(null);
   const [abs, setAbs] = useState({ kind: wasNone ? "none" : "", start: day.date, end: day.date });
   const [moreAbs, setMoreAbs] = useState(wasNone);
+  const [payBefore, setPayBefore] = useVacationPayBefore();     // atostoginiai prieš atostogas (DK 127 str.)
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const okTime = (v) => /^([01]\d|2[0-3]):[0-5]\d$/.test(v || "");
@@ -265,7 +267,8 @@ function DayDialog({ value, info, typeColor, onClose, onChanged, onOpenTrip }) {
   const saveAbsence = () => run(() => (abs.kind === "none"
     ? payrollApi.setTimesheetHours({ employee: row.employee, date: day.date, code: "P", hours: 0, hour_type: "normal" })
     : payrollApi.createAbsence({ employee: row.employee, kind: abs.kind,
-      start_date: abs.start, end_date: RANGE.has(abs.kind) ? abs.end : abs.start, status: "approved" })));
+      start_date: abs.start, end_date: RANGE.has(abs.kind) ? abs.end : abs.start, status: "approved",
+      ...(abs.kind === "vacation" ? { pay_before: payBefore } : {}) })));
 
   const timeField = (label, key, optional = false, extra = {}) => (
     <TextField size="small" label={label} value={tm[key]} placeholder="HH:MM" error={optional ? !bsOk : !okTime(tm[key])} {...extra}
@@ -414,6 +417,7 @@ function DayDialog({ value, info, typeColor, onClose, onChanged, onOpenTrip }) {
               )}
             </Stack>
             {day.event_kind === "sick" && day.event_id && <SickEditor eventId={day.event_id} busy={busy} run={run} />}
+            {day.event_kind === "vacation" && day.event_id && <VacationPayEditor eventId={day.event_id} busy={busy} run={run} />}
             </>
           ) : (
             <Stack gap={1.5}>
@@ -466,6 +470,7 @@ function DayDialog({ value, info, typeColor, onClose, onChanged, onOpenTrip }) {
               {abs.kind === "truancy" && (
                 <Typography sx={{ fontSize: 12, color: "#B42318" }}>Pravaikšta – bus paruoštas 12-SD pranešimas Sodrai.</Typography>
               )}
+              {abs.kind === "vacation" && <VacationPaySwitch payBefore={payBefore} onChange={setPayBefore} disabled={busy} />}
             </Stack>
           )}
           {error && <Alert severity="error" sx={{ mt: 1.5 }}>{error}</Alert>}

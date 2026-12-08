@@ -69,6 +69,8 @@ class Reconstruction:
     sick_suspect: list = field(default_factory=list) # (y, m) pajamų mėnesiai, kai GPM313 rodo darbdavio apmokėtą ligą
     final_same_month: bool = True                    # atleistiems galutinis atsiskaitymas - atleidimo mėnesį (ne kitą)
     paid_same_month: set = field(default_factory=set)  # mėnesiai, kurių DU išmokėtas tą patį mėnesį (pvz. gruodis)
+    lag_guessed: bool = False                        # poslinkis nustatytas apytiksliai (GPM313 nesutapo nė vieną mėnesį)
+    month_diffs: list = field(default_factory=list)  # [{ym, g5, inc, diff, sick}] - GPM313 išmokėta minus pagal Sodrą
 
 
 def _emp(r, per):
@@ -257,9 +259,29 @@ def build(parsed_list):
         for lag, fs in score:
             if g["G5"] > 0 and abs(paid_in(ym, lag, fs) - g["G5"]) <= TOL:
                 score[(lag, fs)] += 1
+    guessed = False
     if any(score.values()):
         best = max(score, key=lambda k: (score[k], k == (1, True)))
         r.lag, r.final_same_month = best
+    elif r.gpm313:
+        # nė vienas mėnuo tiksliai nesutapo (pvz. apvalūs avansai, ne Sodros išmokos) - imamas artimiausias
+        # variantas, jei jis aiškiai artimesnis už kitą išmokėjimo mėnesį. Sausis neskaičiuojamas: gruodžio DU
+        # dažnai išmokamas dar gruodį.
+        def dist(k):
+            return sum((abs(paid_in(ym, k[0], k[1]) - g["G5"]) for ym, g in r.gpm313.items()
+                        if g["G5"] > 0 and ym[1] != 1), ZERO)
+        d = {k: dist(k) for k in score}
+        best0, best1 = (0, True), min(((1, True), (1, False)), key=lambda k: d[k])
+        if d[best1] <= d[best0] * Decimal("0.6"):
+            r.lag, r.final_same_month, guessed = 1, best1[1], True
+        elif d[best0] <= d[best1] * Decimal("0.6"):
+            r.lag, r.final_same_month, guessed = 0, True, True
+        if guessed:
+            r.warnings.append(
+                "GPM313 išmokėtos sumos nė vieną mėnesį tiksliai nesutampa su Sodros pajamomis (galimi avansai ar "
+                "išmokos, kurių nėra Sodroje) – laikome, kad DU išmokamas "
+                + ("kitą mėnesį" if r.lag == 1 else "tą patį mėnesį") + ". Patikrinkite neišmokėtą sumą perėjimo dienai.")
+    r.lag_guessed = guessed
     # gruodžio DU dažnai išmokamas dar gruodį (prieš šventes) - tada sausio GPM313 jo neturi
     if r.lag == 1:
         for ym, g in sorted(r.gpm313.items()):
@@ -279,7 +301,12 @@ def build(parsed_list):
             rows.append({"ym": ym, "g": g, "src": src, "inc": inc, "diff": g["G5"] - inc})
         # atostoginiai išmokami prieš atostogas: dalis kito mėnesio DU išmokėta jau šį mėnesį (+X),
         # o kitą mėnesį jos trūksta (-X) - tai ne klaida, sumos sutampa
+        for row in rows:                                # likučiui perėjimo dienai - neapdoroti skirtumai
+            r.month_diffs.append({"ym": row["ym"], "g5": row["g"]["G5"], "inc": row["inc"], "diff": row["diff"],
+                                  "known": row["src"] in r.income_months, "sick": False})
         for a, b in zip(rows, rows[1:]):
+            if guessed:                                 # sumos ir taip nesutampa - porų neieškome
+                break
             if _prev(*b["ym"]) != a["ym"] or not (a["diff"] > TOL and b["diff"] < -TOL):
                 continue
             x = min(a["diff"], -b["diff"])
@@ -292,10 +319,13 @@ def build(parsed_list):
             ym, g, src, inc, diff = row["ym"], row["g"], row["src"], row["inc"], row["diff"]
             gpm = g["G6"] + g["G7"]
             known = src in r.income_months
-            sick_diff = known and diff > TOL   # išmokėta daugiau nei Sodros pajamose - darbdavio apmokėtos ligos dienos
+            sick_diff = known and diff > TOL and not guessed   # išmokėta daugiau nei Sodroje - darbdavio apmokėtos ligos dienos
             r.checks.append((ym, g["G5"], inc, gpm, known and (abs(diff) <= TOL or sick_diff)))
             if sick_diff:
                 r.sick_suspect.append(src)
+                for md in r.month_diffs:
+                    if md["ym"] == ym:
+                        md["sick"] = True
                 # išmokėta daugiau nei Sodros pajamose - dažniausiai darbdavio apmokėtos 2 ligos dienos (be Sodros įmokų)
                 r.warnings.append(f"GPM313 {ym[0]}-{ym[1]:02d}: išmokėta {diff} € daugiau nei Sodros pajamose už "
                                   f"{src[0]}-{src[1]:02d} – tikėtina darbdavio apmokėtos ligos dienos (Sodros įmokomis "

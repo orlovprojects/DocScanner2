@@ -388,6 +388,15 @@ class RequestPreviewView(SavitarnaView):
                                                          request.data.get("child") or None))
 
 
+def _bool_or_none(v):
+    """JSON true/false arba FormData "true"/"false" -> bool; nenurodyta -> None (pagal DU nustatymus)."""
+    if v is None or v == "":
+        return None
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
 class RequestListView(SavitarnaView):
     permission_classes = [HasActiveEmployee]
 
@@ -417,7 +426,8 @@ class RequestListView(SavitarnaView):
             r = payroll_services.create_request(emp, request.data.get("kind"), start, end,
                                                 request.data.get("comment", ""), _ip(request),
                                                 request.META.get("HTTP_USER_AGENT", ""),
-                                                child_id=request.data.get("child") or None, attachment=f)
+                                                child_id=request.data.get("child") or None, attachment=f,
+                                                pay_with_salary=_bool_or_none(request.data.get("pay_with_salary")))
         except ValueError as e:
             raise ValidationError(str(e))
         return Response(_req_json(r), status=status.HTTP_201_CREATED)

@@ -110,7 +110,7 @@ class RequestDocData:
     submitted_at: datetime
     submitted_ip: str = ""
     child: str = ""             # "Vardas, gim. 2025-03-01" (tėvystės / vaiko priežiūros atostogoms)
-
+    pay_with_salary: bool = True   # atostogos: atostoginius išmokėti su darbo užmokesčiu
 
 
 
@@ -118,7 +118,8 @@ def render_request_html(d):
     e = lambda v: escape(str(v or ""))  # noqa: E731
     if d.kind == "vacation":
         body = (f"Prašau suteikti man kasmetines atostogas nuo {lt_date(d.start_date)} iki {lt_date(d.end_date)} "
-                f"({d.work_days.normalize():f} darbo d.).")
+                f"({d.work_days.normalize():f} darbo d.)."
+                + (" Atostoginius prašau išmokėti kartu su darbo užmokesčiu." if d.pay_with_salary else ""))
     elif d.kind == "parent_day":
         dates = lt_date(d.start_date) if d.start_date == d.end_date else f"nuo {lt_date(d.start_date)} iki {lt_date(d.end_date)}"
         body = (f"Vadovaudamasis (-i) Darbo kodekso 138 straipsnio 3 dalimi, prašau suteikti man papildomą poilsio "

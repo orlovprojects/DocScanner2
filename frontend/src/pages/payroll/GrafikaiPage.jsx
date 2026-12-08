@@ -51,6 +51,7 @@ import FilterListIcon from "@mui/icons-material/FilterList";
 import { alpha } from "@mui/material/styles";
 
 import { MONTHS, apiError, payrollApi } from "../../api/payroll";
+import VacationPaySwitch, { useVacationPayBefore } from "./VacationPaySwitch";
 import PrintOutlinedIcon from "@mui/icons-material/PrintOutlined";
 import { printGrafikas } from "./printGrafikas";
 import { useCompanyProfiles } from "../../contexts/useCompanyProfiles";
@@ -230,6 +231,7 @@ function AbsenceRangeDialog({ value, onClose, onSaved }) {
   const [f, setF] = useState(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [payBefore, setPayBefore] = useVacationPayBefore();     // atostoginiai prieš atostogas (DK 127 str.)
   useEffect(() => {
     setError("");
     setF(value ? { kind: value.kind === "other" ? "downtime" : value.kind, start: value.date, end: value.date } : null);
@@ -239,7 +241,8 @@ function AbsenceRangeDialog({ value, onClose, onSaved }) {
   const save = async () => {
     setBusy(true); setError("");
     try {
-      await payrollApi.createAbsence({ employee: value.emp.id, kind: f.kind, start_date: f.start, end_date: f.end, status: "approved" });
+      await payrollApi.createAbsence({ employee: value.emp.id, kind: f.kind, start_date: f.start, end_date: f.end, status: "approved",
+        ...(f.kind === "vacation" ? { pay_before: payBefore } : {}) });
       onSaved();
     } catch (err) { setError(apiError(err)); } finally { setBusy(false); }
   };
@@ -266,6 +269,7 @@ function AbsenceRangeDialog({ value, onClose, onSaved }) {
               <DatePicker label="Iki (imtinai)" value={dayjs(f.end)} format="YYYY-MM-DD" minDate={dayjs(f.start)} onChange={pick("end")}
                 slotProps={{ textField: { size: "small", fullWidth: true } }} />
             </Stack>
+            {f.kind === "vacation" && <VacationPaySwitch payBefore={payBefore} onChange={setPayBefore} disabled={busy} />}
             {value.kind === "sick" && <Typography sx={{ fontSize: 12, color: "text.secondary" }}>
               Ligos pažymėjimus patogiau įkelti iš Sodros S15 – tada datos ir tęsiniai užsipildo patys.</Typography>}
             <Typography sx={{ fontSize: 12, color: "text.secondary" }}>

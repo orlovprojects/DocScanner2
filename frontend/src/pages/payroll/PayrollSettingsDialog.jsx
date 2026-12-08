@@ -15,7 +15,7 @@ import DuStartSection from "./DuStartSection";
 const FIELDS = ["sodra_insurer_code", "edas_username", "vmi_ws_username", "manager_name", "manager_position",
   "representation_basis", "contract_city", "workplace_address", "advance_enabled", "advance_day", "salary_day",
   "advance_percent", "sick_pay_pct", "payout_account", "summed_period_months", "summed_period_anchor", "du_start",
-  "collective_agreement", "training_info", "social_protection_info"];
+  "collective_agreement", "training_info", "social_protection_info", "vacation_pay_with_salary"];
 
 // sutarčiai būtini laukai (be jų sutarties negalima pažymėti pasirašyta)
 const REQUIRED = [["manager_name", "atstovo vardas ir pavardė"], ["manager_position", "atstovo pareigos"],
@@ -145,6 +145,7 @@ export default function PayrollSettingsDialog({ open, onClose, onSaved, tab: ini
     payrollApi.settings().then((s) => {
       const texts = Object.fromEntries(TEXT_OPTS.map((k) => [k, cleanText(s[k])]));
       setF({ ...Object.fromEntries(FIELDS.map((k) => [k, s[k] ?? ""])), ...texts, sick_pay_pct: s.sick_pay_pct ?? "62.06",
+        vacation_pay_with_salary: s.vacation_pay_with_salary ?? true,
         summed_period_months: s.summed_period_months || 3, summed_period_anchor: s.summed_period_anchor || 1 });
       setOptOn(Object.fromEntries(TEXT_OPTS.map((k) => [k, !!texts[k].trim()])));
       setSavedPeriod({ m: s.summed_period_months || 3, a: s.summed_period_anchor || 1 });
@@ -350,6 +351,18 @@ export default function PayrollSettingsDialog({ open, onClose, onSaved, tab: ini
                         </Stack>
                       </Stack>
                     </Block>
+
+                    <Card>
+                      <Block title="Atostoginius mokėti su darbo užmokesčiu"
+                        hint={f.vacation_pay_with_salary
+                          ? "Atostoginiai išmokami kartu su mėnesio atlyginimu – kai darbuotojas to prašo (prašyme esavitarna.lt jungiklis įjungtas pagal nutylėjimą)"
+                          : "Atostoginiai išmokami prieš atostogas (DK 127 str.) – patvirtinus atostogas sukuriamas išmokėjimas su terminu paskutinę darbo dieną prieš jas"}
+                        action={<Switch checked={!!f.vacation_pay_with_salary} onChange={(e) => set({ vacation_pay_with_salary: e.target.checked })} />}>
+                        <Typography sx={{ fontSize: 12, color: "#667085", mt: -1 }}>
+                          Tai numatytoji reikšmė – žymint atostogas tabelyje ar grafike ir darbuotojo prašyme ją galima pakeisti.
+                        </Typography>
+                      </Block>
+                    </Card>
 
                     <Block title="Suminė darbo laiko apskaita" hint="Apskaitinis laikotarpis – per jį skaičiuojama valandų norma ir viršvalandžiai">
                       <SuminePeriodSection months={f.summed_period_months} anchor={f.summed_period_anchor}

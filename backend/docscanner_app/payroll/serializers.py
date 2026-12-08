@@ -280,13 +280,26 @@ class EmployeeDetailSerializer(serializers.ModelSerializer):
 
 class AbsenceEventSerializer(serializers.ModelSerializer):
     employee_name = serializers.CharField(source="employee.full_name", read_only=True)
+    advance_payments = serializers.SerializerMethodField()
+    pay_warnings = serializers.SerializerMethodField()
 
     class Meta:
         model = AbsenceEvent
         fields = ["id", "employee", "employee_name", "kind", "start_date", "end_date", "work_days",
                   "source", "status", "sick_leave_number", "employer_pays_first_days",
-                  "parent_event", "child", "comment", "created_at", "sodra_reason", "sick_pay_pct"]
+                  "parent_event", "child", "comment", "created_at", "sodra_reason", "sick_pay_pct",
+                  "pay_before", "advance_payments", "pay_warnings"]
         read_only_fields = ["work_days", "created_at"]
+
+    def get_advance_payments(self, obj):
+        """Atostoginiai prieš atostogas: išmokėjimai (suma, terminas, būsena)."""
+        if obj.kind != "vacation":
+            return []
+        from .vacation_pay import summary
+        return summary(obj)
+
+    def get_pay_warnings(self, obj):
+        return getattr(obj, "pay_warnings", [])
 
     def validate_sick_pay_pct(self, v):
         if v is not None and not (Decimal("62.06") <= v <= 100):

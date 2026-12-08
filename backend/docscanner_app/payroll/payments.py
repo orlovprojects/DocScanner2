@@ -26,8 +26,9 @@ VMI_NAME, VMI_CODE = "Valstybinė mokesčių inspekcija", "188659752"
 SODRA_NAME = "Valstybinio socialinio draudimo fondo valdyba"
 DEDUCTION_CODES = ("ANT", "ALI", "PRF", "III", "ISK")          # išskaitos, mokamos kitam gavėjui (4494)
 DEFAULT_ACCOUNT = {"employee": "4480", "advance": "4480", "gpm": "4481", "sodra": "4482", "deduction": "4494",
-                   "trip_advance": "4484"}
-REF_LETTER = {"employee": "E", "advance": "A", "gpm": "G", "sodra": "S", "deduction": "I", "trip_advance": "K"}
+                   "trip_advance": "4484", "vac_advance": "4480"}
+REF_LETTER = {"employee": "E", "advance": "A", "gpm": "G", "sodra": "S", "deduction": "I", "trip_advance": "K",
+              "vac_advance": "V"}
 ACTIVE = ("auto", "confirmed", "manual")
 
 

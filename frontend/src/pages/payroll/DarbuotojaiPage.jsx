@@ -44,6 +44,7 @@ import "dayjs/locale/lt";
 import {
   ABSENCE_KINDS, CONTRACT_TYPES, apiError, days, money, payrollApi,
 } from "../../api/payroll";
+import VacationPaySwitch, { useVacationPayBefore } from "./VacationPaySwitch";
 import NewEmployeeDialog, { PositionPicker } from "./NewEmployeeDialog";
 import { parsePersonalCode } from "./personalCode";
 import ContractDocumentPanel from "./ContractDocumentPanel";
@@ -785,7 +786,7 @@ function VduHistoryBlock({ emp, fallback }) {
 
   if (st.locked) {
     return (
-      <Section title="VDU iki perėjimo į DokSkenas" tip={tip} desc={`${period} · ${depText} atlyginimai patvirtinti – keisti nebereikia`}>
+      <Section title="VDU iki perėjimo į DokSkeną" tip={tip} desc={`${period} · ${depText} atlyginimai patvirtinti – keisti nebereikia`}>
         <Stack direction="row" alignItems="center" gap={1}>
           <LockOutlinedIcon sx={{ fontSize: 16, color: "#98A2B3" }} />
           <Typography sx={{ fontSize: 13, color: "#475467" }}>
@@ -797,7 +798,7 @@ function VduHistoryBlock({ emp, fallback }) {
   }
 
   return (
-    <Section title="VDU iki perėjimo į DokSkenas" tip={tip} desc={`${period} · skaičiuota kitoje programoje`}
+    <Section title="VDU iki perėjimo į DokSkeną" tip={tip} desc={`${period} · skaičiuota kitoje programoje`}
       action={checks > 0 && <Chip size="small" label={`Patikrinkite (${checks})`}
         sx={{ height: 22, bgcolor: "#FFFAEB", color: "#B54708", fontWeight: 500, fontSize: 12 }} />}>
       <Box sx={{ border: "1px solid #EAECF0", borderRadius: 2, overflow: "hidden" }}>
@@ -1462,6 +1463,7 @@ export function AbsenceForm({ employee, defaults, onSaved, onCancel }) {
   const [f, setF] = useState({ kind: "vacation", start_date: today(), end_date: today(), ...defaults });
   const [error, setError] = useState("");
   const [vac, setVac] = useState(null);
+  const [payBefore, setPayBefore] = useVacationPayBefore();     // atostoginiai prieš atostogas (DK 127 str.)
 
   useEffect(() => {
     if (f.kind !== "vacation" || !f.start_date || !f.end_date) { setVac(null); return; }
@@ -1484,7 +1486,8 @@ export function AbsenceForm({ employee, defaults, onSaved, onCancel }) {
   const save = async () => {
     try {
       const pct = f.kind === "sick" && f.sick_pay_pct != null ? String(f.sick_pay_pct).replace(",", ".") : null;
-      await payrollApi.createAbsence({ employee, ...f, sick_pay_pct: pct, status: "approved" }); onSaved();
+      await payrollApi.createAbsence({ employee, ...f, sick_pay_pct: pct, status: "approved",
+        ...(f.kind === "vacation" ? { pay_before: payBefore } : {}) }); onSaved();
     }
     catch (e) { setError(apiError(e)); }
   };
@@ -1503,6 +1506,7 @@ export function AbsenceForm({ employee, defaults, onSaved, onCancel }) {
           onChange={(v) => setF({ ...f, start_date: v, end_date: v > f.end_date ? v : f.end_date })} />
         <DateF label="Iki (imtinai)" value={f.end_date} fullWidth onChange={(v) => setF({ ...f, end_date: v })} />
       </Stack>
+      {f.kind === "vacation" && <VacationPaySwitch payBefore={payBefore} onChange={setPayBefore} />}
       {f.kind === "sick" && <Hint>Ligos pažymėjimus galima ir įkelti iš Sodros XML – tada nieko suvesti nereikia.</Hint>}
       {f.kind === "sick" && (
         <Box>

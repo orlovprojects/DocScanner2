@@ -7289,6 +7289,7 @@ class PayrollSettings(models.Model):
     na_rate = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal("0.14"))
     pays_gar_ilg = models.BooleanField(default=True)
     sick_pay_pct = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal("62.06"))
+    vacation_pay_with_salary = models.BooleanField(default=True)   # atostoginiai su DU (darbuotojo prašymu); False - prieš atostogas
  
     advance_enabled = models.BooleanField(default=False)
     advance_day = models.PositiveSmallIntegerField(default=20)
@@ -7589,6 +7590,7 @@ class AbsenceEvent(models.Model):
     comment = models.CharField(max_length=255, blank=True, default="")
     prepaid_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)  # perėjimas: jau išmokėta
     sick_pay_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)    # liga: kitas % šiam nedarbingumui
+    pay_before = models.BooleanField(default=False)   # atostoginiai išmokami prieš atostogas (DK 127 str. 5 d.)
     removed_shifts = models.JSONField(default=list, blank=True)   # neskelbto grafiko pamainos, pašalintos dėl šio nebuvimo 
 
     created_at = models.DateTimeField(auto_now_add=True)
@@ -7968,6 +7970,7 @@ class EmployeeRequest(models.Model):
     end_date = models.DateField()                      # nutraukimui = paskutinė darbo diena
     work_days = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal("0"))
     comment = models.CharField(max_length=500, blank=True, default="")
+    pay_with_salary = models.BooleanField(default=True)   # atostogos: „atostogines prašau išmokėti su darbo užmokesčiu“
     answer = models.TextField(blank=True, default="")   # atsakymas į „pay_info“ prašymą
     child = models.ForeignKey("EmployeeChild", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     attachment = models.FileField(upload_to="employee_requests/%Y/%m/", null=True, blank=True)
@@ -8081,6 +8084,7 @@ class PayrollPayment(models.Model):
         ("sodra", "Sodra"),
         ("deduction", "Išskaita"),
         ("trip_advance", "Komandiruotės avansas"),
+        ("vac_advance", "Atostoginiai prieš atostogas"),
     ]
     STATUS_CHOICES = [
         ("open", "Laukia"),
@@ -8093,6 +8097,8 @@ class PayrollPayment(models.Model):
     company = models.ForeignKey("CompanyProfile", on_delete=models.CASCADE, related_name="payroll_payments")
     run = models.ForeignKey("PayrollRun", null=True, blank=True, on_delete=models.CASCADE, related_name="payments")
     employee = models.ForeignKey("Employee", null=True, blank=True, on_delete=models.CASCADE, related_name="payroll_payments")
+    absence_event = models.ForeignKey("AbsenceEvent", null=True, blank=True, on_delete=models.SET_NULL,
+                                      related_name="advance_payments")   # atostoginiai prieš atostogas
     kind = models.CharField(max_length=12, choices=KIND_CHOICES)
     year = models.PositiveSmallIntegerField()
     month = models.PositiveSmallIntegerField()

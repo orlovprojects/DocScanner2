@@ -15,7 +15,7 @@ import { MONTHS, apiError, payrollApi } from "../../api/payroll";
 
 const CARD = { border: "1px solid #EAECF0", borderRadius: 2.5, bgcolor: "#FFFFFF" };
 const GROUPS = [
-  ["Darbuotojams", ["employee", "advance"], "Mokėjimo paskirtis"],
+  ["Darbuotojams", ["employee", "advance", "trip_advance", "vac_advance"], "Mokėjimo paskirtis"],
   ["Mokesčiai", ["gpm", "sodra"], "Įmokos kodas"],
   ["Išskaitos (antstoliai, alimentai)", ["deduction"], "Mokėjimo paskirtis"],
 ];
@@ -282,7 +282,7 @@ function PaymentRow({ it, selected, onToggle, open, onOpen, onMark, busy, allocA
           <Typography noWrap sx={{ fontSize: 14, fontWeight: 500, color: "#101828" }}>{it.recipient_name || it.kind_display}</Typography>
           <Typography noWrap sx={{ fontSize: 11.5, color: iban ? "#98A2B3" : "#B42318", fontFamily: iban ? "monospace" : undefined }}>
             {iban ? fmtIban(iban) : "Nenurodyta"}
-            {it.kind === "advance" ? " · avansas" : ""}
+            {it.kind === "advance" ? " · avansas" : it.kind === "vac_advance" ? " · atostoginiai" : it.kind === "trip_advance" ? " · komandiruotė" : ""}
           </Typography>
         </Box>
         <Box sx={{ minWidth: 0, pr: 1 }}>

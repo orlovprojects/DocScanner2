@@ -171,7 +171,7 @@ def _match_employee(txn, obligations):
     name = norm(txn.counterparty_name)
     best = None
     for o in obligations:
-        if o.kind not in ("employee", "advance", "deduction") or o.open_amount <= TOL:
+        if o.kind not in ("employee", "advance", "deduction", "trip_advance", "vac_advance") or o.open_amount <= TOL:
             continue
         score, reasons = ZERO, []
         if iban and o.recipient_iban and norm_iban(o.recipient_iban) == iban:

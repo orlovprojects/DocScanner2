@@ -125,7 +125,7 @@ export default function MenesioDUPage({ mode = "full", embedded = false } = {}) 
   const [timesheet, setTimesheet] = useState([]);
   const STEPS = mode === "payroll" ? ["Atlyginimai ir mokesčiai", "Išmokėjimai"]
     : mode === "timesheet" ? ["Darbo laikas"] : ["Darbo laikas", "Atlyginimai", "Patvirtinimas"];
-  const [step, setStep] = useState(0);
+  const [step, setStep] = useState(() => (mode === "payroll" && params.get("step") === "ismokejimai" ? 1 : 0));   // nuoroda iš apžvalgos
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
