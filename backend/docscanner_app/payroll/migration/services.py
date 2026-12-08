@@ -1963,14 +1963,21 @@ def confirm(m, user):
         p.save(update_fields=["employee"])
         emp_objs[code] = e
         hist = r.employees.get(code)
+        # išėjo jau po DU pradžios, o galutinis atsiskaitymas (2-SD) - ankstesnėje programoje: tie mėnesiai irgi
+        # į istoriją (išmokėta tą patį mėnesį) - DokSkene neskaičiuojami, bet patenka į GPM313 ir GPM312
+        tail_until = (hist.end.year, hist.end.month) if (hist and hist.end and hist.end >= s and not p.employed) else None
         for (y, mo), inc in sorted((hist.income if hist else {}).items()):
-            if (y, mo) >= (s.year, s.month) or (resume and (y, mo) not in gap):
+            tail = tail_until is not None and (s.year, s.month) <= (y, mo) <= tail_until
+            if ((y, mo) >= (s.year, s.month) and not tail) or (resume and (y, mo) not in gap):
                 continue
-            py, pm = paid_month(hist, y, mo)
+            py, pm = (y, mo) if tail else paid_month(hist, y, mo)
             if code in gpm_exact.get((py, pm), {}):
                 gpm = gpm_exact[(py, pm)][code]
             elif p.npd_mode == "none":
                 gpm = _q(inc * Decimal("0.20"))
+            elif tail and (py, pm) not in gpm_by_paid:     # GPM313 dar nėra - pagal NPD
+                P = _params(date(y, mo, 1))
+                gpm = _gpm_std(inc, P) if P is not None else _q(inc * Decimal("0.20"))
             else:
                 total = paid_total[(py, pm)]
                 gpm = _q(gpm_by_paid.get((py, pm), ZERO) * inc / total) if total else ZERO
@@ -1984,6 +1991,18 @@ def confirm(m, user):
         if p.vacation_balance is not None and p.employed:
             set_vacation_balance(e, s - timedelta(days=1), p.vacation_balance, "Perkelta iš ankstesnės programos")
         _transition_absence(m, p, e)
+
+    # paskutinio mėnesio DU dalis, išmokėta dar ankstesnėje programoje (avansai) - GPM313 neįtraukiama dar kartą
+    calc = ((m.summary or {}).get("unpaid_calc") or {}).get("people") or {}
+    paid_before = {}
+    for code, p in people.items():
+        x = calc.get(code)
+        if not x or code not in emp_objs:
+            continue
+        early = (Decimal(x["net"]) - p.unpaid_amount) if p.unpaid_amount is not None else Decimal(x.get("advance") or "0")
+        if early > 0:
+            paid_before[str(emp_objs[code].id)] = str(_q(early))
+    m.summary = dict(m.summary or {}, paid_before=paid_before)
 
     # neišmokėtos sumos -> įsipareigojimai (bankas susies automatiškai)
     unpaid_total, gpm_total, sodra_total = ZERO, ZERO, ZERO

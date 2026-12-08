@@ -173,6 +173,15 @@ def _manual_dates(employee, year, month):
                                              is_manual=True).values_list("date", flat=True))
 
 
+def _external_month(employee, year, month):
+    """
+    Šio darbuotojo mėnuo jau skaičiuotas ankstesnėje programoje (perėjimas: išėjo po DU pradžios, galutinis
+    atsiskaitymas ir 2-SD - ankstesnėje programoje) - DokSkene neskaičiuojamas ir nedeklaruojamas.
+    """
+    from docscanner_app.models import PayrollHistoryMonth
+    return PayrollHistoryMonth.objects.filter(employee=employee, year=year, month=month).exists()
+
+
 def _closed_results(employee):
     return PayrollEmployeeResult.objects.filter(employee=employee, run__status__in=CLOSED_STATUSES,
                                                 run__kind="regular")
@@ -925,6 +934,8 @@ def _recalculate_run(run):
         contracts__start_date__lte=last).distinct()
 
     for emp in employees:
+        if _external_month(emp, run.year, run.month):
+            continue                                  # galutinis atsiskaitymas - ankstesnėje programoje
         inp, contract = build_employee_input(run, emp, settings)
         if inp is None:
             continue
@@ -1173,6 +1184,8 @@ def timesheet_for(company, year, month, with_meta=False):
     codes = dict(ShiftType.objects.filter(company=company).values_list("id", "code"))
     employees = Employee.objects.filter(company=company, contracts__start_date__lte=last).distinct()
     for emp in employees:
+        if _external_month(emp, year, month):
+            continue                                  # mėnuo skaičiuotas ankstesnėje programoje
         contract = _active_contract(emp, first, last)
         if contract is None:
             continue
@@ -2831,17 +2844,22 @@ def gpm313_totals(company, year, month):
                     planned_names.append(em.name)
 
     # perkelta iš ankstesnės programos: DU, priskaičiuotas senoje programoje, bet išmokėtas šį mėnesį
-    from docscanner_app.models import PayrollHistoryMonth, PayrollPayment
+    from docscanner_app.models import PayrollHistoryMonth, PayrollMigration, PayrollPayment
+    mig = PayrollMigration.objects.filter(company=company, status="confirmed").first()
+    # perėjimas: paskutinio mėnesio DU dalis (avansai) išmokėta dar ankstesnėje programoje - jau jos GPM313
+    paid_before = ((mig.summary or {}).get("paid_before") or {}) if mig else {}
+    before_ym = (mig.du_start.year - (mig.du_start.month == 1), (mig.du_start.month - 2) % 12 + 1) if mig else None
     for h in PayrollHistoryMonth.objects.filter(company=company, paid_year=year, paid_month=month).select_related("employee"):
-        p = PayrollPayment.objects.filter(company=company, run__isnull=True, kind="employee", employee=h.employee,
-                                          year=h.year, month=h.month).first()
+        p = (PayrollPayment.objects.filter(company=company, run__isnull=True, kind="employee", employee=h.employee)
+             .filter(Q(year=h.year, month=h.month) | Q(purpose__endswith=f"{h.year}-{h.month:02d}")).first())
         day = st.salary_day or 10
         if p is not None:
             dates, planned = _payment_dates(p)
             day = dates[-1][0].day
             if planned:
                 planned_names.append(h.employee.full_name)
-        g5 += h.income
+        early = Decimal(str(paid_before.get(str(h.employee_id)) or "0")) if (h.year, h.month) == before_ym else Decimal("0")
+        g5 += max(h.income - early, Decimal("0"))
         if day <= 15:
             g6 += h.gpm
         else:
@@ -3488,6 +3506,8 @@ def declarations_overview(company, year, month):
                       "deadline": c.start_date if getattr(c, "is_company_head", False) else prev_work_day(c.start_date)})
     for c in (EmploymentContract.objects.filter(employee__company=company, termination_date__gte=first,
                                                 termination_date__lte=last).select_related("employee")):
+        if _external_month(c.employee, c.termination_date.year, c.termination_date.month):
+            continue                                  # 2-SD pateikė ankstesnė programa (perėjimas)
         items.append({"form": "2-SD", "authority": "Sodra",
                       "title": f"2-SD: {c.employee.full_name} (paskutinė diena {c.termination_date})",
                       "contract": c.id, "deadline": next_work_day(c.termination_date)})
