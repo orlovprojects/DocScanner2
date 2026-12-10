@@ -3,6 +3,7 @@ Perėjimo duomenų atkūrimas iš deklaracijų ir Sodros ataskaitų (be Django):
 darbuotojai, mėnesio pajamos (S50 arba SAM + 2-SD), datos (S31 / S29 / 1-SD / 2-SD), nebuvimai (S4 / S5 / 9-SD / 12-SD),
 išmokėjimo poslinkis ir GPM pagal GPM313.
 """
+import calendar
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -49,6 +50,7 @@ class EmpHistory:
     npd_none: bool = None
     _src: dict = field(default_factory=lambda: {"S50": {}, "SAM": {}, "2SD": {}})
     sd2_months: set = field(default_factory=set)     # mėnesiai su 2-SD (atleidimas - kompensacija už atostogas)
+    end_estimated: bool = False                      # pabaiga pagal S50 2-SD mėnesį (S31 neįkelta)
 
 
 @dataclass
@@ -155,7 +157,8 @@ def build(parsed_list):
             r.s29_date = p.period[1]
             r.s29_codes = {row["person"].code for row in p.rows}
         file_s50 = set()
-        for row in p.rows:
+        rows = sorted(p.rows, key=lambda x: x.get("start") or date.min) if p.form == "S31" else p.rows
+        for row in rows:                                # S31 - laikotarpiai iš eilės, paskutinis lemia pabaigą
             e = _emp(r, row["person"])
             f = p.form
             if f == "S50":
@@ -178,10 +181,12 @@ def build(parsed_list):
                     e.lpk4, e.contract_reason = row["lpk4"] or e.lpk4, row["reason"] or e.contract_reason
                 if f == "S29":
                     e.lpk4 = e.lpk4 or row.get("lpk4", "")
-                if f == "S31" and row.get("end"):
+                if f == "S31" and row.get("end") and not (e.start and e.start > row["end"]):
                     e.end = row["end"]
+                elif not row.get("end") and row.get("start") and e.end and row["start"] > e.end:
+                    e.end = None                        # vėl dirba: priimtas iš naujo / pakeista sutarties rūšis
             elif f in ("2-SD", "S3"):
-                if row.get("end"):
+                if row.get("end") and not (e.start and e.start > row["end"]):   # ne senesnės sutarties pabaiga
                     e.end = row["end"]
                     e.sd2_months.add((row["end"].year, row["end"].month))
                 if f == "2-SD" and row.get("end"):
@@ -218,6 +223,12 @@ def build(parsed_list):
                 e.income[ym] = e._src["S50"][ym]
             else:
                 e.income[ym] = e._src["SAM"].get(ym, ZERO) + e._src["2SD"].get(ym, ZERO)
+        # S31 neįkelta: S50 rodo 2-SD (atleistas), vėliau pajamų nėra ir nėra S29 - laikome išėjusiu tą mėnesį
+        if not e.end and e.sd2_months and not (r.s29_codes and e.code in r.s29_codes):
+            y2, m2 = max(e.sd2_months)
+            if not any(v > 0 for ym, v in e.income.items() if ym > (y2, m2)):
+                e.end = date(y2, m2, calendar.monthrange(y2, m2)[1])
+                e.end_estimated = True
         # pensijų kaupimas / terminuota sutartis - pagal naujausio mėnesio tarifą (kaupimą galima nutraukti)
         for rate in ([e.rates[max(e.rates)]] if e.rates else []):
             rest = rate - EMPLOYEE_RATE - EMPLOYER_STD
@@ -238,6 +249,22 @@ def build(parsed_list):
 
     def end_ym(e):
         return (e.end.year, e.end.month) if e.end else None
+
+    def paid_by(ym, lag):
+        """Kaip paid_in, bet pagal darbuotojus: {kodas: suma} - kam priklausė išmokėti mėnesį ym."""
+        out = {}
+        for c, e in r.employees.items():
+            if lag == 0:
+                v = e.income.get(ym, ZERO)
+            else:
+                src, v = _prev(*ym), ZERO
+                if src not in r.paid_same_month and not (r.final_same_month and end_ym(e) == src):
+                    v += e.income.get(src, ZERO)
+                if ym in r.paid_same_month or (r.final_same_month and end_ym(e) == ym):
+                    v += e.income.get(ym, ZERO)
+            if v:
+                out[c] = v
+        return out
 
     def paid_in(ym, lag, final_same=None):
         """Kiek DU išmokėta mėnesį ym: lag 1 - praeito mėn. DU; atleistiems galutinis atsiskaitymas paprastai -
@@ -303,7 +330,8 @@ def build(parsed_list):
         # o kitą mėnesį jos trūksta (-X) - tai ne klaida, sumos sutampa
         for row in rows:                                # likučiui perėjimo dienai - neapdoroti skirtumai
             r.month_diffs.append({"ym": row["ym"], "g5": row["g"]["G5"], "inc": row["inc"], "diff": row["diff"],
-                                  "known": row["src"] in r.income_months, "sick": False})
+                                  "known": row["src"] in r.income_months, "sick": False,
+                                  "per": paid_by(row["ym"], r.lag)})
         for a, b in zip(rows, rows[1:]):
             if guessed:                                 # sumos ir taip nesutampa - porų neieškome
                 break

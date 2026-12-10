@@ -2847,7 +2847,10 @@ def gpm313_totals(company, year, month):
     from docscanner_app.models import PayrollHistoryMonth, PayrollMigration, PayrollPayment
     mig = PayrollMigration.objects.filter(company=company, status="confirmed").first()
     # perėjimas: paskutinio mėnesio DU dalis (avansai) išmokėta dar ankstesnėje programoje - jau jos GPM313
-    paid_before = ((mig.summary or {}).get("paid_before") or {}) if mig else {}
+    paid_last = ((mig.summary or {}).get("unpaid_calc") or {}).get("paid_last") if mig else None
+    if paid_last == f"{year}-{month:02d}":
+        warnings.append(f"GPM313 už {paid_last} jau pateikė ankstesnė programa – teikite tik patikslintą, "
+                        "jei DokSkene šį mėnesį išmokėjote dar ką nors")
     before_ym = (mig.du_start.year - (mig.du_start.month == 1), (mig.du_start.month - 2) % 12 + 1) if mig else None
     for h in PayrollHistoryMonth.objects.filter(company=company, paid_year=year, paid_month=month).select_related("employee"):
         p = (PayrollPayment.objects.filter(company=company, run__isnull=True, kind="employee", employee=h.employee)

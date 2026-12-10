@@ -45,7 +45,7 @@ export default function PerejimasPage() {
   const single = visible.length === 1;
 
   return (
-    <Box sx={{ p: isMobile ? 2 : 4, maxWidth: 1100, mx: "auto" }}>
+    <Box sx={{ p: isMobile ? 2 : 3, maxWidth: tab === "du" ? 1920 : 1100, mx: "auto" }}>
       <Helmet><title>Perėjimas iš kitos programos - DokSkenas</title></Helmet>
       <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 0.5 }}>
         <IconButton size="small" onClick={() => navigate(SHOW_ACCOUNTING ? "/apskaitos-centras" : "/darbo-uzmokestis")}><ArrowBackIcon fontSize="small" /></IconButton>

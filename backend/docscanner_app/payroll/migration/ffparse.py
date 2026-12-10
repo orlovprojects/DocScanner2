@@ -65,6 +65,7 @@ class Parsed:
     header: dict = field(default_factory=dict)
     file_name: str = ""
     period: tuple = (None, None)                   # Sodros ataskaitoms - laikotarpis
+    company_code: str = ""                         # įmonės kodas iš failo (jei yra)
 
 
 def _pages(xml):
@@ -191,8 +192,29 @@ def _parse_empty_report(xml, file_name):
     return p
 
 
+_COMPANY_RE = (re.compile(r"<ImonesKodas>\s*(\d{7,9})\s*<"), re.compile(r'Institucija kodas="(\d{7,9})"'),
+               re.compile(r'<Field Name="(?:B_MM_ID|JuridicalPersonCode|InsurerCompanyCode|CompanyCode)"[^>]*>\s*(\d{7,9})\s*<'))
+
+
+def company_code(content):
+    """Įmonės kodas iš Sodros / VMI failo arba ""."""
+    xml = content.decode("utf-8", errors="ignore") if isinstance(content, bytes) else (content or "")
+    for rx in _COMPANY_RE:
+        m = rx.search(xml)
+        if m:
+            return m.group(1)
+    return ""
+
+
 def parse(content, file_name=""):
     """bytes|str -> Parsed | None (nepalaikoma forma)"""
+    p = _parse(content, file_name)
+    if p is not None:
+        p.company_code = company_code(content)
+    return p
+
+
+def _parse(content, file_name=""):
     xml = content.decode("utf-8", errors="ignore") if isinstance(content, bytes) else content
     if "<Ataskaita " in xml[:3000]:
         return _parse_report(xml, file_name)

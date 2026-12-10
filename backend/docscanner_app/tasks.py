@@ -6276,3 +6276,16 @@ def cleanup_vat_check_cache():
 from .payroll.roster.tasks import auto_draft_rosters, generate_roster_task  # noqa: E402,F401
 from .payroll.declarations.tasks import poll_submitted_declarations, remind_due_declarations  # noqa: E402,F401
 from .payroll.form_versions import check_sodra_form_versions  # noqa: E402,F401
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# DU perejimas tasks - obrabotka failov
+# ═══════════════════════════════════════════════════════════════════════════════
+@shared_task(soft_time_limit=900)
+def analyze_migration_task(migration_id):
+    from docscanner_app.payroll.migration.services import run_analyze_job
+    run_analyze_job(migration_id)
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# END - DU perejimas tasks - obrabotka failov
+# ═══════════════════════════════════════════════════════════════════════════════

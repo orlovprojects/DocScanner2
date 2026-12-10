@@ -14,6 +14,7 @@ import KeyboardArrowDownIcon from "@mui/icons-material/KeyboardArrowDown";
 import dayjs from "dayjs";
 import { api } from "../../api/endpoints";
 import { startViewAs, useAdminWhoami } from "../../admin/viewAs";
+import AdminMigrationsTab from "./AdminMigrationsTab";
 
 const BASE = "/admin/du";
 const fmt = (d) => (d ? dayjs(d).format("YYYY-MM-DD HH:mm") : "–");
@@ -474,10 +475,12 @@ export default function AdminDuPage() {
         <Tab value="companies" label="Įmonės" sx={{ textTransform: "none", fontWeight: 700 }} />
         <Tab value="errors" label="Klaidos" sx={{ textTransform: "none", fontWeight: 700 }} />
         <Tab value="uploads" label="Įkelti failai" sx={{ textTransform: "none", fontWeight: 700 }} />
+        <Tab value="migrations" label="Perėjimai" sx={{ textTransform: "none", fontWeight: 700 }} />
       </Tabs>
       {tab === "companies" && <CompaniesTab onErrors={go("errors")} onUploads={go("uploads")} />}
       {tab === "errors" && <ErrorsTab companies={companies} company={company} setCompany={setCompany} />}
       {tab === "uploads" && <UploadsTab companies={companies} company={company} setCompany={setCompany} />}
+      {tab === "migrations" && <AdminMigrationsTab />}
       <ViewAsDialog open={viewAs} onClose={() => setViewAs(false)} />
     </Box>
   );

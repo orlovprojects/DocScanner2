@@ -1629,17 +1629,25 @@ def _summed_default(m):
     return {"months": st.summed_period_months or 3, "start": f"{py}-{pm:02d}-01"}
 
 
-def _migration_payload(m):
+def _migration_payload(m, only=None):
+    """only=[id] - tik pakeisti darbuotojai (partial: true) - greitas atsakymas redaguojant vieną darbuotoją."""
     from .lpk import all_clusters, all_professions
-    from .migration.services import _dok_months as ms_dok_months, analyze as ms_analyze, vdu_state
+    from .migration.services import _dok_months as ms_dok_months, analyze_async as ms_analyze_async, vdu_state
     from .migration.services import ANALYZE_VERSION
     if m.status != "confirmed" and (m.summary or {}).get("analyze_v") != ANALYZE_VERSION and m.files.exists():
-        try:                                              # senesnė analizė - perskaičiuojam vieną kartą (rankiniai pakeitimai lieka)                                           # senesnė analizė be VDU duomenų - perskaičiuojam vieną kartą
-            ms_analyze(m)
+        try:                                              # senesnė analizė - perskaičiuojam fone (vykdoma - antros nepaleidžia)
+            ms_analyze_async(m)
         except Exception:                                 # noqa: BLE001 - puslapis turi atsidaryti
-            logger.warning("Perėjimo analizė (VDU duomenims) nepavyko: migration=%s", m.id, exc_info=True)
+            logger.warning("Perėjimo analizė nepaleista: migration=%s", m.id, exc_info=True)
+    profs = all_professions()                             # indeksai vieną kartą (ne kiekvienam darbuotojui)
+    prof_name = {x["code"]: x["name"] for x in profs}
+    group_name = {x["group_code"]: x["group_name"] for x in profs}
+    by_group = {}
+    for x in profs:
+        by_group.setdefault(x["code"][:4], []).append({"code": x["code"], "name": x["name"]})
+    clusters = all_clusters()
     people = []
-    for p in m.people.all():
+    for p in (m.people.all() if only is None else m.people.filter(id__in=only)):
         people.append({
             "vdu_auto": vdu_state(m, p),
             "id": p.id, "person_code": p.person_code, "first_name": p.first_name, "last_name": p.last_name,
@@ -1673,17 +1681,16 @@ def _migration_payload(m):
             "gender": getattr(p, "gender", ""),
             "summed_mid_period": bool(getattr(p, "work_time_mode", "01") == "02" and
                                       str(getattr(p, "summed_period_start", None) or _summed_default(m)["start"]) < m.du_start.isoformat()),
-            "lpk_name": next((x["name"] for x in all_professions() if p.lpk_code and x["code"] == p.lpk_code), ""),
+            "lpk_name": prof_name.get(p.lpk_code, "") if p.lpk_code else "",
             "is_new": bool(m.status == "sdup_ready" and not p.employee_id and p.include and p.employed),
             "s29_missing": p.id in ((m.summary or {}).get("s29_missing") or []),
             "annual_leave_days": p.annual_leave_days, "work_regime": p.work_regime, "single_parent": p.single_parent,
             "iban": p.iban, "email": p.email, "phone": p.phone, "source": p.source,
             "dismissed_before": not p.employed,
-            "lpk_options": [{"code": x["code"], "name": x["name"]} for x in all_professions()
-                            if p.lpk4 and x["code"].startswith(p.lpk4)][:40],
-            "lpk_group": next((x["group_name"] for x in all_professions() if p.lpk4 and x["group_code"] == p.lpk4), ""),
+            "lpk_options": by_group.get(p.lpk4, [])[:40] if p.lpk4 else [],
+            "lpk_group": group_name.get(p.lpk4, "") if p.lpk4 else "",
             "lpk_needs_choice": bool(p.lpk4 and not p.lpk_code
-                                     and not all_clusters().get(p.lpk4, {}).get("homogeneous", True)),
+                                     and not clusters.get(p.lpk4, {}).get("homogeneous", True)),
         })
     from docscanner_app.models import PayrollDeclaration
     from .migration.services import sodra_entries
@@ -1716,7 +1723,7 @@ def _migration_payload(m):
             "sdup_months": sdup_months, "das": das,
             "sodra_entries": sodra_entries(m) if m.status == "sdup_ready" else [],
             "sodra_entries_all": sodra_entries(m, only_new=False) if m.status == "sdup_ready" else [],
-            "summary": m.summary or {}, "people": people,
+            "summary": m.summary or {}, "people": people, "partial": only is not None,
             "other_payments": list(m.other_payments.values("id", "person_code", "name", "year", "income_code",
                                                           "amount", "rate", "gpm"))}
 
@@ -1741,7 +1748,7 @@ class PayrollMigrationView(PayrollCompanyMixin, APIView):
         from .migration import services as ms
         m = ms.get_or_create(self.get_company(), request.user)
         if not m.summary and m.files.exists():
-            ms.analyze(m)
+            ms.analyze_async(m)
         return Response(_migration_payload(m))
 
     def post(self, request):
@@ -1782,14 +1789,14 @@ class PayrollMigrationView(PayrollCompanyMixin, APIView):
                     dup = r == "Toks failas jau įkeltas"
                     archive_upload(m.company, request.user, "migration", n, content,
                                    ok=not r or dup, error="" if dup else r)
-                ms.analyze(m)
+                ms.analyze_async(m)                     # fone - didelės ataskaitos neužlaiko užklausos
                 return Response(dict(_migration_payload(m), uploaded=ok,
                                      skipped=[{"name": n, "reason": r} for n, r in skipped]))
             a = request.data.get("action")
             if a == "start":
                 ms.set_start(m, _date.fromisoformat(request.data["du_start"]), request.data.get("gap_mode"))
             elif a == "analyze":
-                ms.analyze(m)
+                ms.analyze_async(m)
             elif a == "add_person":
                 ms.add_person(m, request.data.get("data") or {})
             elif a == "reset":
@@ -1797,14 +1804,17 @@ class PayrollMigrationView(PayrollCompanyMixin, APIView):
             elif a == "remove_person":
                 ms.remove_person(m, int(request.data["id"]))
             elif a == "person":
-                ms.update_person(m, int(request.data["id"]), request.data.get("data") or {})
+                pid = int(request.data["id"])
+                ms.update_person(m, pid, request.data.get("data") or {})
+                m.refresh_from_db()
+                return Response(_migration_payload(m, only=[pid]))   # tik šis darbuotojas - greičiau
             elif a == "unpaid_set":
                 ms.set_unpaid(m, request.data.get("items") or {})
             elif a == "unpaid_reset":
                 ms.reset_unpaid(m)
             elif a == "remove_file":
                 ms.remove_file(m, int(request.data["id"]))
-                ms.analyze(m)
+                ms.analyze_async(m)
             elif a == "other_add":
                 d = request.data.get("data") or {}
                 PayrollMigrationOtherPayment.objects.create(
