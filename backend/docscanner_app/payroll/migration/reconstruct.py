@@ -62,6 +62,8 @@ class Reconstruction:
     checks: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
     files: list = field(default_factory=list)
+    income_pending: list = field(default_factory=list)
+    s15_loaded: bool = False                            # S15 įkelta (gali būti ir tuščia)   # S50 laikotarpyje, bet Sodroje dar nėra duomenų
     income_months: set = field(default_factory=set)  # mėnesiai, kurių pajamos įkeltos (S50 laikotarpis arba SAM)
     s50_periods: list = field(default_factory=list)
     s29_date: object = None                          # naujausio S29 data
@@ -132,6 +134,7 @@ def build(parsed_list):
     parsed_list = sorted([p for p in parsed_list if p is not None],
                          key=lambda p: (p.form == "S50", p.period[1] or date.min) if p.form == "S50" else (False, date.min))
     s50_seen = set()
+    s50_data, s50_tail = set(), []   # S50: mėnesiai su duomenimis; (laikotarpio pabaiga, paskutinis mėnuo su duomenimis)
     for p in parsed_list:
         if p is None:
             continue
@@ -140,6 +143,7 @@ def build(parsed_list):
             sam_by_month[(p.year, p.month)].append(p)
             continue
         if p.form == "S15":
+            r.s15_loaded = True
             r.s15 += [row for row in p.rows if not row.get("annulled")]
             continue
         if p.form == "GPM313":
@@ -151,6 +155,9 @@ def build(parsed_list):
         if p.form == "S50" and p.period[0] and p.period[1]:
             r.s50_periods.append(p.period)
             r.income_months |= set(_month_iter(p.period[0], p.period[1]))
+            data = {(row["year"], row["month"]) for row in p.rows if row.get("year") and row.get("month")}
+            s50_data |= data
+            s50_tail.append((p.period[1], max(data) if data else None))
         if (p.header or {}).get("DraudejoKodas"):
             r.insurer_code = re.sub(r"\D", "", p.header["DraudejoKodas"])
         if p.form == "S29" and p.period[1] and (r.s29_date is None or p.period[1] >= r.s29_date):
@@ -240,6 +247,28 @@ def build(parsed_list):
         if not e.contract_reason:
             e.contract_reason = "02" if e.fixed_term else "01"
 
+    # S50 laikotarpis ilgesnis nei duomenys: paskutinių mėnesių Sodroje dar nėra (mėnesio ataskaita dar nepateikta) -
+    # tie mėnesiai laikomi neįkeltais, jei tada kas nors dirbo (kitaip neišmokėta ir VDU būtų skaičiuojami be jų)
+    for end, last in s50_tail:
+        if not last:
+            continue
+        y, mo = last
+        nxt = (y + (mo == 12), mo % 12 + 1)
+        for ym in _month_iter(date(*nxt, 1), end):
+            if ym in s50_data or ym in sam_by_month:
+                continue
+            m0 = date(ym[0], ym[1], 1)
+            m1 = date(ym[0], ym[1], calendar.monthrange(*ym)[1])
+            if any(e.start and e.start <= m1 and (not e.end or e.end >= m0) for e in r.employees.values()):
+                r.income_months.discard(ym)
+                if ym not in r.income_pending:
+                    r.income_pending.append(ym)
+    past = [ym for ym in sorted(r.income_pending) if ym < (date.today().year, date.today().month)]
+    if past:
+        r.warnings.append(f"S50 neturi {', '.join(f'{y}-{m:02d}' for y, m in past)} duomenų – tikriausiai mėnesio ataskaita "
+                          "Sodrai dar nepateikta. Įkelkite S50 po jos pateikimo (arba SAM už tą mėnesį), kitaip neišmokėta "
+                          "suma ir VDU bus netikslūs")
+
     # GPM313
     for ym, items in sorted(g313_by_month.items()):
         vals = {tuple(x.rows[0][k] for k in ("G5", "G6", "G7")) for x in items}
@@ -321,7 +350,7 @@ def build(parsed_list):
 
     if r.lag is not None:
         none_months = all_months = 0
-        rows = []
+        rows, sick_warn = [], []
         for ym, g in sorted(r.gpm313.items()):
             src = ym if r.lag == 0 else _prev(*ym)
             inc = paid_in(ym, r.lag)
@@ -355,9 +384,7 @@ def build(parsed_list):
                     if md["ym"] == ym:
                         md["sick"] = True
                 # išmokėta daugiau nei Sodros pajamose - dažniausiai darbdavio apmokėtos 2 ligos dienos (be Sodros įmokų)
-                r.warnings.append(f"GPM313 {ym[0]}-{ym[1]:02d}: išmokėta {diff} € daugiau nei Sodros pajamose už "
-                                  f"{src[0]}-{src[1]:02d} – tikėtina darbdavio apmokėtos ligos dienos (Sodros įmokomis "
-                                  f"neapmokestinamos). Įkelkite S15, kad tiksliau apskaičiuotume VDU")
+                sick_warn.append(f"{src[0]}-{src[1]:02d} (+{diff} €)")
             elif known and inc > 0 and not g["G5"]:
                 r.warnings.append(f"GPM313 {ym[0]}-{ym[1]:02d}: DU išmokų nedeklaruota, nors Sodroje už "
                                   f"{src[0]}-{src[1]:02d} yra {inc} € pajamų – patikrinkite, ar tas DU išmokėtas tą patį "
@@ -366,6 +393,13 @@ def build(parsed_list):
                 all_months += 1
                 if abs(gpm - (inc * Decimal("0.20")).quantize(Decimal("0.01"))) <= TOL:
                     none_months += 1
+        if sick_warn:                                   # vienas įspėjimas visiems mėnesiams
+            r.warnings.append(
+                f"GPM313 išmokėta daugiau nei Sodros pajamose už {', '.join(sick_warn)} – tikėtina darbdavio apmokėtos "
+                "ligos dienos (Sodros įmokomis neapmokestinamos). "
+                + ("Įkelta S15 neturi ligos pažymų – tikriausiai pasirinktas per trumpas laikotarpis: suformuokite S15 nuo "
+                   "metų pradžios ir įkelkite iš naujo, kad VDU būtų tikslus" if r.s15_loaded and not r.s15
+                   else "Įkelkite S15, kad tiksliau apskaičiuotume VDU"))
         if all_months and none_months == all_months:
             for e in r.employees.values():
                 if any(v > 0 for v in e.income.values()):

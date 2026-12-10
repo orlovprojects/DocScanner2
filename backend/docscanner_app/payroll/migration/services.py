@@ -744,7 +744,7 @@ def _safe(fn, default):
         return default
 
 
-ANALYZE_VERSION = 13                                   # pakeitus analizę - neužbaigti perėjimai perskaičiuojami (views)
+ANALYZE_VERSION = 14                                   # pakeitus analizę - neužbaigti perėjimai perskaičiuojami (views)
 
 
 def _net_full(inc, pension, npd_none, on):
@@ -875,6 +875,11 @@ def _unpaid_calc(r, m, s, npd_status):
         if (y, mo) not in have:
             missing.append(f"{y}-{mo:02d}")
         y, mo = _month_add(y, mo, 1)
+    # DU mokamas kitą mėnesį, o paskutinio mėnesio Sodros pajamų dar nėra (mėnesio ataskaita nepateikta) -
+    # neišmokėtos sumos nežinome: vartotojas įveda ranka
+    if r.lag == 1 and not d_start and (last_y, last_m) not in r.income_months:
+        out["last_missing"] = f"{last_y}-{last_m:02d}"
+        missing.append(out["last_missing"])
     out["missing"] = missing
     if missing:
         ahead = ZERO
@@ -964,6 +969,19 @@ def _advance_from_settings(m, calc):
 def _settled(p, s):
     """Nebedirba, bet išėjo po DU pradžios - galutinai atsiskaitė ankstesnė programa (neišmokėtos nėra)."""
     return not p.employed and p.end_date is not None and p.end_date >= s
+
+
+def _estimate_x(p, s):
+    """Paskutinio mėn. Sodros pajamų dar nėra - DU į rankas apytiksliai pagal mėnesinę algą (vartotojas tikrina)."""
+    base = p.base_amount or ZERO
+    if (p.pay_form or "monthly") != "monthly" or base <= 0:
+        return None
+    ly, lm = _month_add(s.year, s.month, -1)
+    if p.start_date and p.start_date > date(ly, lm, 1):
+        return None                                   # pradėjo dirbti paskutinį mėnesį - dalies mėnesio nežinome
+    net = _net_full(base, bool(p.pension), p.npd_mode == "none", date(ly, lm, 1))
+    return {"income": str(base), "net": str(net), "advance": "0", "arrears": "0", "unpaid": str(net), "prepaid": "0",
+            "advance_src": "", "owed_months": [], "estimated": True}
 
 
 def _unpaid_of(p, x, edited=None):
@@ -1207,6 +1225,11 @@ def analyze(m):
         for k, v in auto.items():
             if k not in (p.edited or []):
                 setattr(p, k, v)
+        if not x and unpaid_calc.get("last_missing") and p.include and p.employed and not _settled(p, s) \
+                and not (p.end_date and p.end_date < s):
+            x = _estimate_x(p, s)                        # paskutinio mėn. Sodroje dar nėra - pagal algą
+            if x:
+                unpaid_calc["people"][code] = x
         if x and "unpaid_amount" not in (p.edited or []):
             p.unpaid_amount = ZERO if _settled(p, s) else _unpaid_of(p, x)   # avansas įvestas ranka - neišmokėta pagal jį
         p.save()
@@ -1540,6 +1563,19 @@ def update_person(m, pid, data):
         if prof:
             p.position_name = short_title(prof["name"])
             p.lpk4 = data["lpk_code"][:4]
+    calc = (m.summary or {}).get("unpaid_calc") or {}
+    if calc.get("last_missing") and {"base_amount", "pay_form", "npd_mode", "pension", "employed"} & set(data):
+        x = (calc.get("people") or {}).get(p.person_code)
+        if not x or x.get("estimated"):                 # apytikslė neišmokėta - pagal naują algą
+            nx = _estimate_x(p, m.du_start) if p.employed else None
+            calc.setdefault("people", {})
+            if nx:
+                calc["people"][p.person_code] = nx
+            else:
+                calc["people"].pop(p.person_code, None)
+            m.save(update_fields=["summary", "updated_at"])
+            if "unpaid_amount" not in edited:
+                p.unpaid_amount = _unpaid_of(p, nx, edited) if nx else None
     if {"advance_amount", "pay_once_a_month", "employed"} & set(data) and "unpaid_amount" not in edited:
         x = (((m.summary or {}).get("unpaid_calc") or {}).get("people") or {}).get(p.person_code)
         if x:                                       # pakeistas avansas / išėjo -> neišmokėta perėjimo dienai

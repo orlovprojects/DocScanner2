@@ -865,16 +865,23 @@ function UnpaidBanner({ data, onOpen }) {
   return (
     <Box sx={{ mb: 1.5, p: 1.75, borderRadius: 2.5, border: "1px solid #D1E0FF", bgcolor: "#F5F8FF" }}>
       <Typography sx={{ fontSize: 13.5, fontWeight: 700, color: "#1849A9" }}>
-        {c.paid_last ? "Paskutinio mėnesio DU jau išmokėjo ankstesnė programa" : "GPM313 ir Sodros sumos nesutampa"}</Typography>
+        {c.paid_last ? "Paskutinio mėnesio DU jau išmokėjo ankstesnė programa"
+          : c.last_missing ? `${c.last_missing} DU Sodroje dar nėra – neišmokėta apskaičiuota apytiksliai`
+            : "GPM313 ir Sodros sumos nesutampa"}</Typography>
+      {c.last_missing && <Typography sx={{ fontSize: 12.5, color: "#344054", mt: 0.5, lineHeight: 1.55 }}>
+        Įkeltoje S50 nėra {c.last_missing} pajamų – mėnesio ataskaita Sodrai teikiama iki kito mėnesio 15 d.
+        {" "}Neišmokėtą sumą perėjimo dienai apskaičiavome <b>pagal algą</b> (kaip už pilną mėnesį).
+        {" "}Jei kas nors sirgo, atostogavo, gavo priedų ar avansą – pataisykite pagal ankstesnės programos žiniaraštį.
+        {" "}Tiksliausia: palaukite ataskaitos pateikimo ir įkelkite naują S50.</Typography>}
       {c.paid_last && <Typography sx={{ fontSize: 12.5, color: "#344054", mt: 0.5, lineHeight: 1.55 }}>
         Įkeltas GPM313 už <b>{c.paid_last}</b> – jame jau išmokėtas {dayjs(data.du_start).subtract(1, "month").format("YYYY-MM")} DU,
         todėl antrą kartą jo nemokėsime. Neišmokėta lieka tik tai, ko pagal sumas trūksta.
         {" "}Šio mėnesio GPM313 DokSkene teikti nereikia – jį pateikė ankstesnė programa.</Typography>}
-      {(!c.paid_last || ahead < -0.02) && <Typography sx={{ fontSize: 12.5, color: "#344054", mt: 0.5, lineHeight: 1.55 }}>
+      {((!c.paid_last && !c.last_missing) || ahead < -0.02) && <Typography sx={{ fontSize: 12.5, color: "#344054", mt: 0.5, lineHeight: 1.55 }}>
         Išmokėta pagal GPM313 skiriasi nuo priskaičiuoto pagal Sodrą – dažniausiai dėl avansų.{" "}
         {ahead > 0 ? <>Jau išmokėta <b>{money(ahead)}</b> daugiau – tikėtina, avansai ar atostoginiai už paskutinį mėnesį. </>
           : ahead < 0 ? <>Išmokėta <b>{money(-ahead)}</b> mažiau – tikėtina, dalis DU dar neišmokėta. </> : null}
-        {c.missing?.length > 0 && <><b>Trūksta GPM313 arba S50 už {c.missing.join(", ")}</b> – avansų neįvertinome, įkelkite trūkstamus arba įrašykite avansus ranka. </>}
+        {c.missing?.filter((x) => x !== c.last_missing).length > 0 && <><b>Trūksta GPM313 arba S50 už {c.missing.filter((x) => x !== c.last_missing).join(", ")}</b> – avansų neįvertinome, įkelkite trūkstamus arba įrašykite avansus ranka. </>}
         Neišmokėtą sumą perėjimo dienai (<b>{money(data.people.filter((p) => p.include).reduce((a, p) => a + Number(p.unpaid_amount || 0), 0))}</b> į rankas) paskirstėme darbuotojams – patikrinkite pagal ankstesnės programos žiniaraštį.
       </Typography>}
       <Box sx={{ display: "flex", gap: 1, mt: 1, alignItems: "center", flexWrap: "wrap" }}>
@@ -895,7 +902,8 @@ const UnpaidRow = memo(function UnpaidRow({ p, x, r, hasArr, locked, onAdvance, 
   return (
     <TableRow>
       <TableCell>{p.first_name} {p.last_name}{!p.employed && <Typography component="span" sx={{ fontSize: 11.5, color: "text.secondary" }}> · išėjo</Typography>}</TableCell>
-      <TableCell align="right">{x ? money(x.income) : "–"}</TableCell>
+      <TableCell align="right">{x ? money(x.income) : "–"}{x?.estimated && <Tooltip title="Apytiksliai pagal algą – Sodroje šio mėnesio pajamų dar nėra">
+        <Typography component="span" sx={{ fontSize: 11.5, color: "warning.dark", cursor: "help" }}> ~</Typography></Tooltip>}</TableCell>
       <TableCell align="right" sx={{ color: "text.secondary" }}>{noNet ? "–" : money(r.net)}</TableCell>
       {hasArr && <TableCell align="right" sx={{ color: r.arr ? "#B54708" : "text.secondary" }}>{r.arr ? `+${money(r.arr)}` : "–"}</TableCell>}
       <TableCell align="right">

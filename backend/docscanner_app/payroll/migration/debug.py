@@ -73,8 +73,17 @@ def checks(m, summary=None, people=None):
 
     # neišmokėta
     u = s.get("unpaid_calc") or {}
-    if u.get("missing"):
-        add("error", "unpaid_missing", f"Neišmokėta neįvertinta - trūksta mėnesių: {_names(u['missing'], 12)}")
+    if u.get("last_missing"):
+        add("warn", "last_missing", f"S50 neturi {u['last_missing']} pajamų - neišmokėta apskaičiuota apytiksliai pagal algą")
+    rest = [x for x in u.get("missing") or [] if x != u.get("last_missing")]
+    if rest:
+        add("error", "unpaid_missing", f"Neišmokėta neįvertinta - trūksta mėnesių: {_names(rest, 12)}")
+    if s.get("lag") == 1:
+        none = [_name(p) for p in active if p.unpaid_amount is None and not (p.start_date and m.du_start and p.start_date >= m.du_start)]
+        if none:
+            add("error" if not draft else "warn", "unpaid_none",
+                f"DU mokamas kitą mėnesį, bet neišmokėta suma neįvesta: {_names(none)}"
+                + (" - paskutinio mėnesio DU išmokėjimas DokSkene neapskaitytas" if not draft else ""))
     if u.get("guessed") or s.get("lag_guessed"):
         add("warn", "lag_guessed", "Išmokėjimo mėnuo (tas pats / kitas) atspėtas - patikrinkite neišmokėtas sumas")
     if s.get("lag") is None and m.files.exists():
