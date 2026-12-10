@@ -1767,6 +1767,8 @@ def process_uploaded_file_task(self, user_id, doc_id, scan_type, split_depth=0, 
                             "[TASK] Enhanced OCR failed: %s — using GCV text",
                             enhanced_err,
                         )
+                except SoftTimeLimitExceeded:
+                    raise
                 except Exception as e:
                     _log_t("OCR (Enhanced Gemini, failed)", t_m)
                     logger.warning("[TASK] Enhanced OCR exception: %s", e)

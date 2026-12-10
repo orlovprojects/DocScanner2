@@ -28,6 +28,7 @@ except Exception:
 
 from sklearn.cluster import DBSCAN
 from google.api_core.exceptions import ResourceExhausted, GoogleAPIError
+from celery.exceptions import SoftTimeLimitExceeded
 from ..celery_signals import _send_telegram
 import logging
 logger = logging.getLogger("docscanner_app")
@@ -802,6 +803,8 @@ def get_ocr_text(
                 logger.warning(f"[OCR] Failed to send Telegram alert: {tg_err}")
         return None, None, None, err_msg
     
+    except SoftTimeLimitExceeded:
+        raise
     except Exception as e:
         if logger:
             logger.error(f"[OCR] Vision API exception for {filename}: {e}")
