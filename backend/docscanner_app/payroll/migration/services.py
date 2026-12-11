@@ -1069,10 +1069,15 @@ def _estimate_x(p, s, recent=None):
     """
     base = p.base_amount or ZERO
     if (p.pay_form or "monthly") != "monthly" or base <= 0:
-        return None
-    full = sorted(Decimal(str(v)) for v in (recent or []) if Decimal(str(v)) >= base * Decimal("0.9"))
-    if full:
-        base = full[len(full) // 2]
+        # valandinis / be algos - paskutinių mėnesių pajamų mediana (be jos neišmokėta liktų 0, o DU kitą mėn. mokamas)
+        rec = sorted(Decimal(str(v)) for v in (recent or []) if Decimal(str(v)) > 0)
+        if not rec:
+            return None
+        base = rec[len(rec) // 2]
+    else:
+        full = sorted(Decimal(str(v)) for v in (recent or []) if Decimal(str(v)) >= base * Decimal("0.9"))
+        if full:
+            base = full[len(full) // 2]
     ly, lm = _month_add(s.year, s.month, -1)
     m0 = date(ly, lm, 1)
     if p.start_date and p.start_date > m0:            # pradėjo paskutinį mėnesį - pagal darbo dienas (pr.-pn.)
@@ -2867,7 +2872,8 @@ def recompute_confirmed(m, apply=False, user=None):
             est = [c for c, x in (calc.get("people") or {}).items() if x.get("estimated")]
             if est and calc.get("last_missing"):
                 review.append({"code": "estimated", "text": f"Nėra {calc['last_missing']} S50 – {len(est)} darbuotojų "
-                               "neišmokėta apskaičiuota pagal algą, patikrinkite sumas"})
+                               "neišmokėta apskaičiuota apytiksliai (pagal algą arba paskutinių mėnesių pajamas). "
+                               f"Patikrinkite sumas arba įkelkite {calc['last_missing']} S50"})
             if calc.get("missing"):
                 review.append({"code": "missing", "text": "Trūksta GPM313 / S50 už " + ", ".join(calc["missing"])
                                + " – neišmokėta gali būti netiksli"})
