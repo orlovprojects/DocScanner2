@@ -2864,6 +2864,10 @@ def recompute_confirmed(m, apply=False, user=None):
             if calc.get("advance_unassigned") or calc.get("arrears_unassigned"):
                 review.append({"code": "unassigned", "text": "Dalis jau išmokėtų / neišmokėtų sumų nepriskirta darbuotojams – "
                                "patikrinkite neišmokėtas sumas"})
+            est = [c for c, x in (calc.get("people") or {}).items() if x.get("estimated")]
+            if est and calc.get("last_missing"):
+                review.append({"code": "estimated", "text": f"Nėra {calc['last_missing']} S50 – {len(est)} darbuotojų "
+                               "neišmokėta apskaičiuota pagal algą, patikrinkite sumas"})
             if calc.get("missing"):
                 review.append({"code": "missing", "text": "Trūksta GPM313 / S50 už " + ", ".join(calc["missing"])
                                + " – neišmokėta gali būti netiksli"})
