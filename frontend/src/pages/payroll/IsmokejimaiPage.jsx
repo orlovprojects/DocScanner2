@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Alert, Box, Button, Checkbox, Chip, CircularProgress, Collapse, IconButton, Stack, Tooltip, Typography,
+  Alert, Box, Button, Checkbox, Chip, CircularProgress, Collapse, Dialog, DialogActions, DialogContent, DialogTitle,
+  IconButton, InputAdornment, MenuItem, Stack, TextField, Tooltip, Typography,
 } from "@mui/material";
 import ChevronLeftIcon from "@mui/icons-material/ChevronLeft";
 import ChevronRightIcon from "@mui/icons-material/ChevronRight";
@@ -10,6 +11,8 @@ import AccountBalanceOutlinedIcon from "@mui/icons-material/AccountBalanceOutlin
 import FileDownloadOutlinedIcon from "@mui/icons-material/FileDownloadOutlined";
 import PictureAsPdfOutlinedIcon from "@mui/icons-material/PictureAsPdfOutlined";
 import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
+import AddIcon from "@mui/icons-material/Add";
+import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 
 import { MONTHS, apiError, payrollApi } from "../../api/payroll";
 
@@ -93,6 +96,7 @@ export default function IsmokejimaiPage({ embedded = false, year: pYear, month: 
   const [selected, setSelected] = useState([]);
   const [open, setOpen] = useState({});
   const [busy, setBusy] = useState(false);
+  const [debtOpen, setDebtOpen] = useState(false);   // „Pridėti įmonės skolą darbuotojui“
   const ibanAccounts = useMemo(() => accounts.filter((a) => a.iban), [accounts]);
 
   const load = useCallback(() => {
@@ -156,6 +160,16 @@ export default function IsmokejimaiPage({ embedded = false, year: pYear, month: 
       load();
     } catch (e) { setError(apiError(e)); }
   };
+  const deleteDebt = async (it) => {
+    if (!window.confirm(`Ištrinti skolą darbuotojui ${it.recipient_name} (${eur(it.amount)})?`)) return;
+    setError(""); setInfo("");
+    try { await payrollApi.deleteEmployeeDebt(it.id); load(); } catch (e) { setError(apiError(e)); }
+  };
+  const addDebtBtn = (
+    <Button size="small" startIcon={<AddIcon />} onClick={() => setDebtOpen(true)} sx={{ textTransform: "none", color: "#475467" }}>
+      Pridėti įmonės skolą darbuotojui
+    </Button>
+  );
   const allocAction = async (fn) => {
     setError("");
     try { await fn(); load(); } catch (e) { setError(apiError(e)); }
@@ -187,7 +201,10 @@ export default function IsmokejimaiPage({ embedded = false, year: pYear, month: 
           <AccountBalanceOutlinedIcon sx={{ color: "#98A2B3", fontSize: 32 }} />
           <Typography sx={{ fontSize: 15, fontWeight: 600, mt: 1 }}>Išmokėjimų dar nėra</Typography>
           <Typography sx={{ fontSize: 13.5, color: "#667085", mt: .5 }}>Jie atsiranda patvirtinus mėnesio atlyginimus.</Typography>
-          {settings?.advance_enabled && <Button size="small" onClick={createAdvances} sx={{ mt: 1.5, textTransform: "none" }}>Sukurti avansus</Button>}
+          <Stack direction="row" gap={1} justifyContent="center" sx={{ mt: 1.5 }}>
+            {settings?.advance_enabled && <Button size="small" onClick={createAdvances} sx={{ textTransform: "none" }}>Sukurti avansus</Button>}
+            {addDebtBtn}
+          </Stack>
         </Box>
       ) : (
         <Stack gap={2}>
@@ -228,9 +245,12 @@ export default function IsmokejimaiPage({ embedded = false, year: pYear, month: 
               sx={{ fontSize: 13.5, color: "#344054", cursor: unpaid.length ? "pointer" : "default", userSelect: "none" }}>
               {selected.length ? `Pasirinkta ${selected.length} · ${eur(selSum)}` : `Pasirinkti visus nesumokėtus (${unpaid.length})`}
             </Typography>
-            {settings?.advance_enabled && (
-              <Button size="small" onClick={createAdvances} sx={{ ml: "auto", textTransform: "none", color: "#475467" }}>Sukurti avansus</Button>
-            )}
+            <Stack direction="row" gap={.5} sx={{ ml: "auto" }}>
+              {settings?.advance_enabled && (
+                <Button size="small" onClick={createAdvances} sx={{ textTransform: "none", color: "#475467" }}>Sukurti avansus</Button>
+              )}
+              {addDebtBtn}
+            </Stack>
           </Stack>
 
           {GROUPS.map(([title, kinds, col]) => {
@@ -254,7 +274,8 @@ export default function IsmokejimaiPage({ embedded = false, year: pYear, month: 
                 </Box>
                 {rows.map((it) => <PaymentRow key={it.id} it={it} selected={selected.includes(it.id)} onToggle={() => toggle(it.id)}
                   open={!!open[it.id]} onOpen={() => setOpen((o) => ({ ...o, [it.id]: !o[it.id] }))}
-                  onMark={() => markPaid([it.id])} busy={busy} allocAction={allocAction} accounts={accounts} iban={ibanFor(it, debtor)} />)}
+                  onMark={() => markPaid([it.id])} busy={busy} allocAction={allocAction} accounts={accounts} iban={ibanFor(it, debtor)}
+                  onDeleteDebt={() => deleteDebt(it)} />)}
               </Box>
             );
           })}
@@ -265,11 +286,100 @@ export default function IsmokejimaiPage({ embedded = false, year: pYear, month: 
           </Typography>
         </Stack>
       )}
+
+      <EmployeeDebtDialog open={debtOpen} year={year} month={month} onClose={() => setDebtOpen(false)}
+        onSaved={(msg) => { setDebtOpen(false); setInfo(msg); load(); }} />
     </Box>
   );
 }
 
-function PaymentRow({ it, selected, onToggle, open, onOpen, onMark, busy, allocAction, accounts, iban }) {
+// Įmonės skola darbuotojui (pvz. senas neišmokėtas atlyginimas iš ankstesnės programos) - tik išmokėjimas, be DU skaičiavimo
+const num = (v) => (String(v ?? "").trim() === "" ? null : Number(String(v).replace(",", ".").replace(/\s/g, "")));
+const DECLARE_TIP = "Užpildykite, tik jei GPM nuo šios sumos dar nedeklaravote (pvz. ankstesnė programa jo neįtraukė į GPM313). "
+  + "Tada bruto ir GPM pateks į GPM313 ir GPM312 tą mėnesį, kai skolą faktiškai išmokėsite. "
+  + "Jei GPM jau deklaruotas arba nežinote – palikite tuščius: bus tik išmokėjimas, niekas papildomai nedeklaruojama.";
+
+function EmployeeDebtDialog({ open, year, month, onClose, onSaved }) {
+  const [emps, setEmps] = useState(null);
+  const [f, setF] = useState({});
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    setF({}); setErr("");
+    payrollApi.employees().then((r) => setEmps((Array.isArray(r) ? r : r.results || [])
+      .slice().sort((a, b) => String(a.full_name).localeCompare(String(b.full_name), "lt")))).catch(() => setEmps([]));
+  }, [open]);
+  const set = (k) => (e) => setF((x) => ({ ...x, [k]: e.target.value }));
+  const amount = num(f.amount), gross = num(f.gross), gpm = num(f.gpm);
+  const problem = !f.employee ? "Pasirinkite darbuotoją"
+    : !(amount > 0) ? "Įveskite sumą į rankas"
+    : [gross, gpm].some((v) => v !== null && !(v >= 0)) ? "Neteisinga suma"
+    : gpm && !gross ? "Įvedus GPM, nurodykite ir sumą bruto"
+    : gross !== null && gross < amount ? "Bruto negali būti mažesnė už sumą į rankas"
+    : gross !== null && gpm !== null && gpm > gross ? "GPM negali būti didesnis už bruto" : "";
+  const save = async () => {
+    if (problem) { setErr(problem); return; }
+    setBusy(true); setErr("");
+    try {
+      await payrollApi.createEmployeeDebt({ employee: f.employee, amount: amount.toFixed(2), purpose: (f.purpose || "").trim(),
+        declare_gross: gross ? gross.toFixed(2) : null, declare_gpm: gross && gpm !== null ? gpm.toFixed(2) : null, year, month });
+      onSaved(`Skola pridėta į ${MONTHS[month - 1].toLowerCase()} išmokėjimus${gross ? " – išmokėjus pateks į GPM313" : ""}.`);
+    } catch (e) { setErr(apiError(e)); } finally { setBusy(false); }
+  };
+  const euro = { endAdornment: <InputAdornment position="end">€</InputAdornment> };
+  return (
+    <Dialog open={open} onClose={busy ? undefined : onClose} maxWidth="xs" fullWidth disableScrollLock>
+      <DialogTitle sx={{ fontSize: 17, fontWeight: 600, pb: .5 }}>Įmonės skola darbuotojui</DialogTitle>
+      <DialogContent>
+        <Typography sx={{ fontSize: 13, color: "#667085", mb: 2, lineHeight: 1.5 }}>
+          Pvz. atlyginimas, atostoginiai ar išeitinė, kurių įmonė dar neišmokėjo (likę iš ankstesnės programos).
+          Dividendai, nuoma ir kitos ne darbo užmokesčio išmokos deklaruojamos kitais pajamų kodais – jų šiame lange nevedkite.
+        </Typography>
+        <Stack gap={1.75}>
+          <TextField select size="small" label="Darbuotojas" value={f.employee || ""} onChange={set("employee")}
+            SelectProps={{ MenuProps: { disableScrollLock: true } }} disabled={!emps}>
+            {(emps || []).map((e) => (
+              <MenuItem key={e.id} value={e.id}>
+                {e.full_name || `${e.first_name || ""} ${e.last_name || ""}`.trim()}
+                {e.status && e.status !== "active" && <Typography component="span" sx={{ fontSize: 12, color: "#98A2B3", ml: 1 }}>nebedirba</Typography>}
+              </MenuItem>
+            ))}
+          </TextField>
+          <TextField size="small" label="Suma į rankas" value={f.amount || ""} onChange={set("amount")} required
+            inputProps={{ inputMode: "decimal" }} InputProps={euro} helperText="Tiek bus išmokėta darbuotojui" />
+          <TextField size="small" label="Už ką" value={f.purpose || ""} onChange={set("purpose")}
+            placeholder="pvz. 2025 m. gruodžio atlyginimo likutis" inputProps={{ maxLength: 140 }}
+            helperText="Bus mokėjimo paskirtyje" />
+          <Box sx={{ p: 1.5, borderRadius: 2, bgcolor: "#F9FAFB", border: "1px solid #EAECF0" }}>
+            <Stack direction="row" alignItems="center" gap={.5} mb={1.25}>
+              <Typography sx={{ fontSize: 13, fontWeight: 600, color: "#344054" }}>GPM dar nedeklaruotas? (nebūtina)</Typography>
+              <Tooltip arrow title={DECLARE_TIP}><InfoOutlinedIcon sx={{ fontSize: 16, color: "#98A2B3", cursor: "help" }} /></Tooltip>
+            </Stack>
+            <Stack direction="row" gap={1.25}>
+              <TextField size="small" label="Bruto" value={f.gross || ""} onChange={set("gross")}
+                inputProps={{ inputMode: "decimal" }} InputProps={euro} />
+              <TextField size="small" label="GPM" value={f.gpm || ""} onChange={set("gpm")}
+                inputProps={{ inputMode: "decimal" }} InputProps={euro} />
+            </Stack>
+            <Typography sx={{ fontSize: 11.5, color: "#98A2B3", mt: 1, lineHeight: 1.45 }}>
+              Tušti – tik išmokėjimas. Užpildyti – pateks į GPM313 ir GPM312 išmokėjimo mėnesį.
+            </Typography>
+          </Box>
+          {err && <Alert severity="error" sx={{ py: 0 }}>{err}</Alert>}
+        </Stack>
+      </DialogContent>
+      <DialogActions sx={{ px: 3, pb: 2 }}>
+        <Button onClick={onClose} disabled={busy} sx={{ textTransform: "none", color: "#475467" }}>Atšaukti</Button>
+        <Button variant="contained" disableElevation onClick={save} disabled={busy} sx={{ textTransform: "none", fontWeight: 600 }}>
+          {busy ? <CircularProgress size={18} /> : "Pridėti"}
+        </Button>
+      </DialogActions>
+    </Dialog>
+  );
+}
+
+function PaymentRow({ it, selected, onToggle, open, onOpen, onMark, busy, allocAction, accounts, iban, onDeleteDebt }) {
   const [label, bg, color] = STATUS[it.status] || [it.status_display, "#F2F4F7", "#475467"];
   const proposed = it.allocations.some((a) => a.status === "proposed");
   const tax = ["gpm", "sodra"].includes(it.kind);
@@ -282,7 +392,8 @@ function PaymentRow({ it, selected, onToggle, open, onOpen, onMark, busy, allocA
           <Typography noWrap sx={{ fontSize: 14, fontWeight: 500, color: "#101828" }}>{it.recipient_name || it.kind_display}</Typography>
           <Typography noWrap sx={{ fontSize: 11.5, color: iban ? "#98A2B3" : "#B42318", fontFamily: iban ? "monospace" : undefined }}>
             {iban ? fmtIban(iban) : "Nenurodyta"}
-            {it.kind === "advance" ? " · avansas" : it.kind === "vac_advance" ? " · atostoginiai" : it.kind === "trip_advance" ? " · komandiruotė" : ""}
+            {it.kind === "advance" ? " · avansas" : it.kind === "vac_advance" ? " · atostoginiai" : it.kind === "trip_advance" ? " · komandiruotė"
+              : it.manual_debt ? " · įmonės skola" : ""}
           </Typography>
         </Box>
         <Box sx={{ minWidth: 0, pr: 1 }}>
@@ -291,6 +402,11 @@ function PaymentRow({ it, selected, onToggle, open, onOpen, onMark, busy, allocA
               {tax ? (it.imokos_kodas || "–") : (it.reference || "–")}
             </Typography>
           </Tooltip>
+          {it.manual_debt && (
+            <Typography noWrap sx={{ fontSize: 11.5, color: "#98A2B3" }}>
+              {it.declare_gross ? `GPM313: bruto ${eur(it.declare_gross)}, GPM ${eur(it.declare_gpm)}` : "nedeklaruojama"}
+            </Typography>
+          )}
         </Box>
         <Typography sx={{ fontSize: 13, color: it.overdue ? "#B42318" : "#344054", fontWeight: it.overdue ? 600 : 400 }}>{it.due_date || "–"}</Typography>
         <Box sx={{ textAlign: "right" }}>
@@ -303,6 +419,11 @@ function PaymentRow({ it, selected, onToggle, open, onOpen, onMark, busy, allocA
           {!paid && (
             <Tooltip arrow title="Pažymėti sumokėta">
               <span><IconButton size="small" disabled={busy} onClick={onMark}><CheckRoundedIcon sx={{ fontSize: 17 }} /></IconButton></span>
+            </Tooltip>
+          )}
+          {it.manual_debt && !it.allocations.length && (
+            <Tooltip arrow title="Ištrinti skolą">
+              <span><IconButton size="small" disabled={busy} onClick={onDeleteDebt}><DeleteOutlineIcon sx={{ fontSize: 17 }} /></IconButton></span>
             </Tooltip>
           )}
         </Stack>

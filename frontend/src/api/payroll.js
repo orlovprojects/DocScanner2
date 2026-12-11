@@ -110,6 +110,10 @@ export const payrollApi = {
   allocationAction: (id, data) => api.post(`${P}/payment-allocations/${id}/`, data).then((r) => r.data),
   removeAllocation: (id) => api.delete(`${P}/payment-allocations/${id}/`),
   createAdvances: (year, month) => api.post(`${P}/payments/advances/`, { year, month }).then((r) => r.data),
+  createEmployeeDebt: (data) => api.post(`${P}/payments/debt/`, data).then((r) => r.data),
+  deleteEmployeeDebt: (id) => api.delete(`${P}/payments/debt/${id}/`),
+  payrollGap: () => api.get(`${P}/gap/`).then((r) => r.data),
+  payrollGapAction: (data) => api.post(`${P}/gap/`, data).then((r) => r.data),
   linkTransaction: (id, data) => api.post(`${P}/payments/${id}/link-transaction/`, data).then((r) => r.data),
   bankAccounts: () => api.get("invoicing/bank-accounts/").then((r) => r.data),
   // Sodros ataskaitos S15 / S47 (nebūtina)

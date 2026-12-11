@@ -8114,6 +8114,8 @@ class PayrollPayment(models.Model):
     paid_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0"))
     breakdown = models.JSONField(default=dict, blank=True)   # {"4480": .., "4484": ..} / {"4482": .., "4486": ..}
     due_date = models.DateField(null=True, blank=True)
+    declare_gross = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)   # skola darbuotojui: į GPM313
+    declare_gpm = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     status = models.CharField(max_length=10, choices=STATUS_CHOICES, default="open")
     batch = models.ForeignKey("PayrollPaymentBatch", null=True, blank=True, on_delete=models.SET_NULL,
                               related_name="payments")
@@ -8490,10 +8492,11 @@ class PayrollHistoryMonth(models.Model):
     vdu_days = models.PositiveSmallIntegerField(null=True, blank=True)
     vdu_hours = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)
     vdu_meta = models.JSONField(null=True, blank=True)   # {"manual": "75.10", "flag": "...", "ok": true}    
-    vdu_income = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)   # VDU uždarbis (perėjime)
-    vdu_days = models.PositiveSmallIntegerField(null=True, blank=True)
-    vdu_hours = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)    
     source = models.CharField(max_length=10, default="sam")
+    unpaid_income = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0"))   # neišmokėta perėjimo dieną
+    unpaid_gpm = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0"))
+    payment = models.ForeignKey("PayrollPayment", null=True, blank=True, on_delete=models.SET_NULL,
+                                related_name="history_months")   # GPM313 / GPM312 - kai faktiškai išmokėta
  
     class Meta:
         unique_together = ("employee", "year", "month")

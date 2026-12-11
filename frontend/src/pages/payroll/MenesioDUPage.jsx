@@ -132,6 +132,7 @@ export default function MenesioDUPage({ mode = "full", embedded = false } = {}) 
 
   const locked = run && run.status !== "draft";
   const [sickOpen, setSickOpen] = useState(false);
+  const [gapHide, setGapHide] = useState("");     // „Ar … skaičiavote kita programa?“ - uždaryta šiam mėnesiui
 
   const inflight = useRef("");                   // tas pats mėnuo neperskaičiuojamas du kartus vienu metu
   const loadAll = useCallback(async () => {
@@ -217,6 +218,10 @@ export default function MenesioDUPage({ mode = "full", embedded = false } = {}) 
           })()}
         </Stack>
       )}
+      {mode !== "timesheet" && !beforeStart && gapHide !== ym(year, month) && (
+        <OtherProgramAsk period={period} year={year} month={month} navigate={navigate} setError={setError}
+          onNo={(d) => { setYm(d); setStep(0); }} onClose={() => setGapHide(ym(year, month))} />
+      )}
       {approveNotes.map((n, i) => (
         <Alert key={i} severity="warning" sx={{ mb: 1.5 }} onClose={() => setApproveNotes(approveNotes.filter((_, j) => j !== i))}>{n}</Alert>
       ))}
@@ -300,6 +305,59 @@ export default function MenesioDUPage({ mode = "full", embedded = false } = {}) 
         </>
       )}
     </Box>
+  );
+}
+
+// ============================================================
+// Atidarytas mėnuo, o ankstesnis (nuo DU pradžios DokSkene) nepatvirtintas -> gal skaičiuota kita programa?
+// Taip -> perėjimas atnaujinamas nuo šio mėnesio (duomenys iš pirmo perėjimo lieka), Ne -> į nepatvirtintą mėnesį.
+// ============================================================
+const MONTHS_ACC = ["sausį", "vasarį", "kovą", "balandį", "gegužę", "birželį", "liepą", "rugpjūtį", "rugsėjį", "spalį", "lapkritį", "gruodį"];
+const MONTHS_GEN = ["sausio", "vasario", "kovo", "balandžio", "gegužės", "birželio", "liepos", "rugpjūčio", "rugsėjo", "spalio", "lapkričio", "gruodžio"];
+
+function OtherProgramAsk({ period, year, month, navigate, setError, onNo, onClose }) {
+  const [busy, setBusy] = useState(false);
+  const p = (v) => { const m = /^(\d{4})-(\d{2})/.exec(v || ""); return m ? { year: Number(m[1]), month: Number(m[2]) } : null; };
+  const first = p(period?.default), start = p(period?.start);
+  const now = new Date();
+  const k = (d) => d.year * 12 + d.month;
+  const cur = { year, month };
+  // tik jei DU perimtas perėjimu, nepatvirtintas mėnuo yra ankstesnis už atidarytą, o atidarytas jau pasibaigęs
+  if (!period?.from_migration || !first || (start && k(first) < k(start)) || k(first) >= k(cur)
+    || k(cur) >= k({ year: now.getFullYear(), month: now.getMonth() + 1 })) return null;
+  const last = { year: month === 1 ? year - 1 : year, month: month === 1 ? 12 : month - 1 };
+  const when = k(first) === k(last) ? `${first.year} m. ${MONTHS_ACC[first.month - 1]}`
+    : `${first.year} m. ${MONTHS_ACC[first.month - 1]} – ${last.year} m. ${MONTHS_ACC[last.month - 1]}`;
+  const yes = async () => {
+    if (!window.confirm(`Atnaujinti perėjimą? DU DokSkene tęsite nuo ${year} m. ${MONTHS_GEN[month - 1]}. `
+      + "Jau įvesti darbuotojų duomenys liks – reikės įkelti trūkstamų mėnesių Sodros ir VMI ataskaitas (arba įvesti sumas ranka).")) return;
+    setBusy(true);
+    try {
+      await payrollApi.payrollGapAction({ action: "resolve", start: `${ym(year, month)}-01` });
+      navigate("/perejimas?tab=du");
+    } catch (e) { setError(apiError(e)); setBusy(false); }
+  };
+  return (
+    <Alert severity="warning" onClose={onClose} sx={{ mb: 2, alignItems: "flex-start" }}>
+      <Typography sx={{ fontSize: 14, fontWeight: 600 }}>Ar {when} skaičiavote kita programa?</Typography>
+      <Typography sx={{ fontSize: 13, mt: .25, lineHeight: 1.5 }}>
+        DokSkene {when} DU dar nepatvirtintas. Be jo neteisingai susiskaičiuos atostogų likučiai, vidutinis darbo užmokestis ir metinė GPM312.
+      </Typography>
+      <Stack direction="row" gap={1} mt={1} flexWrap="wrap">
+        <Tooltip arrow title="Perėjimas bus atnaujintas: įkelsite trūkstamų mėnesių ataskaitas, o DU DokSkene tęsite nuo šio mėnesio">
+          <span>
+            <Button size="small" variant="contained" disableElevation disabled={busy} onClick={yes}
+              sx={{ textTransform: "none", fontWeight: 600 }}>Taip, kita programa</Button>
+          </span>
+        </Tooltip>
+        <Tooltip arrow title={`Atidarysime ${first.year} m. ${MONTHS_GEN[first.month - 1]} mėnesį – pirmiausia patvirtinkite jį`}>
+          <span>
+            <Button size="small" variant="outlined" disabled={busy} onClick={() => onNo(first)}
+              sx={{ textTransform: "none" }}>Ne, skaičiuosiu DokSkene</Button>
+          </span>
+        </Tooltip>
+      </Stack>
+    </Alert>
   );
 }
 

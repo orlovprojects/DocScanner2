@@ -66,7 +66,8 @@ def checks(m, summary=None, people=None):
         add("error", "missing_313", f"Trūksta GPM313 už {_names(miss_313, 12)} (GPM312, neišmokėta - netikslu)")
     sd = s.get("sdup_check") or {}
     if sd.get("employees_file") and sd.get("s29_fresh") is False:
-        add("warn", "s29_old", f"S29 pasenusi ({sd.get('s29_date')})")
+        add("warn", "s29_old", f"S29 pasenusi ({sd.get('s29_date')})" if sd.get("s29_date")
+            else "S29 neįkelta - kas dirba, nustatyta tik pagal S31 / pajamas")
     for w in s.get("warnings") or []:
         add("error" if w.startswith("Neįtraukta kitos įmonės") else "warn",
             "foreign_files" if w.startswith("Neįtraukta kitos įmonės") else "warning", w)
@@ -79,11 +80,28 @@ def checks(m, summary=None, people=None):
     if rest:
         add("error", "unpaid_missing", f"Neišmokėta neįvertinta - trūksta mėnesių: {_names(rest, 12)}")
     if s.get("lag") == 1:
-        none = [_name(p) for p in active if p.unpaid_amount is None and not (p.start_date and m.du_start and p.start_date >= m.du_start)]
+        calc_codes = set(u.get("people") or {})        # kam skaičiuota neišmokėta (be pajamų paskutinį mėn. - nėra ko mokėti)
+        none = [_name(p) for p in active if p.unpaid_amount is None
+                and not (p.start_date and m.du_start and p.start_date >= m.du_start)
+                and (not calc_codes or p.person_code in calc_codes or u.get("last_missing"))]
         if none:
             add("error" if not draft else "warn", "unpaid_none",
                 f"DU mokamas kitą mėnesį, bet neišmokėta suma neįvesta: {_names(none)}"
                 + (" - paskutinio mėnesio DU išmokėjimas DokSkene neapskaitytas" if not draft else ""))
+    # vartotojas pašalino / pažymėjo „nedirba“, nors paskutinį mėnesį turi pajamų (gal klaida, gal ne DU - pvz. valdyba)
+    calc_people = u.get("people") or {}
+    excl = [f"{_name(p)} ({calc_people[p.person_code].get('income')} €)" for p in people
+            if (not p.include or not p.employed) and not p.end_date and p.person_code in calc_people
+            and (_d(calc_people[p.person_code].get("income")) or 0) > 0]
+    if excl:
+        add("warn", "excluded_income", f"Neįtraukti / „nedirba“, bet paskutinį mėnesį turi pajamų: {_names(excl)}")
+    if u.get("lag_ambiguous"):
+        ch = u.get("lag_choice")
+        add("warn" if ch is None else "info", "lag_ambiguous",
+            ("Neįkelti GPM313 - " if u.get("lag_reason") == "no_313" else "Sumos kas mėnesį vienodos - ")
+            + "DU išmokėjimo mėnuo nenustatomas iš ataskaitų: "
+            + ("vartotojas dar nepasirinko (laikoma „kitą mėnesį“)" if ch is None
+               else f"vartotojas pasirinko „{'tą patį' if ch == 0 else 'kitą'} mėnesį“"))
     if u.get("guessed") or s.get("lag_guessed"):
         add("warn", "lag_guessed", "Išmokėjimo mėnuo (tas pats / kitas) atspėtas - patikrinkite neišmokėtas sumas")
     if s.get("lag") is None and m.files.exists():
@@ -134,6 +152,22 @@ def checks(m, summary=None, people=None):
         no_emp = [_name(p) for p in active if not p.employee_id]
         if no_emp:
             add("error", "no_employee", f"Patvirtinta, bet nesukurti darbuotojai: {_names(no_emp)}")
+    # alga labai skiriasi nuo paskutinių mėnesių pajamų (pvz. sukeistos algos, valandinis įkainis vietoj mėnesinės)
+    vin = s.get("vdu_inputs") or {}
+    odd = []
+    for p in active:
+        by_m = (vin.get(p.person_code) or {}).get("income") or {}
+        inc = sorted(_d(v) for v in by_m.values() if _d(v))
+        base = _d(p.base_amount)
+        if not inc or not base or (p.pay_form or "monthly") != "monthly":
+            continue
+        med = inc[len(inc) // 2]
+        last3 = [_d(by_m[k]) for k in sorted(by_m)[-3:]]
+        stable = len(last3) == 3 and max(last3) - min(last3) <= 1
+        if base > med * 2 or base < med / 2 or (stable and abs(base - last3[-1]) > last3[-1] * Decimal("0.15")):
+            odd.append(f"{_name(p)} (alga {base} €, pajamos ~{last3[-1] if stable else med} €)")
+    if odd:
+        add("warn", "salary_odd", f"Mėnesinė alga labai skiriasi nuo Sodros pajamų: {_names(odd)}")
     sc = s.get("salary_check") or {}
     if sc:
         add("info", "salary_check", f"Alga pasiūlyta pagal Sodrą (reikia patikrinti): {len(sc)}")

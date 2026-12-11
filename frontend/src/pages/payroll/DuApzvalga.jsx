@@ -35,6 +35,7 @@ import { useNavigate } from "react-router-dom";
 
 import { apiError, payrollApi } from "../../api/payroll";
 import { AffectedRosters } from "./RosterRepair";
+import PayrollGapNotice from "./PayrollGapNotice";
 
 const CARD = { borderRadius: 3, border: "1px solid #EAECF0", boxShadow: "0 1px 3px rgba(16,24,40,.04)", bgcolor: "#FFFFFF" };
 const BTN = { textTransform: "none", fontWeight: 600, borderRadius: 1.75, boxShadow: "none", "&:hover": { boxShadow: "none" } };
@@ -528,6 +529,7 @@ export default function DuApzvalga({ onChanged }) {
 
   return (
     <Box>
+      <PayrollGapNotice />
       {error && <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError("")}>{error}</Alert>}
       {notice?.warnings?.map((w) => <Alert key={w} severity="warning" sx={{ mb: 1 }} onClose={() => setNotice({ ...notice, warnings: [] })}>{w}</Alert>)}
       <AffectedRosters items={notice?.rosters} onClose={() => setNotice({ ...notice, rosters: [] })} sx={{ mb: 2 }} />

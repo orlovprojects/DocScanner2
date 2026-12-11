@@ -10,7 +10,7 @@ import re
 import logging
 from collections import defaultdict
 from datetime import date, timedelta
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 
 from django.db import transaction
 from django.utils import timezone
@@ -500,7 +500,9 @@ def add_files(m, uploads):
         if p is not None and p.company_code and not want:
             want = p.company_code                       # pirmas failas nustato įmonę
         if p is not None and p.company_code and want and p.company_code != want:
-            skipped.append((name, f"Kitos įmonės ataskaita (įmonės kodas {p.company_code}, reikia {want})"))
+            skipped.append((name, f"Kitos įmonės ataskaita (įmonės kodas {p.company_code}, o rekvizituose {want}) - "
+                                     + ("Sodroje (EDAS) tikriausiai pasirinkta kita įmonė: perjunkite įmonę ir suformuokite iš naujo"
+                                        if p.form.startswith(("S", "SAM")) else "jei rekvizituose klaida, pataisykite juos")))
             continue
         if p is None:
             text = content[:3000].decode("utf-8", "ignore") if isinstance(content, bytes) else content[:3000]
@@ -531,8 +533,13 @@ def _reconstruct(m):
     parsed = [ffparse.parse(f.content, f.file_name) for f in files]
     m._parsed = {f.id: p for f, p in zip(files, parsed)}    # analyze() nebeskaito failų antrą kartą
     foreign = [p for p in parsed if p and want and p.company_code and p.company_code != want]
-    r = build([p for p in parsed if p not in foreign])
-    if foreign:                                     # anksčiau įkelti kitos įmonės failai - neskaičiuojami
+    ch = (m.summary or {}).get("choices") or {}
+    r = build([p for p in parsed if p not in foreign], force_lag=ch.get("lag"), manual=ch.get("manual"))
+    coded = [p for p in parsed if p and p.company_code]
+    if foreign and len(foreign) == len(coded) and len({p.company_code for p in foreign}) == 1:
+        r.warnings.insert(0, f"Visos ataskaitos yra įmonės {foreign[0].company_code}, o įmonės rekvizituose nurodytas kodas {want}. "
+                          "Jei įmonės kodas rekvizituose neteisingas - pataisykite jį nustatymuose, kitaip įkelkite savo įmonės ataskaitas")
+    elif foreign:                                   # anksčiau įkelti kitos įmonės failai - neskaičiuojami
         r.warnings.insert(0, "Neįtraukta kitos įmonės ataskaitų (įmonės kodas "
                           + ", ".join(sorted({p.company_code for p in foreign})) + "): "
                           + ", ".join(p.file_name for p in foreign[:10]) + " - pašalinkite jas")
@@ -585,7 +592,8 @@ def _paid_month_fn(r):
     def paid(hist_e, y, mo):
         if (y, mo) in r.paid_same_month:
             return y, mo
-        if lag and not (r.final_same_month and hist_e and hist_e.end and (hist_e.end.year, hist_e.end.month) == (y, mo)):
+        if lag and not (hist_e and r.final_same_by.get(hist_e.code, r.final_same_month) and hist_e.end
+                        and (hist_e.end.year, hist_e.end.month) == (y, mo)):
             return _month_add(y, mo, lag)
         return y, mo
     return paid
@@ -744,7 +752,7 @@ def _safe(fn, default):
         return default
 
 
-ANALYZE_VERSION = 14                                   # pakeitus analizę - neužbaigti perėjimai perskaičiuojami (views)
+ANALYZE_VERSION = 26                                   # pakeitus analizę - neužbaigti perėjimai perskaičiuojami (views)
 
 
 def _net_full(inc, pension, npd_none, on):
@@ -786,13 +794,20 @@ def _subset_match(amounts, target, prefer=None, tol=Decimal("0.02"), limit=16):
         if abs(tot - target) > tol:
             continue
         sub = [items[i][0] for i in range(len(items)) if mask >> i & 1]
-        key = (-sum(1 for c in sub if (prefer or {}).get(c, ZERO) > 0), len(sub))
+        bases = [str(c).split("|x")[0] for c in sub]
+        if len(bases) != len(set(bases)):               # visa alga ir jos priedas kartu - negalima
+            continue
+        owed_people = {str(c).split("|")[0] for c in sub if (prefer or {}).get(c, ZERO) > 0}
+        key = (-len(owed_people), sum(1 for c in sub if str(c).endswith("|x")), len(sub))   # priedai - tik jei reikia
         if best_key is None or key < best_key:
             best, best_key = sub, key
     return best
 
 
-def _owed_by_person(diffs, lag=1):
+UNASSIGNED = "_unassigned"                      # skola, nepriskirta darbuotojui
+
+
+def _owed_by_person(diffs, lag=1, skipped=None):
     """Mėnesių skirtumai -> kam neišmokėta (bruto) ir išmokėta iš anksto (avansų fondas).
     Trūksta (-): pirmiausia sunaudojama, kas išmokėta iš anksto; likusiam ieškome darbuotojų, kurių tą mėnesį priklausantis DU sudaro trūkumą; nerandame - pagal priklausantį DU.
     Daugiau (+): pirmiausia grąžinamos skolos (tikslus atitikmuo arba proporcingai), likutis - išmokėta iš anksto.
@@ -808,14 +823,41 @@ def _owed_by_person(diffs, lag=1):
             continue
         per = {c: Decimal(str(v)) for c, v in (d.get("per") or {}).items()}
         if diff < 0:
+            items = {k: Decimal(str(v)) for k, v in (d.get("per_items") or {}).items()}
+            if items and any(x[2] for x in lots) and sum((x[1] for x in lots), ZERO) + Decimal("0.02") < -diff:
+                # permoka trūkumo nepadengia, o visas trūkumas tiksliai sutampa su darbuotojo DU - tai neišmokėta jam
+                # (ligos dienų permoka nesunaudojama, kitaip tikslaus atitikmens nebelieka ir skola išskirstoma visiems)
+                sub = _subset_match(items, -diff, prefer={k: owed.get(k.split("|")[0], ZERO) for k in items})
+                if sub:
+                    for k in sub:
+                        c, ym_s = k.split("|")[:2]
+                        owed[c] += items[k]
+                        months[c].append([tuple(int(x) for x in ym_s.split("-")), items[k]])
+                    continue
             for lot in reversed(lots):                # anksčiau išmokėta iš anksto (atostoginiai, avansai) - sunaudojama
                 take = min(lot[1], -diff)
                 lot[1], diff = lot[1] - take, diff + take
             lots = [x for x in lots if x[1] > 0]
             if diff >= -Decimal("0.02"):
                 continue
+            # tikslus atitikmuo - pagal darbuotoją ir DU mėnesį (praeito mėn. DU ir galutinis atsiskaitymas - atskirai)
+            items = {k: Decimal(str(v)) for k, v in (d.get("per_items") or {}).items()}
+            sub = _subset_match(items, -diff, prefer={k: owed.get(k.split("|")[0], ZERO) for k in items}) if items else None
+            if sub:
+                for k in sub:
+                    c, ym_s = k.split("|")[:2]
+                    owed[c] += items[k]
+                    months[c].append([tuple(int(x) for x in ym_s.split("-")), items[k]])
+                continue
             sub = _subset_match(per, -diff, prefer=owed)
-            add = {c: per[c] for c in sub} if sub else _spread(-diff, per)
+            if not sub and d.get("inc") and -diff < Decimal(str(d["inc"])) * Decimal("0.05"):
+                # nedidelis trūkumas, nesutampantis su jokiu darbuotoju - ne skola (išskaitos, apvalinimai, ne Sodros
+                # pajamos): neskirstomas visiems po kelis eurus, tik parodomas
+                if skipped is not None:
+                    skipped.append((d["ym"], -diff))
+                continue
+            # nesutampa su jokiu darbuotoju - nepriskiriame (vartotojas pats nurodo, kam neišmokėta)
+            add = {c: per[c] for c in sub} if sub else {UNASSIGNED: -diff}
             for c, v in add.items():
                 if v > 0:
                     owed[c] += v
@@ -847,7 +889,9 @@ def _unpaid_calc(r, m, s, npd_status):
     -> {"people": {kodas: {income, net, advance, unpaid}}, "paid_ahead", "guessed", "total", "months"}
     """
     out = {"people": {}, "paid_ahead": "0", "guessed": bool(getattr(r, "lag_guessed", False)), "total": "0",
-           "months": []}
+           "months": [], "lag_ambiguous": bool(getattr(r, "lag_ambiguous", False)),
+           "lag_reason": getattr(r, "lag_reason", "equal"),
+           "lag_choice": ((m.summary or {}).get("choices") or {}).get("lag") if m is not None else None}
     if r.lag is None:
         return out
     last_y, last_m = _month_add(s.year, s.month, -1)
@@ -862,6 +906,11 @@ def _unpaid_calc(r, m, s, npd_status):
     same = getattr(r, "paid_same_month", None) or set()
     cur = [d for d in diffs if d["known"] and (_month_add(d["ym"][0], d["ym"][1], -r.lag)[0] >= s.year
                                                or _month_add(d["ym"][0], d["ym"][1], -r.lag) in same)]
+    # sausį iš anksto išmokėti šių metų pinigai (atostoginiai, avansas), kuriuos vasaris „grąžina“ - pora, ne skola
+    if r.lag == 1 and cur and cur[0]["ym"] == (s.year, 2) and cur[0]["diff"] < 0:
+        jan = next((d for d in diffs if d["known"] and d["ym"] == (s.year, 1) and d not in cur and d["diff"] > 0), None)
+        if jan:
+            cur.insert(0, dict(jan, diff=min(jan["diff"], -cur[0]["diff"]), sick=False))
     ahead = sum((d["diff"] for d in cur if not d["sick"]), ZERO)   # >0 - išmokėta iš anksto
     if abs(ahead) <= Decimal("0.02"):
         ahead = ZERO
@@ -869,6 +918,8 @@ def _unpaid_calc(r, m, s, npd_status):
     # iki paskutinio prieš perėjimą. Trūksta bent vieno - avansų nevertiname (neišmokėta = visa paskutinio mėn. alga)
     starts = [ym for e in r.employees.values() for ym, v in e.income.items() if v > 0]
     y0, m0 = max((s.year, 1), min(starts)) if starts else (s.year, 1)
+    if r.lag == 1 and starts and min(starts) >= (s.year, 1):   # pirmas DU išmokamas mėnesiu vėliau
+        y0, m0 = _month_add(y0, m0, 1)
     have = {d["ym"] for d in diffs if d["known"]}
     missing, y, mo = [], y0, m0
     while (y, mo) <= (last_y, last_m):
@@ -878,16 +929,34 @@ def _unpaid_calc(r, m, s, npd_status):
     # DU mokamas kitą mėnesį, o paskutinio mėnesio Sodros pajamų dar nėra (mėnesio ataskaita nepateikta) -
     # neišmokėtos sumos nežinome: vartotojas įveda ranka
     if r.lag == 1 and not d_start and (last_y, last_m) not in r.income_months:
-        out["last_missing"] = f"{last_y}-{last_m:02d}"
-        missing.append(out["last_missing"])
+        out["last_missing"] = f"{last_y}-{last_m:02d}"       # atskirai nuo GPM313 spragų (missing - išmokėjimo mėnesiai)
+    # DU kitą mėnesį: sausio GPM313 (praėjusių metų gruodžio DU) einamųjų metų skaičiavime nedalyvauja -
+    # jos trūkumas avansų / skolų vertinimo neblokuoja (GPM312 jos vis tiek reikia - rodo kontrolinis sąrašas)
+    if r.lag == 1 and f"{s.year}-01" in missing and s.month > 1:
+        missing.remove(f"{s.year}-01")
     out["missing"] = missing
     if missing:
         ahead = ZERO
-    owed, pool, owed_months = (_owed_by_person(cur, r.lag)
+    # paskutinį mėnesį išmokėta daugiau nei pagal Sodrą: liga ar avansas? - klausiame vartotojo (kai nesutampa su liga)
+    adv_ans = (((m.summary or {}).get("choices") or {}).get("advance") or {}) if m is not None else {}
+    dl = next((d for d in cur if d["ym"] == (last_y, last_m) and d["known"]), None)
+    if (dl and dl["sick"] and not missing and dl["diff"] > max(Decimal("20"), Decimal(str(dl["inc"] or 0)) * Decimal("0.02"))):
+        key = f"{last_y}-{last_m:02d}"
+        out["advance_q"] = {"ym": key, "amount": str(_q(dl["diff"])), "answer": adv_ans.get(key)}
+        if adv_ans.get(key) == "yes":                 # avansas - ne ligos dienos
+            cur = [dict(d, sick=False) if d is dl else d for d in cur]
+    skipped = []
+    owed, pool, owed_months = (_owed_by_person(cur, r.lag, skipped)
                                if not missing else ({}, ZERO, {}))
     if d_start and not missing:                       # paskutinio mėn. DU išmokėtas po perėjimo - neišmokėta tik trūkumas
-        owed, _, owed_months = _owed_by_person(cur + [d_start], r.lag)
+        skipped = []
+        owed, _, owed_months = _owed_by_person(cur + [d_start], r.lag, skipped)
         out["paid_last"] = f"{s.year}-{s.month:02d}"
+    if skipped:
+        out["short_small"] = [{"ym": f"{y}-{mo:02d}", "gross": str(v)} for (y, mo), v in skipped]
+    if owed.get(UNASSIGNED):                          # skola, kurios negalime priskirti darbuotojams
+        out["arrears_unassigned"] = {"gross": str(_q(owed.pop(UNASSIGNED))),
+                                     "months": sorted({f"{y}-{mo:02d}" for (y, mo), _ in owed_months.pop(UNASSIGNED, [])})}
     nets, incomes, leavers = {}, {}, []
     for code, e in r.employees.items():
         inc = e.income.get((last_y, last_m)) or ZERO
@@ -902,11 +971,21 @@ def _unpaid_calc(r, m, s, npd_status):
             nets[code], incomes[code] = net, inc
     # išėjusiems paskutinį mėnesį: jei išmokėta daugiau nei pagal Sodrą - laikome, kad atsiskaityta tą patį mėnesį
     for code, inc, net in sorted(leavers, key=lambda x: -x[1]):
-        if r.lag == 1 and not r.final_same_month and inc > 0 and pool + Decimal("0.02") < inc:
+        fs = getattr(r, "final_same_by", {}).get(code, r.final_same_month)
+        if r.lag == 1 and not fs and inc > 0 and pool + Decimal("0.02") < inc:
             nets[code], incomes[code] = net, inc
-        elif not r.final_same_month and r.lag == 1 and inc > 0:
+        elif not fs and r.lag == 1 and inc > 0:
             pool -= inc
-    adv = _spread(pool, nets, whole=True) if pool > 0 else {k: ZERO for k in nets}
+    # išmokėta iš anksto (avansai, atostoginiai): priskiriame tik tiksliai sutampančius (darbuotojo visas DU);
+    # kitaip - vartotojas paskirsto pats (stulpelis „Jau išmokėta“), automatiškai visiems nedaliname
+    adv = {k: ZERO for k in nets}
+    if pool > Decimal("0.02"):
+        sub = _subset_match(nets, pool) or _subset_match(incomes, pool)
+        if sub:
+            for k in sub:
+                adv[k] = nets[k]
+        else:
+            out["advance_unassigned"] = str(_q(pool))
     for _ in range(3):                                # avansas ne didesnis už atlyginimą - perteklius kitiems
         over = {k: adv[k] - nets[k] for k in nets if adv[k] > nets[k]}
         if not over:
@@ -918,13 +997,24 @@ def _unpaid_calc(r, m, s, npd_status):
         add = _spread(extra, rest, whole=True)
         for k, v in add.items():
             adv[k] += v
-    if owed and not nets:                             # DU mokamas tą patį mėnesį, bet dalis neišmokėta
-        nets = {c: ZERO for c, e in r.employees.items() if c in owed and not (e.end and e.end < s)}
+    # skola be paskutinio mėn. pajamų: išėję šiais metais (pvz. neišmokėtas galutinis atsiskaitymas) ir dirbantys, kurių
+    # paskutinio mėn. pajamų nėra (DU tą patį mėnesį, Sodroje dar nėra, visą mėnesį sirgo) - skola lieka, moka DokSkenas
+    ratio_of = {}
+    for code, g in owed.items():
+        e = r.employees.get(code)
+        if code in nets or g <= 0 or not e or (e.end and e.end.year < s.year):
+            continue
+        inc = (e.income.get((e.end.year, e.end.month), ZERO) if e.end else ZERO) or next(
+            (v for _, v in sorted(e.income.items(), reverse=True) if v > 0), ZERO)
+        mode, _ = _npd_verdict(npd_status.get(code) or {})
+        ratio_of[code] = (_net_full(inc, e.pension, e.npd_none or mode == "none", first_last) / inc
+                          if inc > 0 else Decimal("0.7"))
+        nets[code], incomes[code] = ZERO, ZERO
     arrears = {}                                      # anksčiau neišmokėta (bruto -> į rankas pagal paskutinį mėn.)
     for code in nets:
         g = owed.get(code, ZERO)
         if g > 0:
-            ratio = nets[code] / incomes[code] if incomes.get(code) else Decimal("0.7")
+            ratio = ratio_of.get(code) or (nets[code] / incomes[code] if incomes.get(code) else Decimal("0.7"))
             arrears[code] = _q(g * ratio)
     out["arrears_gross"] = str(sum((owed.get(c, ZERO) for c in nets), ZERO))
     total = ZERO
@@ -940,7 +1030,8 @@ def _unpaid_calc(r, m, s, npd_status):
                                "unpaid": str(unpaid), "prepaid": str(prepaid.get(code, ZERO)),
                                "advance_src": "diff" if adv.get(code, ZERO) > 0 else ""}
         total += unpaid
-    net_ahead = (ZERO if out.get("paid_last") else pool) - sum(owed.values(), ZERO)   # >0 avansai, <0 skola
+    un_g = Decimal((out.get("arrears_unassigned") or {}).get("gross") or "0")
+    net_ahead = (ZERO if out.get("paid_last") else pool) - sum(owed.values(), ZERO) - un_g   # >0 avansai, <0 skola
     out["paid_ahead"], out["total"], out["advance_pool"] = str(net_ahead), str(total), str(pool)
     return out
 
@@ -971,17 +1062,32 @@ def _settled(p, s):
     return not p.employed and p.end_date is not None and p.end_date >= s
 
 
-def _estimate_x(p, s):
-    """Paskutinio mėn. Sodros pajamų dar nėra - DU į rankas apytiksliai pagal mėnesinę algą (vartotojas tikrina)."""
+def _estimate_x(p, s, recent=None):
+    """
+    Paskutinio mėn. Sodros pajamų dar nėra - DU į rankas apytiksliai (vartotojas tikrina): paskutinių mėnesių pajamų
+    mediana, jei jos ne mažesnės už algą (priedai, priemokos kas mėnesį), kitaip - mėnesinė alga.
+    """
     base = p.base_amount or ZERO
     if (p.pay_form or "monthly") != "monthly" or base <= 0:
         return None
+    full = sorted(Decimal(str(v)) for v in (recent or []) if Decimal(str(v)) >= base * Decimal("0.9"))
+    if full:
+        base = full[len(full) // 2]
     ly, lm = _month_add(s.year, s.month, -1)
-    if p.start_date and p.start_date > date(ly, lm, 1):
-        return None                                   # pradėjo dirbti paskutinį mėnesį - dalies mėnesio nežinome
-    net = _net_full(base, bool(p.pension), p.npd_mode == "none", date(ly, lm, 1))
+    m0 = date(ly, lm, 1)
+    if p.start_date and p.start_date > m0:            # pradėjo paskutinį mėnesį - pagal darbo dienas (pr.-pn.)
+        if p.start_date >= s:
+            return None
+        try:
+            from ..work_calendar import is_holiday
+        except Exception:                               # noqa: BLE001 - be kalendoriaus - tik savaitgaliai
+            is_holiday = lambda d: False                # noqa: E731
+        days = [m0 + timedelta(days=i) for i in range((s - m0).days)]
+        work = [d for d in days if d.weekday() < 5 and not is_holiday(d)]
+        base = _q(base * Decimal(sum(1 for d in work if d >= p.start_date)) / Decimal(len(work) or 1))
+    net = _net_full(base, bool(p.pension), p.npd_mode == "none", m0)
     return {"income": str(base), "net": str(net), "advance": "0", "arrears": "0", "unpaid": str(net), "prepaid": "0",
-            "advance_src": "", "owed_months": [], "estimated": True}
+            "advance_src": "", "owed_months": [], "estimated": True, "recent": [str(v) for v in recent or []]}
 
 
 def _unpaid_of(p, x, edited=None):
@@ -1106,6 +1212,18 @@ def analyze(m):
     s = m.du_start
     last_y, last_m = _month_add(s.year, s.month, -1)
     existing = {p.person_code: p for p in m.people.all()}
+    # neišmokėta „pakeista ranka“, bet lygi anksčiau apskaičiuotai (dialogas išsaugojo nepakeistą) - ne rankinis pakeitimas:
+    # perskaičiuojant (pvz. po klaidos taisymo) imama nauja apskaičiuota suma
+    old_calc = ((m.summary or {}).get("unpaid_calc") or {}).get("people") or {}
+    for code, p in existing.items():
+        ox = old_calc.get(code)
+        if "unpaid_amount" in (p.edited or []) and ox and p.unpaid_amount is not None:
+            try:
+                same = abs(Decimal(str(ox.get("unpaid"))) - p.unpaid_amount) <= Decimal("0.01")
+            except (InvalidOperation, ValueError, TypeError):
+                same = False
+            if same:
+                p.edited = [k for k in p.edited if k != "unpaid_amount"]
     resume = _kind(m) == "resume"
     gap = resume_gap(m) if resume else []
     dok = _dok_months(m.company) if resume else set()
@@ -1113,6 +1231,7 @@ def analyze(m):
     not_employees = []                                  # S31 be pabaigos, bet nėra S29 ir pajamų (pvz. MB nariai)
     summed_hint = {}                                    # {asmens kodas: priežastis} - galbūt suminė apskaita (tik užuomina)
     summed_auto = {}                                    # {asmens kodas: priežastis} - suminė parinkta automatiškai
+    vacation_auto = {}                                  # {asmens kodas: paaiškinimas} - atostogų likutis apskaičiuotas
     try:
         npd_status, _ = _npd_detect(r)
     except Exception:                                   # noqa: BLE001 - užuomina, ne būtina
@@ -1189,6 +1308,12 @@ def analyze(m):
             summed_auto[code] = why_sum
         elif hint and not (e.end and e.end < s):
             summed_hint[code] = hint
+        # dirba mažiau nei metus: atostogų likutis = sukauptos dienos nuo darbo pradžios (jei atostogų dar neturėjo)
+        if e.start and s - timedelta(days=365) < e.start < s and not (e.end and e.end < s):
+            days = (s - e.start).days
+            auto["vacation_balance"] = _q(Decimal(p.annual_leave_days or 20) * days / 365)
+            vacation_auto[code] = f"Apskaičiuota nuo darbo pradžios {e.start.isoformat()} ({days} d.), jei atostogų dar " \
+                                  "neturėjo – jei turėjo, atimkite panaudotas dienas"
         mode, note = _npd_verdict(npd_status.get(code) or {})
         if mode and not e.npd_none:
             auto["npd_mode"] = mode
@@ -1227,7 +1352,8 @@ def analyze(m):
                 setattr(p, k, v)
         if not x and unpaid_calc.get("last_missing") and p.include and p.employed and not _settled(p, s) \
                 and not (p.end_date and p.end_date < s):
-            x = _estimate_x(p, s)                        # paskutinio mėn. Sodroje dar nėra - pagal algą
+            recent = [v for ym, v in sorted(e.income.items()) if ym < (s.year, s.month) and v > 0][-3:]
+            x = _estimate_x(p, s, recent)                # paskutinio mėn. Sodroje dar nėra - pagal algą / pajamas
             if x:
                 unpaid_calc["people"][code] = x
         if x and "unpaid_amount" not in (p.edited or []):
@@ -1260,6 +1386,7 @@ def analyze(m):
     want = _company_code(m)
     have_313 = {(f.year, f.month) for f in m.files.filter(form="GPM313")
                 if not (want and ffparse.company_code(f.content) not in ("", want))}   # kitos įmonės - neskaičiuojam
+    have_313 |= getattr(r, "manual_months", {}).get("gpm313", set())         # įvesta ranka
     active = [p for p in m.people.all() if p.include and p.employed]
     s29 = m.files.filter(form__in=("S29", "S31", "1-SD")).exists()
     today = timezone.localdate()
@@ -1300,6 +1427,7 @@ def analyze(m):
         "vdu_inputs": _vdu_inputs(r, m),
         "summed_hint": summed_hint,
         "summed_auto": summed_auto,
+        "vacation_auto": vacation_auto,
         "npd_check": npd_check, "grindys_check": grindys_check,
         "mva": str(_mva(s)),
         # S15 rekomenduojamas: GPM313 rodo darbdavio apmokėtas ligos dienas, o S15 neįkeltas
@@ -1310,6 +1438,7 @@ def analyze(m):
         "lag_guessed": bool(getattr(r, "lag_guessed", False)), "unpaid_calc": unpaid_calc,
         "gpm_ytd_calc": _safe(lambda: _gpm_ytd_calc(r, s, npd_status, _late_months(r, unpaid_calc)), {}),
         "analyze_v": ANALYZE_VERSION,
+        "choices": _fresh_summary(m).get("choices") or {},     # vartotojo pasirinkimai - išlieka (ir pakeisti analizės metu)
         "resume": ({"prev_start": (m.history or [{}])[-1].get("du_start"),
                     "last_dok": f"{max(dok)[0]}-{max(dok)[1]:02d}" if dok else None,
                     "gap": [f"{y}-{mo:02d}" for y, mo in gap],
@@ -1318,8 +1447,14 @@ def analyze(m):
                    "period": file_periods.get(f.id)} for f in m.files.all()],
         "history_from": f"{sam_need[0][0]}-{sam_need[0][1]:02d}-01" if sam_need else None,
         "checklist": {
-            "income": [{"ym": f"{y}-{mo:02d}", "ok": (y, mo) in have_sam} for y, mo in sam_need],
-            "gpm313": [{"ym": f"{y}-{mo:02d}", "ok": (y, mo) in have_313} for y, mo in g313_need],
+            "income": [{"ym": f"{y}-{mo:02d}", "ok": (y, mo) in have_sam,
+                        "manual": (y, mo) in getattr(r, "manual_months", {}).get("income", set()),
+                        "pending": (y, mo) in (getattr(r, "income_pending", None) or [])} for y, mo in sam_need],
+            "gpm313": [{"ym": f"{y}-{mo:02d}", "ok": (y, mo) in have_313,
+                        "manual": (y, mo) in getattr(r, "manual_months", {}).get("gpm313", set()),
+                        # paskutinio mėnesio GPM313 dar gali būti nepateikta (iki kito mėn. 15 d.)
+                        "pending": (y, mo) == (last_y, last_m) and today <= date(s.year, s.month, 15)}
+                       for y, mo in g313_need],
             "start_missing": [f"{p.first_name} {p.last_name}" for p in active if not p.start_date],
             "has_s31": m.files.filter(form__in=("S31", "S29")).exists(),
             # S31 nereikia, jei S29 yra ir visi Sodros pajamas gavę asmenys tebedirba (nėra atleistų be datos)
@@ -1330,8 +1465,18 @@ def analyze(m):
         },
         "checks": [{"ym": f"{y}-{mo:02d}", "gpm313_income": str(g5), "sam_income": str(inc), "gpm": str(gpm), "ok": ok}
                    for (y, mo), g5, inc, gpm, ok in r.checks],
-        "warnings": r.warnings + (["Nepavyko nustatyti, kada mokamas DU (trūksta GPM313 arba SAM) - "
-                                   "neišmokėtas sumas įveskite patys"] if r.lag is None else [])
+        "warnings": ([f"S50 neturi {', '.join(f'{y}-{mo:02d}' for y, mo in pend)} duomenų – tikriausiai mėnesio ataskaita "
+                      "Sodrai dar nepateikta (teikiama iki kito mėn. 15 d.). Įkelkite S50 po jos pateikimo (arba SAM už tą "
+                      "mėnesį), kitaip neišmokėta suma ir VDU bus netikslūs"]
+                     if (pend := [ym for ym in sorted(getattr(r, "income_pending", []) or []) if ym < (s.year, s.month)])
+                     else [])
+                    + r.warnings + (["Nepavyko nustatyti, kada mokamas DU (trūksta GPM313 arba SAM) - "
+                                   "neišmokėtas sumas įveskite patys"] if r.lag is None and not r.lag_ambiguous else [])
+                    + ([f"DU pradžios mėnuo ({s.year}-{s.month:02d}) jau baigėsi: jei ankstesnė programa jau išmokėjo "
+                        f"{_month_add(s.year, s.month, -1)[0]}-{_month_add(s.year, s.month, -1)[1]:02d} DU ir pateikė "
+                        f"{s.year}-{s.month:02d} GPM313 – įkelkite jį, kad to DU neišmokėtume antrą kartą"]
+                       if r.lag == 1 and (s.year, s.month) not in r.gpm313
+                       and date.today() >= date(*_month_add(s.year, s.month, 1), 1) else [])
                     + ([f"{', '.join(not_employees)}: yra S31, bet nėra S29 ir Sodros pajamų – greičiausiai MB nariai "
                         f"ar nebedirbantys. Į DU neįtraukti (jei dirba – pažymėkite „Dirba“)"] if not_employees else []),
         "gpm312_prev_years": sorted(r.gpm312),
@@ -1347,12 +1492,23 @@ def analyze(m):
         if lost:
             summary["warnings"].append(f"{', '.join(lost[:8])}: dirba DokSkene, bet naujose ataskaitose nerasti – "
                                        "įkelkite S31 / S29 (gal atleisti per pertrauką?) arba pridėkite ranka")
+    fresh_job = _fresh_summary(m).get("job") or {}
+    if fresh_job.get("rerun"):                          # analizės metu pakeista - fone bus paleista dar kartą
+        summary["job"] = fresh_job
     m.summary = summary
     m.save(update_fields=["summary", "updated_at"])
     return summary
 
 
 JOB_STALE_SECONDS = 600
+
+
+def _fresh_summary(m):
+    """summary iš DB (analizės metu vartotojas galėjo pakeisti pasirinkimus)."""
+    from docscanner_app.models import PayrollMigration
+    if not m.pk:
+        return m.summary or {}
+    return PayrollMigration.objects.filter(pk=m.pk).values_list("summary", flat=True).first() or m.summary or {}
 
 
 def job_running(m):
@@ -1373,8 +1529,12 @@ def analyze_async(m):
     Kol vyksta - summary.job = {state: running}; analyze() perrašo summary (job dingsta), klaida - {state: error}.
     Celery nepasiekiamas - analizuojama iš karto.
     """
-    if job_running(m):                                  # jau vyksta (pvz. kartojama užklausa) - antros nepaleidžiame
-        return m.summary
+    if job_running(m):                                  # jau vyksta - po jos paleisime dar kartą (nauji pakeitimai)
+        s = dict(m.summary or {})
+        s["job"] = dict(s.get("job") or {}, rerun=True)
+        m.summary = s
+        m.save(update_fields=["summary", "updated_at"])
+        return s
     s = dict(m.summary or {})
     s["job"] = {"state": "running", "since": timezone.now().isoformat(timespec="seconds")}
     m.summary = s
@@ -1398,7 +1558,15 @@ def run_analyze_job(migration_id):
     if not m:
         return
     try:
-        analyze(m)
+        for _ in range(3):                              # analizės metu vartotojas kažką pakeitė - dar kartą
+            analyze(m)
+            m.refresh_from_db()
+            if not ((m.summary or {}).get("job") or {}).get("rerun"):
+                break
+            s = dict(m.summary or {})
+            s.pop("job", None)
+            m.summary = s
+            m.save(update_fields=["summary", "updated_at"])
     except Exception as e:                              # noqa: BLE001 - klaidą parodome vartotojui
         logger.exception("Perėjimo analizė nepavyko: migration=%s", migration_id)
         m.refresh_from_db()
@@ -1469,6 +1637,20 @@ def remove_person(m, pid):
     p.edited = sorted(set(p.edited or []) | {"include", "employed"})
     p.save(update_fields=["include", "employed", "edited"])
     return p
+
+
+def set_lag(m, lag):
+    """Kada išmokamas DU (kai iš ataskaitų nenustatoma): 0 - tą patį mėnesį (paskutinis jau išmokėtas), 1 - kitą."""
+    _editable(m)
+    s = dict(m.summary or {})
+    s["choices"] = dict(s.get("choices") or {}, lag=int(lag))
+    m.summary = s
+    m.save(update_fields=["summary", "updated_at"])
+    for p in m.people.all():                          # rankiniai neišmokėtų pakeitimai - pagal naują pasirinkimą
+        if "unpaid_amount" in (p.edited or []):
+            p.edited = [k for k in p.edited if k != "unpaid_amount"]
+            p.save(update_fields=["edited"])
+    return analyze_async(m)
 
 
 def set_unpaid(m, items):
@@ -1567,7 +1749,7 @@ def update_person(m, pid, data):
     if calc.get("last_missing") and {"base_amount", "pay_form", "npd_mode", "pension", "employed"} & set(data):
         x = (calc.get("people") or {}).get(p.person_code)
         if not x or x.get("estimated"):                 # apytikslė neišmokėta - pagal naują algą
-            nx = _estimate_x(p, m.du_start) if p.employed else None
+            nx = _estimate_x(p, m.du_start, (x or {}).get("recent")) if p.employed else None
             calc.setdefault("people", {})
             if nx:
                 calc["people"][p.person_code] = nx
@@ -2281,7 +2463,8 @@ def confirm(m, user):
         """Išmokėjimo mėnuo: pagal poslinkį, bet atleidimo mėnesio DU (galutinis atsiskaitymas) - tą patį mėnesį."""
         if (y, mo) in r.paid_same_month:
             return y, mo
-        if lag and not (r.final_same_month and hist_e and hist_e.end and (hist_e.end.year, hist_e.end.month) == (y, mo)):
+        if lag and not (hist_e and r.final_same_by.get(hist_e.code, r.final_same_month) and hist_e.end
+                        and (hist_e.end.year, hist_e.end.month) == (y, mo)):
             return _month_add(y, mo, lag)
         return y, mo
 
@@ -2303,6 +2486,28 @@ def confirm(m, user):
     if resume:
         for run in _gap_drafts(m, gap):                 # pertraukos juodraščiai - skaičiuota kitoje programoje
             run.delete()
+    # paskutinio mėnesio DU dalis, išmokėta dar ankstesnėje programoje (avansai) - GPM313 neįtraukiama dar kartą
+    calc = ((m.summary or {}).get("unpaid_calc") or {}).get("people") or {}
+    calc_paid_last = bool(((m.summary or {}).get("unpaid_calc") or {}).get("paid_last"))
+    early_by_code = {}
+    for code, p in people.items():
+        x = calc.get(code)
+        if not x:
+            continue
+        pre = Decimal(x.get("prepaid") or x.get("advance") or "0")
+        early = (pre if _settled(p, s) or p.unpaid_amount is None or calc_paid_last
+                 else Decimal(x["net"]) - p.unpaid_amount)  # išėjęs po DU pradžios / išmokėta po perėjimo - sena programa
+        if early > 0:
+            early_by_code[code] = _q(early)
+    # neišmokėta perėjimo dieną (bus išmokėta DokSkene): istorijos mėnesio dalis -> GPM313 / GPM312 pagal FAKTINĘ išmokėjimo
+    # datą (susietas išmokėjimas), ne pagal numatytą mėnesį
+    hist_fields = {f.name for f in PayrollHistoryMonth._meta.get_fields()}
+    track_unpaid = {"unpaid_income", "unpaid_gpm", "payment"} <= hist_fields
+    owes = {c for c, p in people.items() if p.unpaid_amount and not _settled(p, s)}
+    owed_gross = {}                                     # {(kodas, metai, mėn.): neišmokėta bruto}
+    for c in ok:
+        for om in (calc_people.get(c) or {}).get("owed_months") or []:
+            owed_gross[(c, int(om["ym"][:4]), int(om["ym"][5:7]))] = Decimal(om["gross"])
     emp_objs = {}
     for code, p in people.items():
         e = _employee_for(m, p)
@@ -2318,7 +2523,7 @@ def confirm(m, user):
             if ((y, mo) >= (s.year, s.month) and not tail) or (resume and (y, mo) not in gap):
                 continue
             late = (code, y, mo) in moved
-            py, pm = (s.year, s.month) if late else (y, mo) if tail else paid_month(hist, y, mo)
+            py, pm = (s.year, s.month) if late and not track_unpaid else (y, mo) if tail else paid_month(hist, y, mo)
             if late:                                    # bus išmokėta DokSkene - GPM pagal NPD išmokant
                 P = None if p.npd_mode == "none" else _params(date(y, mo, 1))
                 gpm = _gpm_std(inc, P) if P is not None else _q(inc * Decimal("0.20"))
@@ -2333,29 +2538,26 @@ def confirm(m, user):
                 total = paid_total[(py, pm)]
                 gpm = _q(gpm_by_paid.get((py, pm), ZERO) * inc / total) if total else ZERO
             wd, wh = _worked_from(y, mo, p.start_date, p.end_date)
-            PayrollHistoryMonth.objects.update_or_create(
-                employee=e, year=y, month=mo,
-                defaults={"company": m.company, "income": inc, "gpm": gpm, "paid_year": py, "paid_month": pm,
-                          "worked_days": wd, "worked_hours": wh, "source": "sam"})
+            defaults = {"company": m.company, "income": inc, "gpm": gpm, "paid_year": py, "paid_month": pm,
+                        "worked_days": wd, "worked_hours": wh, "source": "sam"}
+            if track_unpaid:
+                un = ZERO
+                if code in owes and not tail:
+                    if late or (code, y, mo) in owed_gross:
+                        un = min(inc, owed_gross.get((code, y, mo), inc))      # anksčiau neišmokėta (skola)
+                    elif lag == 1 and (y, mo) == (last_y, last_m):
+                        un = max(inc - early_by_code.get(code, ZERO), ZERO)      # paskutinio mėn. DU
+                defaults.update(unpaid_income=_q(un), unpaid_gpm=_q(gpm * un / inc) if inc > 0 and un > 0 else ZERO,
+                                payment=None)
+            PayrollHistoryMonth.objects.update_or_create(employee=e, year=y, month=mo, defaults=defaults)
         _apply_gpm_ytd(m, p, e, {(y, mo) for c, y, mo in moved if c == code})
         _apply_vdu_months(m, p, e)
         if p.vacation_balance is not None and p.employed:
             set_vacation_balance(e, s - timedelta(days=1), p.vacation_balance, "Perkelta iš ankstesnės programos")
         _transition_absence(m, p, e)
 
-    # paskutinio mėnesio DU dalis, išmokėta dar ankstesnėje programoje (avansai) - GPM313 neįtraukiama dar kartą
-    calc = ((m.summary or {}).get("unpaid_calc") or {}).get("people") or {}
-    calc_paid_last = bool(((m.summary or {}).get("unpaid_calc") or {}).get("paid_last"))
-    paid_before = {}
-    for code, p in people.items():
-        x = calc.get(code)
-        if not x or code not in emp_objs:
-            continue
-        pre = Decimal(x.get("prepaid") or x.get("advance") or "0")
-        early = (pre if _settled(p, s) or p.unpaid_amount is None or calc_paid_last
-                 else Decimal(x["net"]) - p.unpaid_amount)  # išėjęs po DU pradžios / išmokėta po perėjimo - sena programa
-        if early > 0:
-            paid_before[str(emp_objs[code].id)] = str(_q(early))
+    # su susietu išmokėjimu GPM313 skaičiuoja neišmokėtą dalį pati - paid_before reikia tik senam būdui
+    paid_before = {} if track_unpaid else {str(emp_objs[c].id): str(v) for c, v in early_by_code.items() if c in emp_objs}
     m.summary = dict(m.summary or {}, paid_before=paid_before,
                      paid_late=sorted(f"{c}:{y}-{mo:02d}" for c, y, mo in moved))
 
@@ -2372,6 +2574,8 @@ def confirm(m, user):
                                    recipient_name=e.full_name, recipient_iban=e.iban or "", due_date=due,
                                    purpose=f"Darbo užmokestis už {last_y}-{last_m:02d}",
                                    breakdown={"4480": str(p.unpaid_amount)}))
+        if track_unpaid:                                # GPM313 / GPM312 - kai šis išmokėjimas bus faktiškai apmokėtas
+            PayrollHistoryMonth.objects.filter(employee=e, unpaid_income__gt=0).update(payment=obligations[-1])
         unpaid_total += p.unpaid_amount
     if lag == 1 and unpaid_total:
         hist_last = PayrollHistoryMonth.objects.filter(company=m.company, year=last_y, month=last_m)
@@ -2555,3 +2759,296 @@ def import_excel(m, file_obj):
         p.edited = sorted(edited)
         p.save()
     return upd, new, errors
+
+
+# ============================================================
+# Patvirtintų perėjimų perskaičiavimas dabartine analize
+# ============================================================
+
+def _recompute_snapshot(m):
+    from docscanner_app.models import PayrollPayment
+    people = {p.person_code: p for p in m.people.all()}
+    obl = PayrollPayment.objects.filter(company=m.company, run__isnull=True, kind__in=("employee", "gpm", "sodra"))
+    return {
+        "unpaid_total": str(sum((p.unpaid_amount or ZERO for p in people.values() if p.include), ZERO)),
+        "obligations": obl.count(),
+        "analyze_v": (m.summary or {}).get("analyze_v"),
+        "people": {c: {"name": f"{p.first_name} {p.last_name}", "include": p.include, "employed": p.employed,
+                       "base": str(p.base_amount) if p.base_amount is not None else None,
+                       "unpaid": str(p.unpaid_amount) if p.unpaid_amount is not None else None}
+                   for c, p in people.items()},
+    }
+
+
+def recompute_blockers(m):
+    """Kodėl patvirtinto perėjimo negalima perskaičiuoti automatiškai (tuščia - galima)."""
+    from docscanner_app.models import PayrollPayment, PayrollRun
+    if m.status != "confirmed":
+        return ["perėjimas nepatvirtintas"]
+    out = []
+    if _kind(m) == "resume":
+        out.append("perėjimas po pertraukos")
+    if m.mode != "full":
+        out.append("tik SDUP režimas")
+    if PayrollRun.objects.filter(company=m.company, status__in=("approved", "paid", "closed")).exists():
+        out.append("DokSkene jau yra patvirtintų DU")
+    if PayrollPayment.objects.filter(company=m.company, run__isnull=True, kind__in=("employee", "gpm", "sodra"),
+                                     allocations__isnull=False).exists():
+        out.append("perėjimo išmokėjimai jau susieti su mokėjimais")
+    return out
+
+
+def recompute_confirmed(m, apply=False, user=None):
+    """
+    Patvirtintą perėjimą perskaičiuoti dabartine analize (senos versijos neskaičiavo neišmokėtos ir kt.):
+    atšaukiama -> analizuojama -> patvirtinama iš naujo vienoje transakcijoje. Vartotojo pakeitimai lieka,
+    darbuotojai, sutartys ir DAS nekeičiami. apply=False - tik parodo, kas pasikeistų (transakcija atmetama).
+    Jei reikia vartotojo sprendimo (pvz. kada mokamas DU) - patvirtinama su numatytuoju ir pažymima
+    summary["recomputed"]["review"] (Apžvalgoje - „Perėjime reikia patikslinti“).
+    -> {"status": "ok" | "skip" | "error", "reason", "before", "after", "review", "changes"}
+    """
+    blockers = recompute_blockers(m)
+    if blockers:
+        return {"status": "skip", "reason": "; ".join(blockers)}
+    before = _recompute_snapshot(m)
+    old_v = (m.summary or {}).get("analyze_v")
+    out = {"status": "ok", "before": before}
+    try:
+        with transaction.atomic():
+            reopen(m)
+            analyze(m)
+            m.refresh_from_db()
+            calc = (m.summary or {}).get("unpaid_calc") or {}
+            review = []
+            if calc.get("lag_ambiguous") and calc.get("lag_choice") is None:
+                review.append({"code": "lag", "text": "Nurodykite, kada išmokamas DU (tą patį ar kitą mėnesį)"})
+            if (calc.get("advance_q") or {}).get("answer") is None and calc.get("advance_q"):
+                q = calc["advance_q"]
+                review.append({"code": "advance", "ym": q["ym"], "amount": q["amount"],
+                               "text": f"{q['ym']} išmokėta {q['amount']} € daugiau, nei priskaičiuota pagal Sodrą. "
+                               f"Ar tai avansas už {q['ym']}?"})
+            if calc.get("advance_unassigned") or calc.get("arrears_unassigned"):
+                review.append({"code": "unassigned", "text": "Dalis jau išmokėtų / neišmokėtų sumų nepriskirta darbuotojams – "
+                               "patikrinkite neišmokėtas sumas"})
+            if calc.get("missing"):
+                review.append({"code": "missing", "text": "Trūksta GPM313 / S50 už " + ", ".join(calc["missing"])
+                               + " – neišmokėta gali būti netiksli"})
+            confirm(m, user or getattr(m.company, "user", None))
+            m.refresh_from_db()
+            after = _recompute_snapshot(m)
+            changes = []                                # darbuotojo kortelės (sutarties) perskaičiavimas nekeičia
+            for c, a in after["people"].items():
+                b = before["people"].get(c)
+                if b is None:
+                    if a["include"] and a["employed"]:
+                        changes.append(f"{a['name']}: naujas dirbantis darbuotojas")
+                    continue
+                if (b["include"] and b["employed"]) != (a["include"] and a["employed"]):
+                    changes.append(f"{a['name']}: {'dirba' if a['include'] and a['employed'] else 'nebedirba / neįtrauktas'}"
+                                   " (anksčiau – priešingai) – patikrinkite darbuotojo kortelę")
+                elif b["base"] != a["base"] and a["include"] and a["employed"]:
+                    changes.append(f"{a['name']}: alga {b['base']} → {a['base']} – sutartyje liko sena")
+            if changes:
+                review.append({"code": "people", "text": "Pasikeitė darbuotojų duomenys: " + "; ".join(changes[:10])})
+            m.summary = dict(m.summary or {}, recomputed={
+                "at": timezone.now().isoformat(), "from_v": old_v, "review": review,
+                "unpaid_before": before["unpaid_total"], "unpaid_after": after["unpaid_total"]})
+            m.save(update_fields=["summary", "updated_at"])
+            out.update(after=after, review=review, changes=changes)
+            if not apply:
+                transaction.set_rollback(True)
+    except Exception as e:                              # noqa: BLE001 - perėjimas lieka koks buvo
+        logger.exception("Perėjimo perskaičiavimas nepavyko: migration=%s", m.id)
+        out = {"status": "error", "reason": f"{e.__class__.__name__}: {e}"[:300], "before": before}
+    m.refresh_from_db()
+    return out
+
+
+def recompute_review_done(m, code=None):
+    """Vartotojas patikslino (arba uždarė pranešimą): code=None - visi."""
+    rc = dict((m.summary or {}).get("recomputed") or {})
+    rc["review"] = [x for x in rc.get("review") or [] if code and x.get("code") != code]
+    m.summary = dict(m.summary or {}, recomputed=rc)
+    m.save(update_fields=["summary", "updated_at"])
+
+
+def recompute_set_advance(m, ym_key, answer, user=None):
+    """Patvirtintame perėjime: paskutinio mėn. permoka - avansas ar ne -> perskaičiuojama iš naujo."""
+    if answer not in ("yes", "no") or not re.fullmatch(r"\d{4}-\d{2}", str(ym_key or "")):
+        raise ValueError("Neteisingas pasirinkimas")
+    s = dict(m.summary or {})
+    ch = dict(s.get("choices") or {})
+    ch["advance"] = dict(ch.get("advance") or {}, **{ym_key: answer})
+    s["choices"] = ch
+    m.summary = s
+    m.save(update_fields=["summary", "updated_at"])
+    res = recompute_confirmed(m, apply=True, user=user)
+    if res["status"] != "ok":
+        raise ValueError(f"Nepavyko perskaičiuoti: {res.get('reason')}")
+    return res
+
+
+def recompute_set_lag(m, lag, user=None):
+    """Patvirtintame perėjime vartotojas nurodė, kada mokamas DU -> perskaičiuojama iš naujo su šiuo pasirinkimu."""
+    if int(lag) not in (0, 1):
+        raise ValueError("Neteisingas pasirinkimas")
+    s = dict(m.summary or {})
+    s["choices"] = dict(s.get("choices") or {}, lag=int(lag))
+    m.summary = s
+    m.save(update_fields=["summary", "updated_at"])
+    res = recompute_confirmed(m, apply=True, user=user)
+    if res["status"] != "ok":
+        raise ValueError(f"Nepavyko perskaičiuoti: {res.get('reason')}")
+    return res
+
+
+def set_manual(m, kind, items):
+    """
+    Trūkstamų mėnesių sumos ranka (kai failo nėra): items = {"YYYY-MM": reikšmės arba None (pašalinti)}.
+    kind="gpm313": {"g5": išmokėta bruto, "gpm": GPM}; kind="income": {asmens kodas: Sodros pajamos}.
+    Išlieka perskaičiuojant (summary.choices.manual); po išsaugojimo - viena analizė fone.
+    """
+    _editable(m)
+    if kind not in ("gpm313", "income") or not isinstance(items, dict):
+        raise ValueError("Neteisingi duomenys")
+
+    def num(v, label):
+        if v in (None, ""):
+            return None
+        try:
+            d = Decimal(str(v).replace(",", ".").replace(" ", "")).quantize(Decimal("0.01"))
+        except (InvalidOperation, ValueError):
+            raise ValueError(f"Neteisinga suma: {label}")
+        if d < 0 or d > Decimal("10000000"):
+            raise ValueError(f"Neteisinga suma: {label}")
+        return str(d)
+
+    s = dict(m.summary or {})
+    ch = dict(s.get("choices") or {})
+    man = {k: dict(v) for k, v in (ch.get("manual") or {}).items()}
+    bucket = dict(man.get(kind) or {})
+    for ym_key, values in items.items():
+        if not re.fullmatch(r"\d{4}-\d{2}", str(ym_key or "")):
+            raise ValueError("Neteisingas mėnuo")
+        if values is None:
+            bucket.pop(ym_key, None)
+        elif kind == "gpm313":
+            g5, gpm = num(values.get("g5"), f"{ym_key} išmokėta"), num(values.get("gpm"), f"{ym_key} GPM")
+            if g5 is None and gpm is None:
+                bucket.pop(ym_key, None)
+                continue
+            if g5 is None:
+                raise ValueError(f"{ym_key}: įveskite, kiek išmokėta (bruto); jei tą mėnesį nieko nemokėjote – 0")
+            if gpm is not None and Decimal(gpm) > Decimal(g5):
+                raise ValueError(f"{ym_key}: GPM negali būti didesnis už išmokėtą sumą")
+            bucket[ym_key] = {"g5": g5, "gpm": gpm or "0"}
+        else:
+            vals = {str(c): num(v, f"{ym_key} {c}") for c, v in (values or {}).items()}
+            vals = {c: v for c, v in vals.items() if v is not None}
+            if vals:
+                bucket[ym_key] = vals
+            else:
+                bucket.pop(ym_key, None)
+    man[kind] = bucket
+    ch["manual"] = man
+    s["choices"] = ch
+    m.summary = s
+    m.save(update_fields=["summary", "updated_at"])
+    analyze_async(m)
+
+
+def set_advance_answer(m, ym_key, answer):
+    """Paskutinio mėn. permoka: „yes“ - avansas (vartotojas paskirsto), „no“ - ligos dienos / kitos išmokos."""
+    _editable(m)
+    if answer not in ("yes", "no") or not re.fullmatch(r"\d{4}-\d{2}", str(ym_key or "")):
+        raise ValueError("Neteisingas pasirinkimas")
+    s = dict(m.summary or {})
+    ch = dict(s.get("choices") or {})
+    ch["advance"] = dict(ch.get("advance") or {}, **{ym_key: answer})
+    s["choices"] = ch
+    m.summary = s
+    m.save(update_fields=["summary", "updated_at"])
+    analyze_async(m)
+
+
+# ============================================================
+# Pertrauka: DU DokSkene neskaičiuotas (skaičiuota kita programa) - atpažinimas ir atnaujinimas
+# ============================================================
+
+GAP_SNOOZE_DAYS = 14
+
+
+def gap_state(company, today=None):
+    """
+    Ar DU DokSkene praleistas: pirmas nepatvirtintas mėnuo M nuo DU pradžios, o jau baigėsi ir M+1 (vartotojas galėjo
+    tik vėluoti - todėl ne iškart po 15 d.). -> None arba {first, months, new_start, mode, can_snooze}
+    mode: "move" - DokSkene dar nėra patvirtintų DU (perkeliama to paties perėjimo pradžia), "resume" - naujas perėjimas
+    pertraukos mėnesiams (ankstesni patvirtinti mėnesiai lieka). Duomenys iš pirmo perėjimo naudojami abiem atvejais.
+    """
+    from docscanner_app.models import PayrollMigration
+    from ..readiness import external_months
+    m = PayrollMigration.objects.filter(company=company, status="confirmed").order_by("-confirmed_at").first()
+    if m is None or m.mode != "full":
+        return None
+    today = today or timezone.localdate()
+    dok, ext = _dok_months(company), set(external_months(company) or [])
+    cur = (today.year, today.month)
+    y, mo = m.du_start.year, m.du_start.month
+    first = None
+    while (y, mo) < cur:
+        if (y, mo) not in dok and (y, mo) not in ext:
+            first = (y, mo)
+            break
+        y, mo = _month_add(y, mo, 1)
+    if first is None or today < date(*_month_add(*_month_add(*first, 1), 1), 1):
+        return None                                     # M+1 dar nesibaigė - gal tik vėluoja
+    snooze = (m.summary or {}).get("gap_snooze") or {}
+    if snooze.get("ym") == f"{first[0]}-{first[1]:02d}" and snooze.get("until") and today.isoformat() < snooze["until"]:
+        return None
+    months, y, mo = [], first[0], first[1]
+    while (y, mo) < cur:
+        if (y, mo) not in dok:
+            months.append(f"{y}-{mo:02d}")
+        y, mo = _month_add(y, mo, 1)
+    return {"first": f"{first[0]}-{first[1]:02d}", "months": months, "new_start": f"{cur[0]}-{cur[1]:02d}-01",
+            "mode": "resume" if dok else "move", "migration_id": m.id}
+
+
+def gap_snooze(company, days=GAP_SNOOZE_DAYS):
+    """„Skaičiuosiu dabar“ / „Primink vėliau“ - pranešimas apie šį mėnesį nerodomas `days` dienų."""
+    st = gap_state(company)
+    if not st:
+        return None
+    from docscanner_app.models import PayrollMigration
+    m = PayrollMigration.objects.get(id=st["migration_id"])
+    m.summary = dict(m.summary or {}, gap_snooze={
+        "ym": st["first"], "until": (timezone.localdate() + timedelta(days=days)).isoformat()})
+    m.save(update_fields=["summary", "updated_at"])
+    return st
+
+
+@transaction.atomic
+def gap_resolve(company, start=None):
+    """
+    „Atnaujinti perėjimą nuo …“: be patvirtintų DU - to paties perėjimo pradžia perkeliama (vartotojo įvesti duomenys
+    lieka, įkeliamos naujos ataskaitos); su patvirtintais - naujas perėjimas pertraukos mėnesiams (start_resume).
+    -> perėjimas (juodraštis), kurį vartotojas užbaigia „Perėjimas“ puslapyje.
+    """
+    from docscanner_app.models import PayrollMigration
+    st = gap_state(company) or {}
+    m = PayrollMigration.objects.filter(company=company, status="confirmed").order_by("-confirmed_at").first()
+    if m is None:
+        raise ValueError("Patvirtinto perėjimo nėra")
+    d = start or date.fromisoformat(st.get("new_start") or timezone.localdate().replace(day=1).isoformat())
+    d = d.replace(day=1)
+    if _dok_months(company):
+        return start_resume(m, d)
+    reopen(m)
+    m.refresh_from_db()
+    s = dict(m.summary or {})
+    s.pop("gap_snooze", None)
+    m.summary = s
+    m.save(update_fields=["summary", "updated_at"])
+    set_start(m, d)
+    m.refresh_from_db()
+    return m

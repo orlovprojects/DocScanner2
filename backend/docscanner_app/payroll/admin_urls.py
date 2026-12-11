@@ -16,4 +16,5 @@ urlpatterns = [
     path("migrations/", mig.admin_du_migrations),
     path("migrations/<int:pk>/dry-run/", mig.admin_du_migration_dry_run),
     path("migrations/<int:pk>/bundle/", mig.admin_du_migration_bundle),
+    path("migrations/<int:pk>/recompute/", mig.admin_du_migration_recompute),
 ]

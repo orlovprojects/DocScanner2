@@ -1283,6 +1283,35 @@ class PayrollAdvancesView(PayrollCompanyMixin, APIView):
         return Response({"created": len(created), "skipped": skipped})
 
 
+class PayrollEmployeeDebtView(PayrollCompanyMixin, APIView):
+    """
+    Įmonės skola darbuotojui (pvz. senas neišmokėtas atlyginimas) - išmokėjimas be DU skaičiavimo.
+    POST {employee, amount, purpose, declare_gross?, declare_gpm?, year?, month?};  DELETE <pk>
+    """
+
+    def post(self, request):
+        from .payments import create_employee_debt
+        company = self.get_company()
+        e = Employee.objects.filter(id=request.data.get("employee"), company=company).first()
+        if e is None:
+            raise ValidationError("Pasirinkite darbuotoją")
+        try:
+            p = create_employee_debt(company, e, request.data.get("amount"), request.data.get("purpose") or "",
+                                     request.data.get("declare_gross"), request.data.get("declare_gpm"),
+                                     year=request.data.get("year"), month=request.data.get("month"))
+        except ValueError as ex:
+            raise ValidationError(str(ex))
+        return Response({"id": p.id}, status=drf_status.HTTP_201_CREATED)
+
+    def delete(self, request, pk):
+        from .payments import delete_employee_debt
+        try:
+            delete_employee_debt(_payment_or_404(self.get_company(), pk))
+        except ValueError as ex:
+            raise ValidationError(str(ex))
+        return Response(status=drf_status.HTTP_204_NO_CONTENT)
+
+
 class PayrollPaymentLinkView(PayrollCompanyMixin, APIView):
     """POST {transaction_id, amount?} - susieti banko išlaidą su DU mokėjimu rankiniu būdu."""
 
@@ -1629,6 +1658,15 @@ def _summed_default(m):
     return {"months": st.summed_period_months or 3, "start": f"{py}-{pm:02d}-01"}
 
 
+def _gap_safe(m):
+    from .migration.services import gap_state
+    try:
+        return gap_state(m.company)
+    except Exception:                                     # noqa: BLE001 - puslapis turi atsidaryti
+        logger.warning("gap_state nepavyko: migration=%s", m.id, exc_info=True)
+        return None
+
+
 def _migration_payload(m, only=None):
     """only=[id] - tik pakeisti darbuotojai (partial: true) - greitas atsakymas redaguojant vieną darbuotoją."""
     from .lpk import all_clusters, all_professions
@@ -1656,6 +1694,7 @@ def _migration_payload(m, only=None):
             "npd_mode": p.npd_mode, "base_amount": p.base_amount, "vacation_balance": p.vacation_balance,
             "grindys_exempt_reason": getattr(p, "grindys_exempt_reason", None),
             "unpaid_amount": p.unpaid_amount, "unpaid_edited": "unpaid_amount" in (p.edited or []),
+            "vacation_edited": "vacation_balance" in (p.edited or []),
             "include": p.include, "employee": p.employee_id,
             "employed": p.employed, "pay_form": p.pay_form, "weekly_hours": p.weekly_hours,
             "work_time_mode": getattr(p, "work_time_mode", "01"),
@@ -1724,6 +1763,7 @@ def _migration_payload(m, only=None):
             "sodra_entries": sodra_entries(m) if m.status == "sdup_ready" else [],
             "sodra_entries_all": sodra_entries(m, only_new=False) if m.status == "sdup_ready" else [],
             "summary": m.summary or {}, "people": people, "partial": only is not None,
+            "gap": _gap_safe(m) if m.status == "confirmed" and only is None else None,
             "other_payments": list(m.other_payments.values("id", "person_code", "name", "year", "income_code",
                                                           "amount", "rate", "gpm"))}
 
@@ -1737,6 +1777,32 @@ class PayrollMigrationExcelView(PayrollCompanyMixin, APIView):
                             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         resp["Content-Disposition"] = 'attachment; filename="du_perejimas_darbuotojai.xlsx"'
         return resp
+
+
+class PayrollGapView(PayrollCompanyMixin, APIView):
+    """
+    Pertrauka (DU DokSkene neskaičiuotas, skaičiuota kita programa) - Apžvalgos pranešimui.
+    GET -> {"gap": null | {first, months, new_start, mode}};  POST {action: snooze} | {action: resolve, start?}
+    """
+    def get(self, request):
+        from .migration.services import gap_state
+        return Response({"gap": gap_state(self.get_company())})
+
+    def post(self, request):
+        from .migration import services as ms
+        company = self.get_company()
+        a = request.data.get("action")
+        try:
+            if a == "snooze":
+                ms.gap_snooze(company)
+                return Response({"gap": None})
+            if a == "resolve":
+                start = request.data.get("start")
+                m = ms.gap_resolve(company, _date.fromisoformat(start) if start else None)
+                return Response({"gap": None, "migration_id": m.id})
+        except ValueError as e:
+            return Response({"detail": str(e)}, status=400)
+        return Response({"detail": "Nežinomas veiksmas"}, status=400)
 
 
 class PayrollMigrationView(PayrollCompanyMixin, APIView):
@@ -1812,6 +1878,22 @@ class PayrollMigrationView(PayrollCompanyMixin, APIView):
                 ms.set_unpaid(m, request.data.get("items") or {})
             elif a == "unpaid_reset":
                 ms.reset_unpaid(m)
+            elif a == "set_lag":                        # kada išmokamas DU (kai iš ataskaitų nenustatoma)
+                ms.set_lag(m, int(request.data["lag"]))
+            elif a == "manual_set":                     # trūkstamo mėnesio sumos ranka (nėra failo)
+                ms.set_manual(m, request.data.get("kind"), request.data.get("items") or {})
+            elif a == "set_advance":                    # paskutinio mėn. permoka - avansas ar ne
+                ms.set_advance_answer(m, request.data.get("ym"), request.data.get("answer"))
+            elif a == "review_lag":                     # patvirtintas perėjimas perskaičiuotas: kada išmokamas DU
+                ms.recompute_set_lag(m, int(request.data["lag"]), user=request.user)
+            elif a == "review_advance":                 # patvirtintas perėjimas: permoka - avansas ar ne
+                ms.recompute_set_advance(m, request.data.get("ym"), request.data.get("answer"), user=request.user)
+            elif a == "gap_snooze":                     # pertrauka: „Skaičiuosiu dabar“
+                ms.gap_snooze(m.company)
+            elif a == "gap_resolve":                    # pertrauka: atnaujinti perėjimą nuo naujos datos
+                m = ms.gap_resolve(m.company)
+            elif a == "review_dismiss":                 # „Perėjime reikia patikslinti“ - peržiūrėta
+                ms.recompute_review_done(m, request.data.get("code"))
             elif a == "remove_file":
                 ms.remove_file(m, int(request.data["id"]))
                 ms.analyze_async(m)

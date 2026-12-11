@@ -2792,6 +2792,51 @@ def _employee_months(company, run, st):
     return out
 
 
+def _hist_tracks_unpaid():
+    from docscanner_app.models import PayrollHistoryMonth
+    return {"unpaid_income", "unpaid_gpm", "payment"} <= {f.name for f in PayrollHistoryMonth._meta.get_fields()}
+
+
+def unpaid_paid_parts(company, year, month=None):
+    """
+    Neišmokėtos perėjimo dieną sumos (perkelta istorija, susieta su išmokėjimu) ir skolos darbuotojui su nurodytu
+    bruto / GPM - FAKTIŠKAI išmokėta per mėnesį (month=None - per metus). Dalinis mokėjimas - proporcingai.
+    -> [(pajamos, gpm, diena, darbuotojas, employee_id, mėnuo)]
+    """
+    from docscanner_app.models import PaymentAllocation, PayrollHistoryMonth, PayrollPayment
+    qs = PaymentAllocation.objects.filter(kind="payroll", payroll_payment__company=company,
+                                          payroll_payment__run__isnull=True, payroll_payment__kind="employee",
+                                          status__in=("auto", "confirmed", "manual"))
+    out = []
+    by_payment = {}
+    for a in qs.select_related("payroll_payment__employee"):
+        d = a.effective_payment_date
+        if not d or d.year != year or (month is not None and d.month != month):
+            continue
+        by_payment.setdefault(a.payroll_payment_id, (a.payroll_payment, []))[1].append((d, a.amount))
+    tracked = _hist_tracks_unpaid()
+    pay_fields = {f.name for f in PayrollPayment._meta.get_fields()}
+    for pid, (p, parts) in by_payment.items():
+        if not p.amount:
+            continue
+        gross = gpm = Decimal("0")
+        if tracked:
+            for h in PayrollHistoryMonth.objects.filter(payment=p):
+                gross += h.unpaid_income
+                gpm += h.unpaid_gpm
+        if "declare_gross" in pay_fields and p.declare_gross:
+            gross += p.declare_gross
+            gpm += p.declare_gpm or Decimal("0")
+        if not gross and not gpm:
+            continue
+        name = p.employee.full_name if p.employee_id else p.recipient_name
+        for d, amt in parts:
+            k = min(amt / p.amount, Decimal("1"))
+            out.append(((gross * k).quantize(Decimal("0.01")), (gpm * k).quantize(Decimal("0.01")), d.day, name,
+                        p.employee_id, d.month))
+    return out
+
+
 def gpm313_totals(company, year, month):
     """
     5-7 laukeliai pagal FAKTINES išmokėjimo datas (banko išrašas / rankinė žyma), jei jų nėra - pagal planines.
@@ -2848,25 +2893,50 @@ def gpm313_totals(company, year, month):
     mig = PayrollMigration.objects.filter(company=company, status="confirmed").first()
     # perėjimas: paskutinio mėnesio DU dalis (avansai) išmokėta dar ankstesnėje programoje - jau jos GPM313
     paid_last = ((mig.summary or {}).get("unpaid_calc") or {}).get("paid_last") if mig else None
+    paid_before = ((mig.summary or {}).get("paid_before") or {}) if mig else {}
     if paid_last == f"{year}-{month:02d}":
         warnings.append(f"GPM313 už {paid_last} jau pateikė ankstesnė programa – teikite tik patikslintą, "
                         "jei DokSkene šį mėnesį išmokėjote dar ką nors")
     before_ym = (mig.du_start.year - (mig.du_start.month == 1), (mig.du_start.month - 2) % 12 + 1) if mig else None
+    tracked = _hist_tracks_unpaid()
     for h in PayrollHistoryMonth.objects.filter(company=company, paid_year=year, paid_month=month).select_related("employee"):
-        p = (PayrollPayment.objects.filter(company=company, run__isnull=True, kind="employee", employee=h.employee)
-             .filter(Q(year=h.year, month=h.month) | Q(purpose__endswith=f"{h.year}-{h.month:02d}")).first())
+        un_inc, un_gpm = (h.unpaid_income, h.unpaid_gpm) if tracked else (Decimal("0"), Decimal("0"))
+        if tracked and h.payment_id:
+            # dalis, išmokėta dar ankstesnėje programoje (avansas) - ją jau deklaravo ankstesnė programa
+            if h.income - un_inc <= Decimal("0.01") and h.gpm - un_gpm <= Decimal("0.01"):
+                continue
+            if (h.year, h.month) == before_ym:
+                continue
+        p = None if tracked and h.payment_id else (
+            PayrollPayment.objects.filter(company=company, run__isnull=True, kind="employee", employee=h.employee)
+            .filter(Q(year=h.year, month=h.month) | Q(purpose__endswith=f"{h.year}-{h.month:02d}")).first())
         day = st.salary_day or 10
         if p is not None:
             dates, planned = _payment_dates(p)
             day = dates[-1][0].day
             if planned:
                 planned_names.append(h.employee.full_name)
-        early = Decimal(str(paid_before.get(str(h.employee_id)) or "0")) if (h.year, h.month) == before_ym else Decimal("0")
-        g5 += max(h.income - early, Decimal("0"))
+        early = (Decimal(str(paid_before.get(str(h.employee_id)) or "0"))
+                 if (h.year, h.month) == before_ym and not tracked else Decimal("0"))
+        g5 += max(h.income - un_inc - early, Decimal("0"))
         if day <= 15:
-            g6 += h.gpm
+            g6 += h.gpm - un_gpm
         else:
-            g7 += h.gpm
+            g7 += h.gpm - un_gpm
+    # neišmokėta perėjimo dieną / skola darbuotojui: į GPM313 - tą mėnesį, kai FAKTIŠKAI išmokėta (banko išrašas ar žyma)
+    for income, gpm, day, *_ in unpaid_paid_parts(company, year, month):
+        g5 += income
+        if day <= 15:
+            g6 += gpm
+        else:
+            g7 += gpm
+    first_d, last_d = month_bounds(year, month)
+    waiting = [p.recipient_name for p in PayrollPayment.objects.filter(
+        company=company, run__isnull=True, kind="employee", due_date__lte=last_d).exclude(status__in=("paid", "cancelled"))
+        if (tracked and p.history_months.exists()) or getattr(p, "declare_gross", None)]
+    if waiting:
+        warnings.append("Neišmokėta (dar nepažymėta kaip sumokėta): " + ", ".join(sorted(set(waiting))[:10])
+                        + " – į GPM313 pateks tą mėnesį, kai išmokėsite")
 
     if planned_names:
         warnings.append("Ne visi mokėjimai pažymėti (banko išrašas neįkeltas) - naudojamos planinės datos: "
@@ -3429,12 +3499,25 @@ def gpm312_rows(company, year):
 
     # perkelta iš ankstesnės programos (išmokėta šiais metais)
     from docscanner_app.models import PayrollHistoryMonth, PayrollMigrationOtherPayment
+    tracked = _hist_tracks_unpaid()
     for h in PayrollHistoryMonth.objects.filter(company=company, paid_year=year).select_related("employee"):
         people[h.employee_id] = h.employee
-        acc[(h.employee_id, "01", "")]["amount"] += h.income
-        acc[(h.employee_id, "01", "")]["gpm"] += h.gpm
-        monthly[h.paid_month][0] += h.income
-        monthly[h.paid_month][1] += h.gpm
+        inc = h.income - (h.unpaid_income if tracked else Decimal("0"))
+        gpm = h.gpm - (h.unpaid_gpm if tracked else Decimal("0"))
+        acc[(h.employee_id, "01", "")]["amount"] += inc
+        acc[(h.employee_id, "01", "")]["gpm"] += gpm
+        monthly[h.paid_month][0] += inc
+        monthly[h.paid_month][1] += gpm
+    # neišmokėta perėjimo dieną / skola darbuotojui - pagal faktinę išmokėjimo datą
+    from docscanner_app.models import Employee
+    for income, gpm, _day, _name, emp_id, mo in unpaid_paid_parts(company, year):
+        if not emp_id:
+            continue
+        people.setdefault(emp_id, Employee.objects.get(id=emp_id))
+        acc[(emp_id, "01", "")]["amount"] += income
+        acc[(emp_id, "01", "")]["gpm"] += gpm
+        monthly[mo][0] += income
+        monthly[mo][1] += gpm
 
     rows = []
     for (eid, code, nat), v in sorted(acc.items(), key=lambda kv: (people[kv[0][0]].last_name, kv[0][1], kv[0][2])):

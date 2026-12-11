@@ -8,6 +8,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date
+from itertools import product
 from decimal import Decimal
 
 ZERO = Decimal("0")
@@ -72,7 +73,10 @@ class Reconstruction:
     s15: list = field(default_factory=list)          # nedarbingumo pažymėjimai (S15)
     sick_suspect: list = field(default_factory=list) # (y, m) pajamų mėnesiai, kai GPM313 rodo darbdavio apmokėtą ligą
     final_same_month: bool = True                    # atleistiems galutinis atsiskaitymas - atleidimo mėnesį (ne kitą)
+    final_same_by: dict = field(default_factory=dict)  # {kodas: True/False} - nustatyta kiekvienam išėjusiam atskirai
     paid_same_month: set = field(default_factory=set)  # mėnesiai, kurių DU išmokėtas tą patį mėnesį (pvz. gruodis)
+    lag_ambiguous: bool = False                      # tą patį / kitą mėnesį - sutampa vienodai (vienodos sumos)
+    lag_reason: str = "equal"                        # equal - sumos vienodos; no_313 - nėra GPM313
     lag_guessed: bool = False                        # poslinkis nustatytas apytiksliai (GPM313 nesutapo nė vieną mėnesį)
     month_diffs: list = field(default_factory=list)  # [{ym, g5, inc, diff, sick}] - GPM313 išmokėta minus pagal Sodrą
 
@@ -127,7 +131,51 @@ def _merge_foreign(r):
         r.warnings.append(f"{dst.first_name} {dst.last_name}: įrašai su SD numeriu {sd_code[2:]} sujungti su asmens kodu")
 
 
-def build(parsed_list):
+def _final_by_leaver(r, paid_in, end_ym):
+    """
+    Galutinis atsiskaitymas - kiekvienam išėjusiam atskirai: atleidimo mėnesį ar kitą (įmonės dažnai moka iškart,
+    bet atleistiems paskutinėmis mėnesio dienomis - kitą mėnesį). Parenkama derinys, kuriam GPM313 artimiausi.
+    Išėjusiems paskutinį mėnesį (kito mėn. GPM313 nėra) - pagal išmoktą taisyklę (diena mėnesyje).
+    """
+    months = sorted(r.gpm313)
+    lo, hi = months[0], months[-1]
+
+    def nxt(ym):
+        return (ym[0] + (ym[1] == 12), ym[1] % 12 + 1)
+    inr = [e for e in r.employees.values() if e.end and lo <= end_ym(e) and nxt(end_ym(e)) <= hi
+           and e.income.get(end_ym(e), ZERO) > 0]
+    if not inr or len(inr) > 10:
+        return
+    dflt = r.final_same_month
+
+    def dist(by):
+        return sum((abs(paid_in(ym, 1, by=by) - g["G5"]) for ym, g in r.gpm313.items() if g["G5"] > 0), ZERO)
+    def exact(by):                                    # tiksliai sutampančių mėnesių skaičius
+        return sum(1 for ym, g in r.gpm313.items() if g["G5"] > 0 and abs(paid_in(ym, 1, by=by) - g["G5"]) <= TOL)
+    base, base_x = dist({}), exact({})
+    best, best_d, best_x, best_dev = {}, base, base_x, 0
+    for combo in product((True, False), repeat=len(inr)):
+        by = {e.code: c for e, c in zip(inr, combo)}
+        d, x = dist(by), exact(by)
+        dev = sum(1 for c in combo if c != dflt)
+        # mažesnis nuokrypis; vienodas - daugiau tikslių mėnesių; tada mažiau nukrypimų nuo bendros taisyklės
+        if d < best_d - TOL or (abs(d - best_d) <= TOL and (x, -dev) > (best_x, -best_dev)):
+            best, best_d, best_x, best_dev = by, d, x, dev
+    if not best or (best_d > base - Decimal("1") and best_x <= base_x):   # nepagerina - paliekame bendrą taisyklę
+        return
+    r.final_same_by.update(best)
+    # išėję paskutinį mėnesį: taisyklė pagal atleidimo dieną (jei ji aiški)
+    same_days = [e.end.day for e in inr if best[e.code]]
+    late_days = [e.end.day for e in inr if not best[e.code]]
+    for e in r.employees.values():
+        if e.end and end_ym(e) == hi and e.code not in r.final_same_by and e.income.get(hi, ZERO) > 0:
+            if same_days and (not late_days or e.end.day <= max(same_days) < min(late_days)):
+                r.final_same_by[e.code] = True
+            elif late_days and e.end.day >= min(late_days) and (not same_days or max(same_days) < min(late_days)):
+                r.final_same_by[e.code] = False
+
+
+def build(parsed_list, force_lag=None, manual=None):
     r = Reconstruction()
     sam_by_month, g313_by_month = defaultdict(list), defaultdict(list)
     # S50: keli failai gali dengti tą patį mėnesį - imamas naujausias (pagal laikotarpio pabaigą), nesumuojama
@@ -155,7 +203,9 @@ def build(parsed_list):
         if p.form == "S50" and p.period[0] and p.period[1]:
             r.s50_periods.append(p.period)
             r.income_months |= set(_month_iter(p.period[0], p.period[1]))
-            data = {(row["year"], row["month"]) for row in p.rows if row.get("year") and row.get("month")}
+            # mėnesiai su įprastos mėnesio ataskaitos duomenimis (2-SD eilutės - tik išėjusiems, ne visas mėnuo)
+            data = {(row["year"], row["month"]) for row in p.rows
+                    if row.get("year") and row.get("month") and not str(row.get("pran") or "").startswith("2-SD")}
             s50_data |= data
             s50_tail.append((p.period[1], max(data) if data else None))
         if (p.header or {}).get("DraudejoKodas"):
@@ -259,51 +309,98 @@ def build(parsed_list):
                 continue
             m0 = date(ym[0], ym[1], 1)
             m1 = date(ym[0], ym[1], calendar.monthrange(*ym)[1])
-            if any(e.start and e.start <= m1 and (not e.end or e.end >= m0) for e in r.employees.values()):
+            if any(e.start and e.start <= m1 and (not e.end or e.end >= m0) and ym not in e._src["S50"]
+                   for e in r.employees.values()):
                 r.income_months.discard(ym)
                 if ym not in r.income_pending:
                     r.income_pending.append(ym)
-    past = [ym for ym in sorted(r.income_pending) if ym < (date.today().year, date.today().month)]
-    if past:
-        r.warnings.append(f"S50 neturi {', '.join(f'{y}-{m:02d}' for y, m in past)} duomenų – tikriausiai mėnesio ataskaita "
-                          "Sodrai dar nepateikta. Įkelkite S50 po jos pateikimo (arba SAM už tą mėnesį), kitaip neišmokėta "
-                          "suma ir VDU bus netikslūs")
+
+    # vartotojo įvestos sumos trūkstamiems mėnesiams (failo nėra): {"income": {"YYYY-MM": {kodas: suma}},
+    # "gpm313": {"YYYY-MM": {"g5": .., "gpm": ..}}} - tik tiems mėnesiams, kurių duomenų iš failų nėra
+    manual = manual or {}
+    r.manual_months = {"income": set(), "gpm313": set()}
+    for k, by_code in (manual.get("income") or {}).items():
+        ym = (int(k[:4]), int(k[5:7]))
+        if ym in r.income_months:
+            continue
+        for code, v in (by_code or {}).items():
+            e = r.employees.get(code)
+            if e is not None and v not in (None, ""):
+                e.income[ym] = Decimal(str(v))
+        r.income_months.add(ym)
+        r.manual_months["income"].add(ym)
+        if ym in r.income_pending:
+            r.income_pending.remove(ym)
 
     # GPM313
     for ym, items in sorted(g313_by_month.items()):
         vals = {tuple(x.rows[0][k] for k in ("G5", "G6", "G7")) for x in items}
+        pick = items[-1]
         if len(vals) > 1:
-            r.warnings.append(f"GPM313 {ym[0]}-{ym[1]:02d}: kelios versijos su skirtingomis DU sumomis - nurodykite galutinę")
-        r.gpm313[ym] = items[-1].rows[0]
+            # kelios versijos: jei tiksliai viena sutampa su Sodros pajamomis (to paties ar praeito mėn.) - imama ji
+            prev = (ym[0] - (ym[1] == 1), (ym[1] - 2) % 12 + 1)
+            sums = [sum((e.income.get(k, ZERO) for e in r.employees.values()), ZERO) for k in (ym, prev)]
+            fit = [x for x in items if any(abs(x.rows[0]["G5"] - v) <= TOL for v in sums if v > 0)]
+            if len({x.rows[0]["G5"] for x in fit}) == 1:
+                pick = fit[-1]
+            else:
+                r.warnings.append(f"GPM313 {ym[0]}-{ym[1]:02d}: kelios versijos su skirtingomis DU sumomis - nurodykite galutinę")
+        r.gpm313[ym] = pick.rows[0]
+    for k, v in (manual.get("gpm313") or {}).items():
+        ym = (int(k[:4]), int(k[5:7]))
+        if ym in r.gpm313 or not v:
+            continue
+        r.gpm313[ym] = {"G5": Decimal(str(v.get("g5") or 0)), "G6": Decimal(str(v.get("gpm") or 0)), "G7": ZERO,
+                        "manual": True}
+        r.manual_months["gpm313"].add(ym)
 
     def end_ym(e):
         return (e.end.year, e.end.month) if e.end else None
 
-    def paid_by(ym, lag):
-        """Kaip paid_in, bet pagal darbuotojus: {kodas: suma} - kam priklausė išmokėti mėnesį ym."""
+    def paid_by(ym, lag, items=False):
+        """Kaip paid_in, bet pagal darbuotojus: {kodas: suma} - kam priklausė išmokėti mėnesį ym.
+        items=True - atskirai pagal DU mėnesį: {"kodas|YYYY-MM": suma} (pvz. praeito mėn. DU ir galutinis atsiskaitymas)."""
         out = {}
+
+        def put(c, src_ym, v):
+            if v:
+                k = f"{c}|{src_ym[0]}-{src_ym[1]:02d}" if items else c
+                out[k] = out.get(k, ZERO) + v
         for c, e in r.employees.items():
             if lag == 0:
-                v = e.income.get(ym, ZERO)
+                put(c, ym, e.income.get(ym, ZERO))
             else:
-                src, v = _prev(*ym), ZERO
-                if src not in r.paid_same_month and not (r.final_same_month and end_ym(e) == src):
-                    v += e.income.get(src, ZERO)
-                if ym in r.paid_same_month or (r.final_same_month and end_ym(e) == ym):
-                    v += e.income.get(ym, ZERO)
-            if v:
-                out[c] = v
+                src = _prev(*ym)
+                fs = r.final_same_by.get(c, r.final_same_month)
+                if src not in r.paid_same_month and not (fs and end_ym(e) == src):
+                    put(c, src, e.income.get(src, ZERO))
+                if ym in r.paid_same_month or (fs and end_ym(e) == ym):
+                    put(c, ym, e.income.get(ym, ZERO))
+        if items:                                      # priedas (premija) virš įprastos algos - atskiras galimas trūkumas
+            for k in list(out):
+                c, ym_s = k.split("|")
+                e = r.employees[c]
+                y_, m_ = map(int, ym_s.split("-"))
+                near = lambda k2: 0 < abs((k2[0] - y_) * 12 + k2[1] - m_) <= 3   # noqa: E731 - gretimi mėnesiai
+                vals = sorted(v for k2, v in e.income.items() if near(k2) and v > 0)
+                if len(vals) >= 3:
+                    med = vals[len(vals) // 2]
+                    extra = e.income.get((y_, m_), ZERO) - med
+                    if extra > med * Decimal("0.2") and extra < out[k]:
+                        out[k + "|x"] = extra
         return out
 
-    def paid_in(ym, lag, final_same=None):
+    def paid_in(ym, lag, final_same=None, by=None):
         """Kiek DU išmokėta mėnesį ym: lag 1 - praeito mėn. DU; atleistiems galutinis atsiskaitymas paprastai -
         atleidimo mėnesį (DK: paskutinę darbo dieną), kai kurios įmonės - kartu su kitais kitą mėnesį."""
         if lag == 0:
             return sum((e.income.get(ym, ZERO) for e in r.employees.values()), ZERO)
         src = _prev(*ym)
-        fs = r.final_same_month if final_same is None else final_same
+        fs0 = r.final_same_month if final_same is None else final_same
+        by = r.final_same_by if by is None else by
         total = ZERO
         for e in r.employees.values():
+            fs = by.get(e.code, fs0)
             if src not in r.paid_same_month and not (fs and end_ym(e) == src):
                 total += e.income.get(src, ZERO)            # praeito mėnesio DU
             if ym in r.paid_same_month or (fs and end_ym(e) == ym):
@@ -316,9 +413,29 @@ def build(parsed_list):
             if g["G5"] > 0 and abs(paid_in(ym, lag, fs) - g["G5"]) <= TOL:
                 score[(lag, fs)] += 1
     guessed = False
+    undeclared_off = False
     if any(score.values()):
         best = max(score, key=lambda k: (score[k], k == (1, True)))
         r.lag, r.final_same_month = best
+        # sumos kas mėnesį vienodos - „tą patį“ ir „kitą mėnesį“ sutampa vienodai: iš ataskaitų nenustatoma
+        # deklaruotas mėnuo be išmokų (G5 = 0), nors tą mėnesį buvo DU -> „tą patį mėnesį“ netinka
+        # (sausį „kitą mėnesį“ paaiškinama gruodžio DU, išmokėtu dar gruodį)
+        zero_vs_0 = any(g["G5"] == 0 and paid_in(ym, 0) > TOL for ym, g in r.gpm313.items())
+        zero_vs_1 = any(g["G5"] == 0 and ym[1] != 1 and paid_in(ym, 1) > TOL for ym, g in r.gpm313.items())
+        if score[(0, True)] == max(score[(1, True)], score[(1, False)]) and zero_vs_0 and not zero_vs_1:
+            best = max(((1, True), (1, False)), key=lambda k: (score[k], k == (1, True)))
+            r.lag, r.final_same_month = best
+        elif score[(0, True)] == max(score[(1, True)], score[(1, False)]):
+            r.lag_ambiguous = True
+            if force_lag in (0, 1):                     # vartotojas pasirinko
+                r.lag, r.final_same_month = (0, True) if force_lag == 0 else best
+    elif r.gpm313 and all(g["G5"] == 0 for g in r.gpm313.values()):
+        # nė vienoje GPM313 išmokų nėra, nors Sodroje DU priskaičiuotas - DU nemokamas (kaupiasi skola darbuotojams)
+        r.lag, r.final_same_month = 1, True
+        r.warnings.append("Visose įkeltose GPM313 DU išmokų nėra, nors Sodroje DU priskaičiuotas – laikome, kad DU "
+                          "nemokėtas: visa suma rodoma kaip neišmokėta (skola darbuotojams). Jei DU mokėtas – "
+                          "patikrinkite, ar įkeltos teisingos GPM313")
+        undeclared_off = True
     elif r.gpm313:
         # nė vienas mėnuo tiksliai nesutapo (pvz. apvalūs avansai, ne Sodros išmokos) - imamas artimiausias
         # variantas, jei jis aiškiai artimesnis už kitą išmokėjimo mėnesį. Sausis neskaičiuojamas: gruodžio DU
@@ -338,6 +455,13 @@ def build(parsed_list):
                 "išmokos, kurių nėra Sodroje) – laikome, kad DU išmokamas "
                 + ("kitą mėnesį" if r.lag == 1 else "tą patį mėnesį") + ". Patikrinkite neišmokėtą sumą perėjimo dienai.")
     r.lag_guessed = guessed
+    if r.lag is None and any(any(v > 0 for v in e.income.values()) for e in r.employees.values()):
+        # GPM313 neįkelta / nepakanka - kada mokamas DU, klausiame vartotojo (vietoj „neišmokėtą įveskite patys“)
+        r.lag_ambiguous, r.lag_reason = True, "no_313"
+        if force_lag in (0, 1):
+            r.lag, r.final_same_month = force_lag, True
+    if r.lag == 1 and r.gpm313:
+        _final_by_leaver(r, paid_in, end_ym)
     # gruodžio DU dažnai išmokamas dar gruodį (prieš šventes) - tada sausio GPM313 jo neturi
     if r.lag == 1:
         for ym, g in sorted(r.gpm313.items()):
@@ -345,12 +469,13 @@ def build(parsed_list):
             expected = paid_in(ym, 1)
             if ym[1] == 1 and src in r.income_months and expected > 0 and g["G5"] < expected * Decimal("0.5"):
                 r.paid_same_month.add(src)
-                r.warnings.append(f"GPM313 {ym[0]}-01 neturi {src[0]} m. gruodžio DU – laikome, kad jis išmokėtas dar "
-                                  f"gruodį (į {ym[0]} m. išmokas ir GPM312 neįtraukiamas)")
+                if not undeclared_off:
+                    r.warnings.append(f"GPM313 {ym[0]}-01 neturi {src[0]} m. gruodžio DU – laikome, kad jis išmokėtas dar "
+                                      f"gruodį (į {ym[0]} m. išmokas ir GPM312 neįtraukiamas)")
 
     if r.lag is not None:
         none_months = all_months = 0
-        rows, sick_warn = [], []
+        rows, sick_warn, undeclared = [], [], []
         for ym, g in sorted(r.gpm313.items()):
             src = ym if r.lag == 0 else _prev(*ym)
             inc = paid_in(ym, r.lag)
@@ -360,7 +485,7 @@ def build(parsed_list):
         for row in rows:                                # likučiui perėjimo dienai - neapdoroti skirtumai
             r.month_diffs.append({"ym": row["ym"], "g5": row["g"]["G5"], "inc": row["inc"], "diff": row["diff"],
                                   "known": row["src"] in r.income_months, "sick": False,
-                                  "per": paid_by(row["ym"], r.lag)})
+                                  "per": paid_by(row["ym"], r.lag), "per_items": paid_by(row["ym"], r.lag, True)})
         for a, b in zip(rows, rows[1:]):
             if guessed:                                 # sumos ir taip nesutampa - porų neieškome
                 break
@@ -369,14 +494,21 @@ def build(parsed_list):
             x = min(a["diff"], -b["diff"])
             a["diff"] -= x
             b["diff"] += x
-            r.warnings.append(f"GPM313 {a['ym'][0]}-{a['ym'][1]:02d}: {x} € {b['src'][0]}-{b['src'][1]:02d} DU "
-                              f"(tikėtina atostoginiai) išmokėta iš anksto – su {b['ym'][0]}-{b['ym'][1]:02d} "
-                              f"deklaracija sumos sutampa")
+            if abs(x - b["inc"]) <= TOL:                # visas mėnesio DU išmokėtas anksčiau (tą patį mėnesį)
+                r.warnings.append(f"Visas {b['src'][0]}-{b['src'][1]:02d} DU ({x} €) išmokėtas anksčiau nei įprastai – "
+                                  f"dar {a['ym'][0]}-{a['ym'][1]:02d}, todėl {b['ym'][0]}-{b['ym'][1]:02d} GPM313 be DU. "
+                                  "Sumos sutampa")
+            else:
+                r.warnings.append(f"GPM313 {a['ym'][0]}-{a['ym'][1]:02d}: {x} € {b['src'][0]}-{b['src'][1]:02d} DU "
+                                  f"(tikėtina atostoginiai) išmokėta iš anksto – su {b['ym'][0]}-{b['ym'][1]:02d} "
+                                  f"deklaracija sumos sutampa")
         for row in rows:
             ym, g, src, inc, diff = row["ym"], row["g"], row["src"], row["inc"], row["diff"]
             gpm = g["G6"] + g["G7"]
             known = src in r.income_months
-            sick_diff = known and diff > TOL and not guessed   # išmokėta daugiau nei Sodroje - darbdavio apmokėtos ligos dienos
+            # išmokėta daugiau nei Sodroje - darbdavio apmokėtos ligos dienos (kai mėnuo atspėtas - tik nedidelė permoka)
+            # (apvali suma, pvz. 700.00 - avansas, ne liga)
+            sick_diff = known and diff > TOL and (not guessed or (diff < inc * Decimal("0.05") and diff % 10 != 0))
             r.checks.append((ym, g["G5"], inc, gpm, known and (abs(diff) <= TOL or sick_diff)))
             if sick_diff:
                 r.sick_suspect.append(src)
@@ -385,14 +517,21 @@ def build(parsed_list):
                         md["sick"] = True
                 # išmokėta daugiau nei Sodros pajamose - dažniausiai darbdavio apmokėtos 2 ligos dienos (be Sodros įmokų)
                 sick_warn.append(f"{src[0]}-{src[1]:02d} (+{diff} €)")
-            elif known and inc > 0 and not g["G5"]:
-                r.warnings.append(f"GPM313 {ym[0]}-{ym[1]:02d}: DU išmokų nedeklaruota, nors Sodroje už "
-                                  f"{src[0]}-{src[1]:02d} yra {inc} € pajamų – patikrinkite, ar tas DU išmokėtas tą patį "
-                                  f"mėnesį, ar GPM313 pateikta be jo")
+            elif known and inc > 0 and not g["G5"] and abs(diff) > TOL:   # sutapo su ankstesniu mėn. - ne klaida
+                undeclared.append((ym, src, inc))
             if inc > 0:
                 all_months += 1
                 if abs(gpm - (inc * Decimal("0.20")).quantize(Decimal("0.01"))) <= TOL:
                     none_months += 1
+        if len(undeclared) == 1 and not undeclared_off:
+            (ym, src, inc), = undeclared
+            r.warnings.append(f"GPM313 {ym[0]}-{ym[1]:02d}: DU išmokų nedeklaruota, nors Sodroje už "
+                              f"{src[0]}-{src[1]:02d} yra {inc} € pajamų – patikrinkite, ar tas DU išmokėtas tą patį "
+                              f"mėnesį, ar GPM313 pateikta be jo")
+        elif undeclared and not undeclared_off:
+            r.warnings.append("GPM313 už " + ", ".join(f"{ym[0]}-{ym[1]:02d}" for ym, _, _ in undeclared)
+                              + " be DU išmokų, nors Sodroje DU priskaičiuotas – laikome, kad tie DU neišmokėti "
+                              "(rodoma kaip neišmokėta). Patikrinkite")
         if sick_warn:                                   # vienas įspėjimas visiems mėnesiams
             r.warnings.append(
                 f"GPM313 išmokėta daugiau nei Sodros pajamose už {', '.join(sick_warn)} – tikėtina darbdavio apmokėtos "

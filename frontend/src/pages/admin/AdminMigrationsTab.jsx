@@ -49,7 +49,51 @@ function Checks({ items }) {
   ));
 }
 
-function DryRunDialog({ row, onClose }) {
+function RecomputeBox({ row, onDone }) {
+  const [busy, setBusy] = useState(false);
+  const [res, setRes] = useState(null);
+  const run = (apply) => {
+    setBusy(true);
+    api.post(`${BASE}/migrations/${row.id}/recompute/`, { apply }).then((r) => {
+      setRes({ ...r.data, applied: apply });
+      if (apply && r.data.status === "ok") onDone?.();
+    }).catch((e) => setRes({ status: "error", reason: String(e?.response?.data?.detail || e) })).finally(() => setBusy(false));
+  };
+  if (row.status !== "confirmed") return null;
+  return (
+    <Box sx={{ mt: 2, p: 1.5, borderRadius: 2, border: "1px solid #D0D5DD", bgcolor: "#F9FAFB" }}>
+      <Typography sx={{ fontSize: 14, fontWeight: 700 }}>Patvirtintą perėjimą perskaičiuoti</Typography>
+      <Typography sx={{ fontSize: 12.5, color: "text.secondary", mb: 1 }}>
+        Atšaukiama → analizuojama dabartiniu kodu → patvirtinama iš naujo (istorija, neišmokėta, išmokėjimai). Vartotojo
+        pakeitimai, darbuotojai, sutartys ir DAS lieka. Negalima, jei DokSkene jau yra patvirtintų DU.</Typography>
+      <Box sx={{ display: "flex", gap: 1 }}>
+        <Button size="small" variant="outlined" disabled={busy} onClick={() => run(false)}>Patikrinti (neišsaugoti)</Button>
+        <Button size="small" variant="contained" disabled={busy || res?.status === "skip"} onClick={() => run(true)}>
+          Perskaičiuoti ir išsaugoti</Button>
+        {busy && <CircularProgress size={20} sx={{ ml: 1, alignSelf: "center" }} />}
+      </Box>
+      {res && (
+        <Box sx={{ mt: 1.25 }}>
+          {res.status !== "ok" ? (
+            <Alert severity={res.status === "skip" ? "info" : "error"} sx={{ fontSize: 13 }}>
+              {res.status === "skip" ? "Negalima automatiškai: " : "Klaida: "}{res.reason}</Alert>
+          ) : (
+            <>
+              <Typography sx={{ fontSize: 13 }}>
+                {res.applied ? "✓ Išsaugota. " : "Peržiūra (neišsaugota). "}Neišmokėta: {res.before.unpaid_total} → <b>{res.after.unpaid_total} €</b>
+                {" "}· išmokėjimų: {res.before.obligations} → <b>{res.after.obligations}</b></Typography>
+              {(res.review || []).map((x) => (
+                <Typography key={x.code} sx={{ fontSize: 12.5, color: "#B54708", mt: 0.5 }}>⚠ Vartotojui: {x.text}</Typography>
+              ))}
+            </>
+          )}
+        </Box>
+      )}
+    </Box>
+  );
+}
+
+function DryRunDialog({ row, onClose, onDone }) {
   const [res, setRes] = useState(null);
   useEffect(() => {
     setRes(null);
@@ -115,6 +159,7 @@ function DryRunDialog({ row, onClose }) {
               <Typography sx={{ fontSize: 14, fontWeight: 700, mb: 0.5 }}>Patikrinimai po perskaičiavimo</Typography>
               <Checks items={res.checks} />
             </>}
+            <RecomputeBox row={row} onDone={onDone} />
           </>
         )}
       </DialogContent>
@@ -215,7 +260,7 @@ export default function AdminMigrationsTab() {
           </TableBody>
         </Table>
       )}
-      {dry && <DryRunDialog row={dry} onClose={() => setDry(null)} />}
+      {dry && <DryRunDialog row={dry} onClose={() => setDry(null)} onDone={load} />}
     </Box>
   );
 }

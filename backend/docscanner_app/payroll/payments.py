@@ -190,6 +190,63 @@ def create_advances(company, y, m):
     return out, skipped
 
 
+@transaction.atomic
+def create_employee_debt(company, employee, amount, purpose="", declare_gross=None, declare_gpm=None, due_date=None,
+                         year=None, month=None):
+    """
+    Įmonės skola darbuotojui (pvz. senas neišmokėtas atlyginimas) - išmokėjimas be DU skaičiavimo.
+    declare_gross / declare_gpm - tik jei GPM nuo šios sumos dar nedeklaruotas: tada pateks į GPM313 ir GPM312 tą
+    mėnesį, kai faktiškai išmokėsite. Tušti - tik išmokėjimas (deklaruota ankstesnėje programoje).
+    """
+    from docscanner_app.models import PayrollPayment
+
+    def dec(v, label, required=False):
+        if v in (None, ""):
+            if required:
+                raise ValueError(f"Įveskite: {label}")
+            return None
+        try:
+            d = _q2(str(v).replace(",", ".").replace(" ", ""))
+        except Exception:                                  # noqa: BLE001
+            raise ValueError(f"Neteisinga suma: {label}")
+        if d < 0:
+            raise ValueError(f"Neteisinga suma: {label}")
+        return d
+
+    amount = dec(amount, "suma į rankas", required=True)
+    if amount <= 0:
+        raise ValueError("Suma į rankas turi būti didesnė už 0")
+    gross, gpm = dec(declare_gross, "bruto"), dec(declare_gpm, "GPM")
+    if gpm and not gross:
+        raise ValueError("Įvedus GPM, nurodykite ir sumą bruto – be jos GPM313 neužpildysime")
+    if gross is not None and gross < amount:
+        raise ValueError("Bruto negali būti mažesnė už sumą į rankas")
+    if gross is not None and gpm is not None and gpm > gross:
+        raise ValueError("GPM negali būti didesnis už bruto")
+    due = due_date or timezone.localdate()
+    y, m = (int(year), int(month)) if year and month else (due.year, due.month)     # kurio mėnesio sąraše rodyti
+    extra = {}
+    if "declare_gross" in {f.name for f in PayrollPayment._meta.get_fields()}:
+        extra = {"declare_gross": gross, "declare_gpm": gpm if gross is not None else None}
+    elif gross:
+        raise ValueError("Atnaujinkite duomenų bazę (migracija declare_gross)")
+    return _create(company, None, "employee", y, m, amount, employee=employee,
+                   recipient_name=employee.full_name, recipient_iban=(employee.iban or "").replace(" ", ""),
+                   purpose=(purpose or "Įmonės skola darbuotojui").strip()[:140],
+                   breakdown={"4480": str(amount)}, due_date=due, **extra)
+
+
+def delete_employee_debt(p):
+    """Rankiniu būdu pridėtą skolą darbuotojui - ištrinti (kol nėra mokėjimų)."""
+    if p.run_id or p.kind != "employee":
+        raise ValueError("Šį išmokėjimą sukūrė DU – jo ištrinti negalima")
+    if p.allocations.exists():
+        raise ValueError("Jau yra užregistruotų mokėjimų – pirmiausia pašalinkite juos")
+    if getattr(p, "history_months", None) is not None and p.history_months.exists():
+        raise ValueError("Šį išmokėjimą sukūrė DU perėjimas – keiskite neišmokėtą sumą perėjime")
+    p.delete()
+
+
 def _sync_run(p):
     run = p.run
     if not run or run.status not in ("approved", "paid"):
@@ -590,6 +647,13 @@ def detach_statement(statement):
 # Sąrašas (UI)
 # ============================================================
 
+def _from_migration(p):
+    """DU perėjimo sukurtas išmokėjimas (neišmokėta perėjimo dieną)."""
+    if getattr(p, "history_months", None) is not None and p.history_months.exists():
+        return True
+    return (p.purpose or "").startswith("Darbo užmokestis už")
+
+
 def payments_overview(company, y, m):
     from docscanner_app.models import PayrollPayment
     qs = (PayrollPayment.objects.filter(company=company, year=y, month=m).exclude(status="cancelled")
@@ -617,6 +681,10 @@ def payments_overview(company, y, m):
             "paid_amount": str(p.paid_amount), "open_amount": str(p.open_amount), "due_date": p.due_date,
             "status": p.status, "status_display": p.get_status_display(), "allocations": allocs,
             "sent_at": p.sent_at, "batch_id": p.batch_id,
+            # rankiniu būdu pridėta skola darbuotojui (galima ištrinti, kol nesumokėta)
+            "manual_debt": p.kind == "employee" and not p.run_id and not _from_migration(p),
+            "declare_gross": str(p.declare_gross) if getattr(p, "declare_gross", None) is not None else None,
+            "declare_gpm": str(p.declare_gpm) if getattr(p, "declare_gpm", None) is not None else None,
             "overdue": bool(p.due_date and p.due_date < timezone.localdate() and p.status != "paid"),
         })
     total = sum((Decimal(i["amount"]) for i in items), ZERO)
