@@ -2424,7 +2424,7 @@ def _je(m, user, entry_date, number, desc, lines):
 
 
 @transaction.atomic
-def confirm(m, user):
+def confirm(m, user, strict=True):
     from docscanner_app.models import JournalEntryLine, PayrollHistoryMonth
     from ..payments import _create
     from ..services import _settings, set_vacation_balance
@@ -2433,7 +2433,7 @@ def confirm(m, user):
     if not m.people.filter(include=True).exists():
         raise ValueError("Nėra darbuotojų - įkelkite ataskaitas, Excel šabloną arba pridėkite rankiniu būdu")
     problems = []
-    for p in m.people.filter(include=True, employed=True):
+    for p in (m.people.filter(include=True, employed=True) if strict else []):   # perskaičiuojant - darbuotojai jau sukurti
         mid = (p.work_time_mode == "02" and (p.summed_period_start or summed_default_start(m)) < m.du_start)
         foreign = is_foreign_key(p.person_code)
         miss = [n for n, ok in (("profesija", p.lpk_code), ("darbo pradžia", p.start_date), ("alga", p.base_amount),
@@ -2765,6 +2765,12 @@ def import_excel(m, file_obj):
 # Patvirtintų perėjimų perskaičiavimas dabartine analize
 # ============================================================
 
+RECOMPUTE_KEEP = ("include", "employed", "lpk_code", "position_name", "start_date", "end_date", "base_amount", "pay_form",
+                  "weekly_hours", "vacation_balance", "work_time_mode", "summed_period_months", "summed_period_start",
+                  "summed_worked_hours", "summed_absence_hours", "summed_paid_overtime", "transition_state",
+                  "transition_from")
+
+
 def _recompute_snapshot(m):
     from docscanner_app.models import PayrollPayment
     people = {p.person_code: p for p in m.people.all()}
@@ -2790,6 +2796,8 @@ def recompute_blockers(m):
         out.append("perėjimas po pertraukos")
     if m.mode != "full":
         out.append("tik SDUP režimas")
+    if not m.people.filter(include=True).exists():
+        out.append("perėjime nėra įtrauktų darbuotojų")
     if PayrollRun.objects.filter(company=m.company, status__in=("approved", "paid", "closed")).exists():
         out.append("DokSkene jau yra patvirtintų DU")
     if PayrollPayment.objects.filter(company=m.company, run__isnull=True, kind__in=("employee", "gpm", "sodra"),
@@ -2811,6 +2819,10 @@ def recompute_confirmed(m, apply=False, user=None):
     if blockers:
         return {"status": "skip", "reason": "; ".join(blockers)}
     before = _recompute_snapshot(m)
+    # darbuotojų duomenys (dirba / neįtrauktas, profesija, suminė, alga...) lieka kaip patvirtinta - DokSkene pagal juos
+    # jau sukurti darbuotojai ir sutartys; perskaičiuojama tik istorija ir neišmokėta
+    keep_f = [f for f in RECOMPUTE_KEEP if any(x.name == f for x in m.people.model._meta.get_fields())]
+    keep = {p.person_code: {f: getattr(p, f) for f in keep_f} for p in m.people.all()}
     old_v = (m.summary or {}).get("analyze_v")
     out = {"status": "ok", "before": before}
     try:
@@ -2819,7 +2831,29 @@ def recompute_confirmed(m, apply=False, user=None):
             analyze(m)
             m.refresh_from_db()
             calc = (m.summary or {}).get("unpaid_calc") or {}
-            review = []
+            review, changes = [], []
+            for p in m.people.all():
+                old = keep.get(p.person_code)
+                name = f"{p.first_name} {p.last_name}"
+                if old is None:                         # naujas asmuo ataskaitose - neįtraukiamas, tik pranešama
+                    if p.include and p.employed:
+                        changes.append(f"{name}: pagal ataskaitas dirba, bet perėjime jo nebuvo – neįtrauktas")
+                    p.include = False
+                    p.save(update_fields=["include"])
+                    continue
+                now_on = p.include and p.employed
+                was_on = old.get("include") and old.get("employed")
+                if now_on != was_on:
+                    changes.append(f"{name}: pagal ataskaitas {'dirba' if now_on else 'nebedirba'}, perėjime – "
+                                   f"{'dirba' if was_on else 'nedirba / neįtrauktas'} (palikta kaip perėjime)")
+                elif now_on and old.get("base_amount") is not None and p.base_amount is not None \
+                        and old["base_amount"] != p.base_amount:
+                    changes.append(f"{name}: pagal Sodrą alga {p.base_amount}, perėjime – {old['base_amount']} (palikta)")
+                for f, v in old.items():
+                    setattr(p, f, v)
+                if _settled(p, m.du_start):
+                    p.unpaid_amount = ZERO
+                p.save(update_fields=list(old) + ["unpaid_amount"])
             if calc.get("lag_ambiguous") and calc.get("lag_choice") is None:
                 review.append({"code": "lag", "text": "Nurodykite, kada išmokamas DU (tą patį ar kitą mėnesį)"})
             if (calc.get("advance_q") or {}).get("answer") is None and calc.get("advance_q"):
@@ -2833,21 +2867,9 @@ def recompute_confirmed(m, apply=False, user=None):
             if calc.get("missing"):
                 review.append({"code": "missing", "text": "Trūksta GPM313 / S50 už " + ", ".join(calc["missing"])
                                + " – neišmokėta gali būti netiksli"})
-            confirm(m, user or getattr(m.company, "user", None))
+            confirm(m, user or getattr(m.company, "user", None), strict=False)
             m.refresh_from_db()
             after = _recompute_snapshot(m)
-            changes = []                                # darbuotojo kortelės (sutarties) perskaičiavimas nekeičia
-            for c, a in after["people"].items():
-                b = before["people"].get(c)
-                if b is None:
-                    if a["include"] and a["employed"]:
-                        changes.append(f"{a['name']}: naujas dirbantis darbuotojas")
-                    continue
-                if (b["include"] and b["employed"]) != (a["include"] and a["employed"]):
-                    changes.append(f"{a['name']}: {'dirba' if a['include'] and a['employed'] else 'nebedirba / neįtrauktas'}"
-                                   " (anksčiau – priešingai) – patikrinkite darbuotojo kortelę")
-                elif b["base"] != a["base"] and a["include"] and a["employed"]:
-                    changes.append(f"{a['name']}: alga {b['base']} → {a['base']} – sutartyje liko sena")
             if changes:
                 review.append({"code": "people", "text": "Pasikeitė darbuotojų duomenys: " + "; ".join(changes[:10])})
             m.summary = dict(m.summary or {}, recomputed={
