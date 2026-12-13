@@ -247,6 +247,76 @@ def delete_employee_debt(p):
     p.delete()
 
 
+@transaction.atomic
+def update_employee_payment(p, amount, declare_gross=None, declare_gpm=None, purpose=None):
+    """
+    Išmokėjimo darbuotojui be DU skaičiavimo (perėjimo neišmokėta / skola) sumos taisymas, kol nėra mokėjimų.
+    Perėjimo išmokėjimas su istorija - bruto / GPM perskaičiuojami proporcingai; apytikslis ar skola - kaip įvesta.
+    """
+    from docscanner_app.models import PayrollHistoryMonth
+    if p.run_id or p.kind != "employee":
+        raise ValueError("Šį išmokėjimą apskaičiavo DU – taisykite DU skaičiavime")
+    if p.allocations.exists():
+        raise ValueError("Jau yra užregistruotų mokėjimų – pirmiausia pašalinkite juos")
+    amount = _dec(amount)
+    if amount is None or amount <= 0:
+        raise ValueError("Įveskite sumą į rankas")
+    hist = list(PayrollHistoryMonth.objects.filter(payment=p)) if _hist_linked(p) else []
+    fields = ["amount"]
+    if hist:                                            # bruto / GPM - iš perkeltos istorijos, proporcingai
+        k = amount / p.amount if p.amount else Decimal("1")
+        for h in hist:
+            h.unpaid_income = _q2(h.unpaid_income * k)
+            h.unpaid_gpm = _q2(h.unpaid_gpm * k)
+            h.save(update_fields=["unpaid_income", "unpaid_gpm"])
+    elif hasattr(p, "declare_gross"):
+        g, t = _dec(declare_gross), _dec(declare_gpm)
+        if t and not g:
+            raise ValueError("Įvedus GPM, nurodykite ir sumą bruto")
+        if g is not None and g < amount:
+            raise ValueError("Bruto negali būti mažesnė už sumą į rankas")
+        if g is not None and t is not None and t > g:
+            raise ValueError("GPM negali būti didesnis už bruto")
+        old_gpm = p.declare_gpm or Decimal("0")
+        p.declare_gross, p.declare_gpm = (g or None), (t if g else None)
+        fields += ["declare_gross", "declare_gpm"]
+        delta = (p.declare_gpm or Decimal("0")) - old_gpm
+        if delta and _from_migration(p):                # perėjimo GPM mokėjimas VMI - kartu (kol nesumokėtas)
+            from docscanner_app.models import PayrollPayment
+            g_obl = (PayrollPayment.objects.filter(company=p.company, run__isnull=True, kind="gpm", year=p.year,
+                                                   month=p.month, purpose__startswith="GPM už",
+                                                   allocations__isnull=True).first())
+            if g_obl and g_obl.amount + delta > 0:
+                g_obl.amount = _q2(g_obl.amount + delta)
+                upd = ["amount"]
+                if g_obl.breakdown:
+                    g_obl.breakdown = {"4481": str(g_obl.amount)}
+                    upd.append("breakdown")
+                g_obl.save(update_fields=upd)
+    if purpose is not None and not _from_migration(p):
+        p.purpose = (str(purpose).strip() or p.purpose)[:140]
+        fields.append("purpose")
+    p.amount = _q2(amount)
+    if "breakdown" in {f.name for f in p._meta.get_fields()} and p.breakdown:
+        p.breakdown = {"4480": str(p.amount)}
+        fields.append("breakdown")
+    p.save(update_fields=fields)
+    return p
+
+
+def _hist_linked(p):
+    return getattr(p, "history_months", None) is not None and p.history_months.filter(unpaid_income__gt=0).exists()
+
+
+def _dec(v):
+    if v is None or str(v).strip() == "":
+        return None
+    try:
+        return Decimal(str(v).replace(",", ".").replace(" ", ""))
+    except Exception:  # noqa: BLE001
+        raise ValueError("Neteisinga suma")
+
+
 def _sync_run(p):
     run = p.run
     if not run or run.status not in ("approved", "paid"):
@@ -683,6 +753,11 @@ def payments_overview(company, y, m):
             "sent_at": p.sent_at, "batch_id": p.batch_id,
             # rankiniu būdu pridėta skola darbuotojui (galima ištrinti, kol nesumokėta)
             "manual_debt": p.kind == "employee" and not p.run_id and not _from_migration(p),
+            # perėjimo neišmokėta: apytikslė - paskutinio mėn. Sodros pajamų nebuvo, suma įvertinta
+            "from_migration": p.kind == "employee" and not p.run_id and _from_migration(p),
+            "estimated": p.kind == "employee" and not p.run_id and bool(getattr(p, "declare_gross", None))
+                         and _from_migration(p) and not _hist_linked(p),
+            "editable": p.kind == "employee" and not p.run_id and not p.allocations.exists(),
             "declare_gross": str(p.declare_gross) if getattr(p, "declare_gross", None) is not None else None,
             "declare_gpm": str(p.declare_gpm) if getattr(p, "declare_gpm", None) is not None else None,
             "overdue": bool(p.due_date and p.due_date < timezone.localdate() and p.status != "paid"),

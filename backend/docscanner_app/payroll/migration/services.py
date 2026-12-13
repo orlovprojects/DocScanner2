@@ -2567,24 +2567,70 @@ def confirm(m, user, strict=True):
                      paid_late=sorted(f"{c}:{y}-{mo:02d}" for c, y, mo in moved))
 
     # neišmokėtos sumos -> įsipareigojimai (bankas susies automatiškai)
-    unpaid_total, gpm_total, sodra_total = ZERO, ZERO, ZERO
+    unpaid_total, gpm_total, sodra_total, est_gpm = ZERO, ZERO, ZERO, ZERO
     obligations = []
+    from docscanner_app.models import GarnishmentOrder, PayrollPayment
+    pay_fields = {f.name for f in PayrollPayment._meta.get_fields()}
+    # išskaitos (atsakė perėjime): dokumentai nuo DU pradžios; paskutinio mėn. išskaita - atskiras išmokėjimas gavėjui
+    g_items = {}
+    gch = ((m.summary or {}).get("choices") or {}).get("garnish") or {}
+    for it in (gch.get("items") or []) if gch.get("answer") == "yes" else []:
+        e = emp_objs.get(it.get("person_code"))
+        if e is None:
+            continue
+        GarnishmentOrder.objects.create(
+            employee=e, kind=it["kind"], method=it["method"], percent=_dec_in(it.get("percent")),
+            amount=_dec_in(it.get("amount")), total_debt=_dec_in(it.get("total_debt")),
+            recipient_name=it.get("recipient_name") or "", recipient_iban=it.get("recipient_iban") or "",
+            bailiff=(it.get("recipient_name") or "") if it["kind"] != "voluntary" else "", case_no=it.get("case_no") or "",
+            valid_from=s, note=GARNISH_NOTE)
+        g_items.setdefault(it["person_code"], []).append(it)
     for code, p in people.items():
         if not p.unpaid_amount or _settled(p, s):
             continue
         e = emp_objs[code]
         due = date(s.year, s.month, min(st.salary_day or 10, 28))
+        # apytikslė suma (paskutinio mėn. Sodros pajamų nėra -> istorijos eilutės nėra): bruto ir GPM - išmokėjime,
+        # kad išmokėjus patektų į GPM313 / GPM312 (kitaip deklaracijose jų nebūtų)
+        extra = {}
+        x = calc_people.get(code) or {}
+        if track_unpaid and x.get("estimated") and {"declare_gross", "declare_gpm"} <= pay_fields \
+                and not PayrollHistoryMonth.objects.filter(employee=e, unpaid_income__gt=0).exists():
+            inc, net = Decimal(x.get("income") or 0), Decimal(x.get("net") or 0)
+            if inc > 0 and net > 0:
+                P = None if p.npd_mode == "none" else _params(date(last_y, last_m, 1))
+                g_full = _gpm_std(inc, P) if P is not None else _q(inc * Decimal("0.20"))
+                k = p.unpaid_amount / net
+                extra = {"declare_gross": _q(inc * k), "declare_gpm": _q(g_full * k)}
+                est_gpm += extra["declare_gpm"]
+        # paskutinio mėn. išskaita - ne darbuotojui, o gavėjui (antstoliui ir pan.)
+        deds, left = [], p.unpaid_amount
+        for it in g_items.get(code, []):
+            amt = min(_dec_in(it.get("last_amount")) or ZERO, left)
+            if amt > 0:
+                deds.append((it, amt))
+                left -= amt
         # mėnuo - DU pradžia: mokama tada ir matoma „Išmokėjimai“ (ankstesni mėnesiai DokSkene nerodomi)
-        obligations.append(_create(m.company, None, "employee", s.year, s.month, p.unpaid_amount, employee=e,
-                                   recipient_name=e.full_name, recipient_iban=e.iban or "", due_date=due,
-                                   purpose=f"Darbo užmokestis už {last_y}-{last_m:02d}",
-                                   breakdown={"4480": str(p.unpaid_amount)}))
+        if left > 0:
+            obligations.append(_create(m.company, None, "employee", s.year, s.month, left, employee=e,
+                                       recipient_name=e.full_name, recipient_iban=e.iban or "", due_date=due,
+                                       purpose=f"Darbo užmokestis už {last_y}-{last_m:02d}",
+                                       breakdown={"4480": str(left)}, **extra))
+        for it, amt in deds:
+            _create(m.company, None, "deduction", s.year, s.month, amt, employee=e,
+                    recipient_name=(it.get("recipient_name") or "Išskaita")[:255], recipient_iban=it.get("recipient_iban") or "",
+                    purpose=(f"Išskaita iš {e.full_name} DU už {last_y}-{last_m:02d}"
+                             + (f", byla {it['case_no']}" if it.get("case_no") else ""))[:140],
+                    breakdown={"4494": str(amt)}, due_date=due)
+        if left <= 0:
+            unpaid_total += p.unpaid_amount
+            continue
         if track_unpaid:                                # GPM313 / GPM312 - kai šis išmokėjimas bus faktiškai apmokėtas
             PayrollHistoryMonth.objects.filter(employee=e, unpaid_income__gt=0).update(payment=obligations[-1])
         unpaid_total += p.unpaid_amount
     if lag == 1 and unpaid_total:
         hist_last = PayrollHistoryMonth.objects.filter(company=m.company, year=last_y, month=last_m)
-        gpm_total = sum((h.gpm for h in hist_last), ZERO)
+        gpm_total = sum((h.gpm for h in hist_last), ZERO) + est_gpm
         sam_last = next((f for f in m.files.filter(form="SAM", year=last_y, month=last_m)), None)
         if sam_last:
             sodra_total = sum((row["contrib"] for row in ffparse.parse(sam_last.content).rows), ZERO)
@@ -2690,18 +2736,30 @@ def reopen(m):
             PayrollPayment.objects.filter(company=m.company, run__isnull=True, year=y_, month=m_,
                                           kind__in=("employee", "gpm", "sodra"), allocations__isnull=True,
                                           purpose__endswith=f"{ly}-{lm:02d}").delete()
+            PayrollPayment.objects.filter(company=m.company, run__isnull=True, year=y_, month=m_, kind="deduction",
+                                          allocations__isnull=True, purpose__contains=f"DU už {ly}-{lm:02d}").delete()
+        _drop_migration_garnishments(m.company)
         m.status, m.confirmed_at = "draft", None
         m.save(update_fields=["status", "confirmed_at", "updated_at"])
         return m
     if PayrollRun.objects.filter(company=m.company, status__in=("approved", "paid", "closed")).exists():
         raise ValueError("Jau yra patvirtintų DU DokSkenas - perėjimo atšaukti negalima")
     PayrollPayment.objects.filter(company=m.company, run__isnull=True,
-                                  kind__in=("employee", "gpm", "sodra"), allocations__isnull=True).delete()
+                                  kind__in=("employee", "gpm", "sodra", "deduction"), allocations__isnull=True).delete()
+    _drop_migration_garnishments(m.company)
     PayrollHistoryMonth.objects.filter(company=m.company).delete()
     JournalEntry.objects.filter(id__in=m.journal_entry_ids or []).delete()
     m.status, m.confirmed_at, m.journal_entry_ids = "draft", None, []
     m.save(update_fields=["status", "confirmed_at", "journal_entry_ids", "updated_at"])
     return m
+
+
+def _drop_migration_garnishments(company):
+    """Perėjimo sukurti išskaitų dokumentai, pagal kuriuos DokSkene dar nieko neišskaičiuota."""
+    from docscanner_app.models import GarnishmentOrder, PayrollLine
+    qs = GarnishmentOrder.objects.filter(employee__company=company, note=GARNISH_NOTE)
+    used = set(PayrollLine.objects.filter(garnishment__in=qs).values_list("garnishment_id", flat=True))
+    qs.exclude(id__in=used).delete()
 
 
 PAYROLL_CONTROL_ACCOUNTS = ("4480", "4484", "4481", "4482", "4486")
@@ -2837,12 +2895,14 @@ def recompute_confirmed(m, apply=False, user=None):
             m.refresh_from_db()
             calc = (m.summary or {}).get("unpaid_calc") or {}
             review, changes = [], []
+            ppl = {"working": [], "gone": [], "new": [], "base": []}     # vartotojui - sąrašais
             for p in m.people.all():
                 old = keep.get(p.person_code)
                 name = f"{p.first_name} {p.last_name}"
                 if old is None:                         # naujas asmuo ataskaitose - neįtraukiamas, tik pranešama
                     if p.include and p.employed:
                         changes.append(f"{name}: pagal ataskaitas dirba, bet perėjime jo nebuvo – neįtrauktas")
+                        ppl["new"].append(name)
                     p.include = False
                     p.save(update_fields=["include"])
                     continue
@@ -2851,9 +2911,11 @@ def recompute_confirmed(m, apply=False, user=None):
                 if now_on != was_on:
                     changes.append(f"{name}: pagal ataskaitas {'dirba' if now_on else 'nebedirba'}, perėjime – "
                                    f"{'dirba' if was_on else 'nedirba / neįtrauktas'} (palikta kaip perėjime)")
+                    ppl["working" if now_on else "gone"].append(name)
                 elif now_on and old.get("base_amount") is not None and p.base_amount is not None \
                         and old["base_amount"] != p.base_amount:
                     changes.append(f"{name}: pagal Sodrą alga {p.base_amount}, perėjime – {old['base_amount']} (palikta)")
+                    ppl["base"].append({"name": name, "sodra": str(p.base_amount), "kept": str(old["base_amount"])})
                 for f, v in old.items():
                     setattr(p, f, v)
                 if _settled(p, m.du_start):
@@ -2871,9 +2933,11 @@ def recompute_confirmed(m, apply=False, user=None):
                                "patikrinkite neišmokėtas sumas"})
             est = [c for c, x in (calc.get("people") or {}).items() if x.get("estimated")]
             if est and calc.get("last_missing"):
-                review.append({"code": "estimated", "text": f"Nėra {calc['last_missing']} S50 – {len(est)} darbuotojų "
+                review.append({"code": "estimated", "ym": calc["last_missing"], "count": len(est), "text": f"Nėra {calc['last_missing']} S50 – {len(est)} darbuotojų "
                                "neišmokėta apskaičiuota apytiksliai (pagal algą arba paskutinių mėnesių pajamas). "
                                f"Patikrinkite sumas arba įkelkite {calc['last_missing']} S50"})
+            if (((m.summary or {}).get("choices") or {}).get("garnish") or {}).get("answer") is None:
+                review.append({"code": "garnish", "text": "Ar kuriems nors darbuotojams daromos išskaitos (antstoliai, alimentai)?"})
             if calc.get("missing"):
                 review.append({"code": "missing", "text": "Trūksta GPM313 / S50 už " + ", ".join(calc["missing"])
                                + " – neišmokėta gali būti netiksli"})
@@ -2881,7 +2945,7 @@ def recompute_confirmed(m, apply=False, user=None):
             m.refresh_from_db()
             after = _recompute_snapshot(m)
             if changes:
-                review.append({"code": "people", "text": "Pasikeitė darbuotojų duomenys: " + "; ".join(changes[:10])})
+                review.append({"code": "people", **ppl, "text": "Pasikeitė darbuotojų duomenys: " + "; ".join(changes[:10])})
             m.summary = dict(m.summary or {}, recomputed={
                 "at": timezone.now().isoformat(), "from_v": old_v, "review": review,
                 "unpaid_before": before["unpaid_total"], "unpaid_after": after["unpaid_total"]})
@@ -2987,6 +3051,151 @@ def set_manual(m, kind, items):
     m.summary = s
     m.save(update_fields=["summary", "updated_at"])
     analyze_async(m)
+
+
+GARNISH_NOTE = "Perėjimas"                                 # perėjimo sukurti išskaitų dokumentai (atšaukiant - trinami)
+GARNISH_KINDS = ("ordinary", "maintenance", "voluntary")
+GARNISH_METHODS = ("max", "percent", "fixed")
+
+
+def _dec_in(v):
+    if v is None or str(v).strip() == "":
+        return None
+    try:
+        return Decimal(str(v).replace(",", ".").replace(" ", ""))
+    except Exception:  # noqa: BLE001
+        raise ValueError("Neteisinga suma")
+
+
+CHECK_KEYS = ("salary", "unpaid", "vacation", "gone")
+
+
+def set_checked(m, key, value=True):
+    """Perėjimo „Patikrinkite“ sąrašas: vartotojas pažymėjo, kad patikrino (algos, neišmokėta, atostogos...)."""
+    if key not in CHECK_KEYS:
+        raise ValueError("Neteisingas punktas")
+    s = dict(m.summary or {})
+    ch = dict(s.get("choices") or {})
+    chk = dict(ch.get("checked") or {})
+    if value:
+        chk[key] = True
+    else:
+        chk.pop(key, None)
+    ch["checked"] = chk
+    s["choices"] = ch
+    m.summary = s
+    m.save(update_fields=["summary", "updated_at"])
+
+
+def summed_norm_hours(m, p):
+    """Suminė, laikotarpis prasidėjo prieš DU pradžią: darbo valandos pagal normą nuo laikotarpio pradžios iki DU pradžios."""
+    if getattr(p, "work_time_mode", "01") != "02":
+        return None
+    start = getattr(p, "summed_period_start", None) or summed_default_start(m)
+    if not start or start >= m.du_start:
+        return None
+    from ..work_calendar import is_holiday, scheduled_hours
+    week = _person_week(p)
+    if p.start_date and p.start_date > start:
+        start = p.start_date
+    total = ZERO
+    for d in _dates(start, m.du_start - timedelta(days=1)):
+        if d.weekday() < 5 and not is_holiday(d):
+            total += Decimal(str(scheduled_hours(d, week) or 0))
+    return total.quantize(Decimal("0.01"))
+
+
+def bulk_people(m, op, lpk4=None, lpk_code=None):
+    """
+    Veiksmai visiems dirbantiems iš karto (perėjimo lentelė):
+      vdu_ok - visi pažymėti VDU mėnesiai patikrinti; summed_norm - suminės valandos pagal normą (kur neįvesta);
+      lpk_group - ta pati profesija visiems tos LPK grupės darbuotojams be profesijos.
+    Grąžina pakeistų darbuotojų skaičių.
+    """
+    _editable(m)
+    n = 0
+    ppl = list(m.people.filter(include=True, employed=True))
+    if op == "lpk_group":
+        if not lpk4 or not lpk_code or not str(lpk_code).startswith(str(lpk4)):
+            raise ValueError("Pasirinkite profesiją iš tos pačios grupės")
+        for p in ppl:
+            if p.lpk4 == lpk4 and not p.lpk_code:
+                update_person(m, p.id, {"lpk_code": lpk_code})
+                n += 1
+        return n
+    for p in ppl:
+        edited = set(p.edited or [])
+        if op == "vdu_ok":
+            st = vdu_state(m, p)
+            if not st or not st.get("check"):
+                continue
+            months = dict(getattr(p, "vdu_months", None) or {})
+            for row in st.get("rows") or []:
+                if row.get("flag"):
+                    months[row["ym"]] = {**(months.get(row["ym"]) or {}), "ok": True}
+            p.vdu_months = _clean_vdu_months(months)
+            edited.add("vdu_months")
+        elif op == "summed_norm":
+            if getattr(p, "summed_worked_hours", None) is not None:
+                continue
+            h = summed_norm_hours(m, p)
+            if h is None:
+                continue
+            p.summed_worked_hours = h
+            edited.add("summed_worked_hours")
+        else:
+            raise ValueError("Neteisingas veiksmas")
+        p.edited = sorted(edited)
+        p.save()
+        if p.employee_id:
+            sync_employee(m, p, {"vdu_months"} if op == "vdu_ok" else {"summed_worked_hours"})
+        n += 1
+    return n
+
+
+def set_garnish(m, answer, items=None):
+    """
+    Išskaitos (antstoliai, alimentai) - Sodros ir VMI ataskaitose jų nėra, todėl klausiame.
+    Patvirtinus: sukuriami išskaitų dokumentai, o paskutinio mėn. neišmokėta padalijama darbuotojui ir išskaitos gavėjui.
+    """
+    _editable(m)
+    if answer not in ("yes", "no"):
+        raise ValueError("Neteisingas pasirinkimas")
+    clean = []
+    if answer == "yes":
+        ppl = {p.person_code: p for p in m.people.filter(include=True, employed=True)}
+        for it in items or []:
+            code = str(it.get("person_code") or "")
+            p = ppl.get(code)
+            if p is None:
+                raise ValueError("Pasirinkite darbuotoją")
+            name = f"{p.first_name} {p.last_name}"
+            kind = it.get("kind") if it.get("kind") in GARNISH_KINDS else "ordinary"
+            method = it.get("method") if it.get("method") in GARNISH_METHODS else "max"
+            pct, amt = _dec_in(it.get("percent")), _dec_in(it.get("amount"))
+            if method == "percent" and not (pct and 0 < pct <= 100):
+                raise ValueError(f"{name}: nurodykite išskaitos procentą")
+            if method == "fixed" and not (amt and amt > 0):
+                raise ValueError(f"{name}: nurodykite išskaitos sumą")
+            last, debt = _dec_in(it.get("last_amount")), _dec_in(it.get("total_debt"))
+            if last is not None and last < 0 or debt is not None and debt < 0:
+                raise ValueError(f"{name}: neteisinga suma")
+            clean.append({"person_code": code, "kind": kind, "method": method,
+                          "percent": str(pct) if method == "percent" else None,
+                          "amount": str(amt) if method == "fixed" else None,
+                          "recipient_name": str(it.get("recipient_name") or "").strip()[:150],
+                          "recipient_iban": str(it.get("recipient_iban") or "").replace(" ", "").upper()[:34],
+                          "case_no": str(it.get("case_no") or "").strip()[:60],
+                          "total_debt": str(debt) if debt is not None else None,
+                          "last_amount": str(last) if last else None})
+        if not clean:
+            raise ValueError("Pridėkite bent vieną išskaitą arba pasirinkite „Ne“")
+    s = dict(m.summary or {})
+    ch = dict(s.get("choices") or {})
+    ch["garnish"] = {"answer": answer, "items": clean}
+    s["choices"] = ch
+    m.summary = s
+    m.save(update_fields=["summary", "updated_at"])
 
 
 def set_advance_answer(m, ym_key, answer):

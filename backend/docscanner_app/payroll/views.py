@@ -1303,6 +1303,17 @@ class PayrollEmployeeDebtView(PayrollCompanyMixin, APIView):
             raise ValidationError(str(ex))
         return Response({"id": p.id}, status=drf_status.HTTP_201_CREATED)
 
+    def patch(self, request, pk):
+        """Sumos taisymas (perėjimo neišmokėta, apytikslė suma, skola) - kol nesumokėta."""
+        from .payments import update_employee_payment
+        try:
+            update_employee_payment(_payment_or_404(self.get_company(), pk), request.data.get("amount"),
+                                    request.data.get("declare_gross"), request.data.get("declare_gpm"),
+                                    request.data.get("purpose"))
+        except ValueError as ex:
+            raise ValidationError(str(ex))
+        return Response({"ok": True})
+
     def delete(self, request, pk):
         from .payments import delete_employee_debt
         try:
@@ -1667,10 +1678,18 @@ def _gap_safe(m):
         return None
 
 
+def _safe_norm(fn, m, p):
+    try:
+        return fn(m, p)
+    except Exception:                                     # noqa: BLE001 - tik pasiūlymas
+        return None
+
+
 def _migration_payload(m, only=None):
     """only=[id] - tik pakeisti darbuotojai (partial: true) - greitas atsakymas redaguojant vieną darbuotoją."""
     from .lpk import all_clusters, all_professions
     from .migration.services import _dok_months as ms_dok_months, analyze_async as ms_analyze_async, vdu_state
+    from .migration.services import summed_norm_hours
     from .migration.services import ANALYZE_VERSION
     if m.status != "confirmed" and (m.summary or {}).get("analyze_v") != ANALYZE_VERSION and m.files.exists():
         try:                                              # senesnė analizė - perskaičiuojam fone (vykdoma - antros nepaleidžia)
@@ -1718,6 +1737,7 @@ def _migration_payload(m, only=None):
             "is_foreigner": getattr(p, "is_foreigner", False),
             "birth_date": getattr(p, "birth_date", None),
             "gender": getattr(p, "gender", ""),
+            "summed_norm_hours": _safe_norm(summed_norm_hours, m, p),
             "summed_mid_period": bool(getattr(p, "work_time_mode", "01") == "02" and
                                       str(getattr(p, "summed_period_start", None) or _summed_default(m)["start"]) < m.du_start.isoformat()),
             "lpk_name": prof_name.get(p.lpk_code, "") if p.lpk_code else "",
@@ -1882,6 +1902,12 @@ class PayrollMigrationView(PayrollCompanyMixin, APIView):
                 ms.set_lag(m, int(request.data["lag"]))
             elif a == "manual_set":                     # trūkstamo mėnesio sumos ranka (nėra failo)
                 ms.set_manual(m, request.data.get("kind"), request.data.get("items") or {})
+            elif a == "set_checked":                    # „Patikrinkite“ sąrašas - pažymėta patikrinta
+                ms.set_checked(m, request.data.get("key"), bool(request.data.get("value", True)))
+            elif a == "bulk":                           # visiems iš karto: VDU tinka, suminė pagal normą, grupės profesija
+                ms.bulk_people(m, request.data.get("op"), request.data.get("lpk4"), request.data.get("lpk_code"))
+            elif a == "set_garnish":                    # išskaitos (antstoliai, alimentai) - ataskaitose jų nėra
+                ms.set_garnish(m, request.data.get("answer"), request.data.get("items"))
             elif a == "set_advance":                    # paskutinio mėn. permoka - avansas ar ne
                 ms.set_advance_answer(m, request.data.get("ym"), request.data.get("answer"))
             elif a == "review_lag":                     # patvirtintas perėjimas perskaičiuotas: kada išmokamas DU
