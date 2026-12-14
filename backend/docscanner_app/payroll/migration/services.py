@@ -534,7 +534,13 @@ def _reconstruct(m):
     m._parsed = {f.id: p for f, p in zip(files, parsed)}    # analyze() nebeskaito failų antrą kartą
     foreign = [p for p in parsed if p and want and p.company_code and p.company_code != want]
     ch = (m.summary or {}).get("choices") or {}
-    r = build([p for p in parsed if p not in foreign], force_lag=ch.get("lag"), manual=ch.get("manual"))
+    from .reconstruct import EmpHistory
+    known = {p.person_code: EmpHistory(
+        code=p.person_code, first_name=p.first_name, last_name=p.last_name, sd_series=p.sd_series or "",
+        sd_number=p.sd_number or "", start=p.start_date, end=p.end_date, lpk4=p.lpk4 or "",
+        contract_reason=p.contract_type or "", pension=bool(p.pension))
+        for p in m.people.filter(source="manual")}          # ranka pridėti (be ataskaitų)
+    r = build([p for p in parsed if p not in foreign], force_lag=ch.get("lag"), manual=ch.get("manual"), known=known)
     coded = [p for p in parsed if p and p.company_code]
     if foreign and len(foreign) == len(coded) and len({p.company_code for p in foreign}) == 1:
         r.warnings.insert(0, f"Visos ataskaitos yra įmonės {foreign[0].company_code}, o įmonės rekvizituose nurodytas kodas {want}. "
@@ -901,6 +907,7 @@ def _unpaid_calc(r, m, s, npd_status):
     # įkeltas ir DU pradžios mėnesio GPM313 (sena programa dar išmokėjo paskutinio mėnesio DU) - jau išmokėta
     d_start = next((d for d in all_diffs if d["ym"] == (s.year, s.month) and d["known"] and r.lag == 1), None)
     out["months"] = [{"ym": f"{d['ym'][0]}-{d['ym'][1]:02d}", "g5": str(d["g5"]), "inc": str(d["inc"]),
+                      "src": "%d-%02d" % _month_add(d["ym"][0], d["ym"][1], -r.lag),   # už kurio mėn. DU išmokėta
                       "diff": str(d["diff"]), "sick": d["sick"]} for d in diffs + ([d_start] if d_start else [])]
     # tik einamųjų metų priskaitymai: sausio išmokos už praėjusių metų gruodį (dalis išmokėta dar gruodį) - nevertinamos
     same = getattr(r, "paid_same_month", None) or set()

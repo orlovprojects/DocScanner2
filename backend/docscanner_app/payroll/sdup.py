@@ -191,3 +191,174 @@ def split_by_groups(segments, latest_group, total_brutto, total_extra, total_hou
     last[1] += total_hours - seg_hours
     return [SdupSalary(g, weekly_by_group.get(g, Decimal("40")), mode, q2(v[0]),
                        total_extra if g == latest_group else ZERO, v[1]) for g, v in acc.items()]
+
+
+# ============================================================
+# Galutinė patikra prieš siunčiant per Sodros sąsają (sendPayGapData) - pagal schema-payGap.json
+# ============================================================
+
+AMOUNT_RE = re.compile(r"^(0|[1-9]\d*),\d{2}$")
+RATE_RE = re.compile(r"^(0|[1-9]\d?),\d{2}$")
+HOURS_RE = re.compile(r"^(0|[1-9]\d{0,2}),\d{2}$")
+EMP_KEYS = {"name", "surname", "personCode", "personSSN", "personILTU", "birthDate", "gender"}
+SAL_KEYS = {"profGroupNum", "workTimeRate", "workTimeMode", "bruttoPayment", "bruttoExtraPayment", "paidWorkHours"}
+
+
+def _amount(v):
+    return Decimal(v.replace(",", "."))
+
+
+def validate(data):
+    """SDUP JSON -> klaidų sąrašas (tuščias - atitinka Sodros schemą). Tikrinama prieš kiekvieną siuntimą."""
+    from .personal_code import parse as parse_code
+    errors = []
+    if not isinstance(data, dict) or set(data) != {"insurerCode", "yearMonth", "entries"}:
+        return ["Netinkama SDUP struktūra"]
+    if not re.fullmatch(r"\d{1,7}", str(data["insurerCode"])):
+        errors.append("Neteisingas draudėjo kodas")
+    if not re.fullmatch(r"\d{4}-\d{2}", str(data["yearMonth"])):
+        errors.append("Neteisingas laikotarpis")
+    entries = data["entries"] if isinstance(data["entries"], list) else []
+    if not entries:
+        errors.append("Nėra darbuotojų")
+    seen = set()
+    for i, e in enumerate(entries, start=1):
+        emp, sals = (e or {}).get("employeeInfo") or {}, (e or {}).get("salaryInfo") or []
+        who = f"{emp.get('name', '')} {emp.get('surname', '')}".strip() or f"{i} eilutė"
+        if set(e or {}) != {"employeeInfo", "salaryInfo"} or set(emp) - EMP_KEYS:
+            errors.append(f"{who}: netinkama įrašo struktūra")
+            continue
+        if any(v in ("", None) for v in emp.values()):
+            errors.append(f"{who}: tuščias laukas (tušti laukai neperduodami)")
+        for k in ("name", "surname"):
+            v = emp.get(k) or ""
+            if not NAME_RE.match(v) or len(v) > 50:
+                errors.append(f"{who}: {'vardas' if k == 'name' else 'pavardė'} – tik raidės (iki 50 simbolių)")
+        code, sd, iltu = emp.get("personCode"), emp.get("personSSN"), emp.get("personILTU")
+        if not (code or sd or iltu):
+            errors.append(f"{who}: reikia asmens kodo, SD numerio arba ILTU kodo")
+        info = None
+        if code:
+            info = parse_code(code) if re.fullmatch(r"\d{11}", code) else None
+            if info is None or not info.valid:
+                errors.append(f"{who}: neteisingas asmens kodas")
+                info = None
+        if sd and not SSN_RE.match(sd):
+            errors.append(f"{who}: SD numeris – 2 raidės ir 7 skaitmenys")
+        if iltu and not re.fullmatch(r"\d{11}", iltu):
+            errors.append(f"{who}: ILTU kodas – 11 skaitmenų")
+        bd = emp.get("birthDate")
+        if not code and (sd or iltu) and not bd:
+            errors.append(f"{who}: be asmens kodo būtina gimimo data")
+        if bd and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", bd):
+            errors.append(f"{who}: neteisinga gimimo data")
+        elif bd and info is not None and info.birth_date and info.birth_date.isoformat() != bd:
+            errors.append(f"{who}: gimimo data nesutampa su asmens kodu")
+        if emp.get("gender") not in ("M", "F"):
+            errors.append(f"{who}: nenurodyta lytis")
+        elif code and gender_from_code(code) and gender_from_code(code) != emp["gender"]:
+            errors.append(f"{who}: lytis nesutampa su asmens kodu")
+        key = code or sd or iltu
+        if key in seen:
+            errors.append(f"{who}: darbuotojas sąraše kartojasi")
+        seen.add(key)
+
+        if not sals:
+            errors.append(f"{who}: nėra DU duomenų")
+        groups = set()
+        for s in sals:
+            if set(s or {}) != SAL_KEYS:
+                errors.append(f"{who}: netinkama DU eilutės struktūra")
+                continue
+            if not GROUP_RE.match(s["profGroupNum"] or ""):
+                errors.append(f"{who}: netinkamas pareigybių grupės numeris")
+            if s["profGroupNum"] in groups:
+                errors.append(f"{who}: pareigybių grupė {s['profGroupNum']} kartojasi")
+            groups.add(s["profGroupNum"])
+            if s["workTimeMode"] not in WORK_TIME_MODES:
+                errors.append(f"{who}: netinkamas darbo laiko režimas")
+            if not RATE_RE.match(s["workTimeRate"] or ""):
+                errors.append(f"{who}: netinkama darbo laiko norma ({s['workTimeRate']})")
+            if not HOURS_RE.match(s["paidWorkHours"] or ""):
+                errors.append(f"{who}: netinkamos apmokėtos valandos ({s['paidWorkHours']})")
+            ok_amounts = True
+            for k in ("bruttoPayment", "bruttoExtraPayment"):
+                if not AMOUNT_RE.match(s[k] or "") or len(s[k]) > 15:
+                    errors.append(f"{who}: netinkama suma ({s[k]})")
+                    ok_amounts = False
+            if ok_amounts and _amount(s["bruttoExtraPayment"]) > _amount(s["bruttoPayment"]):
+                errors.append(f"{who}: papildomas DU viršija bruto DU")
+    return errors
+
+
+# Sodros klaidų (WSDATA-10: {globalErrors, fieldErrors}) vertimas naudotojui
+SODRA_MESSAGES = {
+    "insurerCode": "neteisingas draudėjo kodas",
+    "yearMonth": "neteisingas laikotarpis",
+    "entries.minItems": "nėra darbuotojų",
+    "entries.nonUnique": "darbuotojas sąraše kartojasi",
+    "entries.required": "nėra darbuotojų",
+    "employeeInfo.name": "vardas – tik raidės (iki 50 simbolių)",
+    "employeeInfo.surname": "pavardė – tik raidės (iki 50 simbolių)",
+    "employeeInfo.personCode.requiredIfNoOther": "reikia asmens kodo, SD numerio arba ILTU kodo",
+    "employeeInfo.personCode": "neteisingas asmens kodas",
+    "employeeInfo.personSSN": "neteisingas SD numeris",
+    "employeeInfo.personILTU": "neteisingas ILTU kodas",
+    "employeeInfo.birthDate": "neteisinga arba nenurodyta gimimo data",
+    "employeeInfo.identityMismatch": "gimimo data nesutampa su asmens kodu",
+    "employeeInfo.genderMismatch": "lytis nesutampa su asmens kodu",
+    "employeeInfo.gender": "nenurodyta lytis",
+    "employeeInfo.required": "nėra asmens duomenų",
+    "salaryInfo.nonUnique": "pareigybių grupė kartojasi",
+    "salaryInfo.minItems": "nėra DU duomenų",
+    "salaryInfo.required": "nėra DU duomenų",
+    "salaryInfo.profGroupNum": "netinkamas pareigybių grupės numeris",
+    "salaryInfo.workTimeRate": "netinkama darbo laiko norma",
+    "salaryInfo.workTimeMode": "netinkamas darbo laiko režimas",
+    "salaryInfo.bruttoExtraPayment.exceedsBrutto": "papildomas DU viršija bruto DU",
+    "salaryInfo.bruttoPayment": "netinkama bruto DU suma",
+    "salaryInfo.bruttoExtraPayment": "netinkama papildomo DU suma",
+    "salaryInfo.paidWorkHours": "netinkamos apmokėtos valandos",
+}
+
+
+def _translate(key):
+    """'error.employeeInfo.personCode.invalid' -> tekstas (ilgiausias sutampantis raktas); nežinomas - kaip yra."""
+    k = str(key or "").strip()
+    k = k[6:] if k.startswith("error.") else k
+    best = max((m for m in SODRA_MESSAGES if k == m or k.startswith(m + ".")), key=len, default=None)
+    return SODRA_MESSAGES[best] if best else str(key)
+
+
+def sodra_errors(info, data=None, fallback=""):
+    """Sodros WSDATA-10 errorInfo (JSON) -> ['Jonas Jonaitis: neteisingas asmens kodas', ...]."""
+    import json
+    try:
+        parsed = json.loads(info) if info else None
+    except ValueError:
+        parsed = None
+    if not isinstance(parsed, dict):
+        return [fallback or str(info or "Sodra nepriėmė duomenų")]
+    entries = (data or {}).get("entries") or []
+
+    def who(path):
+        m = re.search(r"entries\D*(\d+)", str(path))
+        if m and int(m.group(1)) < len(entries):
+            emp = entries[int(m.group(1))].get("employeeInfo") or {}
+            return f"{emp.get('name', '')} {emp.get('surname', '')}".strip()
+        return ""
+
+    out = []
+    for g in parsed.get("globalErrors") or []:
+        out.append(_translate(g.get("message") or g.get("code") if isinstance(g, dict) else g))
+    fields = parsed.get("fieldErrors") or {}
+    items = fields.items() if isinstance(fields, dict) else [(None, f) for f in fields]
+    for path, msgs in items:
+        for msg in (msgs if isinstance(msgs, list) else [msgs]):
+            if isinstance(msg, dict):
+                path = msg.get("field") or msg.get("path") or path
+                msg = msg.get("message") or msg.get("code")
+            name = who(path)
+            text = _translate(msg)
+            out.append(f"{name}: {text}" if name else text)
+    return list(dict.fromkeys(out)) or [fallback or "Sodra nepriėmė duomenų"]

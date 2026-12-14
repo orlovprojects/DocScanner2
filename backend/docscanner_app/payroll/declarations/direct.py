@@ -5,14 +5,17 @@ Tiesioginis deklaracijų teikimas: Sodra EDAS (DataService) ir VMI EDS (žiniati
   cancel(decl)     - atšaukti siuntimą, kol nepasirašyta / nepatvirtinta (ruošinį EDAS / EDS ištrina pats naudotojas)
   sign_link(decl)  - galiojanti Sodros pasirašymo nuoroda
   test_connection(company, service) - „Patikrinti ryšį“
+SDUP (JSON) - sendPayGapData: pateikiama iš karto, pasirašyti nereikia; kol Sodra metodo neįjungė - tik failu.
 Apsaugos: vienas aktyvus siuntimas deklaracijai; nutrūkus ryšiui automatiškai nekartojama; atmestas slaptažodis -
 užklausos stabdomos; limitai ir pauzės - guard.py.
 """
+import json
 import logging
 import time
 from datetime import timedelta
 
 import requests
+from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -26,7 +29,7 @@ from .vmi_ws import VmiError
 
 logger = logging.getLogger("docscanner_app")
 
-SODRA_FORMS = ("SAM", "1-SD", "2-SD", "9-SD", "12-SD", "NP-SD2")       # SDUP (JSON) per DataService neteikiamas
+SODRA_FORMS = ("SAM", "1-SD", "2-SD", "9-SD", "12-SD", "NP-SD2")       # SDUP - atskirai (sendPayGapData)
 VMI_FORMS = ("GPM313", "GPM312")
 WAIT = {"sodra": "Laukia pasirašymo Sodroje", "vmi": "Laukia patvirtinimo EDS"}
 UNKNOWN_STATUS = "Siuntimo rezultatas nežinomas"
@@ -39,7 +42,25 @@ POLL_MINUTES = (2, 5, 10, 20, 30, 60, 120, 240)   # foninio tikrinimo intervalai
 POLL_DAYS = {"sodra": 30, "vmi": 14}         # po tiek dienų nuo išsiuntimo fone nebetikrinama
 
 
+PAYGAP_KEY = "sodra:paygap_api"
+
+
+def sdup_api_available():
+    """Ar Sodra jau priima SDUP per sąsają (tikrinama WSDL, rezultatas laikomas: yra - 6 val., nėra - 1 val.)."""
+    v = cache.get(PAYGAP_KEY)
+    if v is None:
+        try:
+            v = sodra_ws.pay_gap_available()
+        except Exception:  # noqa: BLE001 - nepasiekiama - teikiama failu
+            logger.info("SDUP API: WSDL nepasiekiamas", exc_info=True)
+            v = False
+        cache.set(PAYGAP_KEY, v, 6 * 3600 if v else 3600)
+    return v
+
+
 def service_of(form):
+    if form == "SDUP":
+        return "sodra" if sdup_api_available() else None
     return "sodra" if form in SODRA_FORMS else "vmi" if form in VMI_FORMS else None
 
 
@@ -194,6 +215,8 @@ def submit(decl, force=False):
     Išsiųsti paruoštą deklaraciją. force=True - naudotojas patvirtino, kad po nutrūkusio siuntimo portale ruošinio nėra.
     -> deklaracija (status=submitted, needs_signature=True). Klaida -> DirectError.
     """
+    if decl.form == "SDUP":
+        return submit_sdup(decl)
     service = service_of(decl.form)
     if service is None:
         raise DirectError("Šios formos tiesiogiai pateikti negalima – atsisiųskite failą ir įkelkite patys.", "state")
@@ -266,6 +289,111 @@ def submit(decl, force=False):
     return d
 
 
+# ---------- SDUP (sendPayGapData) ----------
+
+def submit_sdup(decl):
+    """
+    SDUP pateikimas per sąsają - iš karto pateiktas (status=accepted), pasirašyti nereikia.
+    Patikslinimas - tas pats kvietimas: nauja redakcija pakeičia ankstesnę, todėl dublikato nebūna.
+    """
+    from ..sdup import sodra_errors, validate
+    if not sdup_api_available():
+        raise DirectError("Sodra dar neįjungė SDUP teikimo per sąsają – atsisiųskite JSON failą ir įkelkite jį į EDAS.",
+                          "state")
+    settings = _settings(decl.company)
+    user, pw = credentials(settings, "sodra")
+    now = timezone.now()
+    problems = None
+    with transaction.atomic():
+        d = PayrollDeclaration.objects.select_for_update().get(pk=decl.pk)
+        if d.status in ("submitted", "accepted"):
+            raise DirectError("Šis SDUP jau pateiktas. Pataisius ir iš naujo patvirtinus DU, jis bus paruoštas iš naujo – "
+                              "tada pateikite dar kartą.", "state")
+        if d.status != "ready" or not d.content:
+            raise DirectError("Pirmiausia paruoškite SDUP be klaidų.", "state")
+        if d.submitting_at and d.submitting_at > now - IN_FLIGHT:
+            raise DirectError("SDUP šiuo metu siunčiamas – palaukite.", "state")
+        try:
+            data = json.loads(d.content)
+        except ValueError:
+            data = None
+        problems = validate(data) if data is not None else ["SDUP failas sugadintas"]
+        if problems:
+            d.status, d.errors = "error", problems
+            d.save(update_fields=["status", "errors", "updated_at"])
+        else:
+            guard.allow(d.company, "sodra", "upload", settings)
+            d.submitting_at = now
+            d.save(update_fields=["submitting_at"])
+    if problems:
+        raise DirectError("SDUP neatitinka Sodros reikalavimų – klaidos parodytos prie deklaracijos. "
+                          "Pataisykite duomenis ir paruoškite iš naujo.", "data")
+
+    body = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    try:
+        uid, warning = sodra_ws.send_pay_gap(body, user, pw)
+    except (SodraError, requests.RequestException) as e:
+        kind = _failure(e, "sodra")[0]
+        err = _fail(e, d, "sodra", settings, "upload")
+        d.submitting_at = None
+        if kind == "data":                    # Sodra atmetė duomenis - klaidos prie deklaracijos
+            msgs = sodra_errors(getattr(e, "info", ""), data, getattr(e, "message", "") or str(e))
+            d.status, d.errors = "error", [f"Sodra: {m}" for m in msgs]
+            d.save(update_fields=["submitting_at", "status", "errors", "updated_at"])
+            _notify(f"⚠ DokSkenas: Sodra nepriėmė SDUP {_period(d)}\nĮmonė: {d.company} (id {d.company_id}), "
+                    f"deklaracija {d.id}\n" + "\n".join(msgs[:10]))
+            raise DirectError("Sodra nepriėmė SDUP – klaidos parodytos prie deklaracijos. "
+                              "Pataisykite duomenis ir paruoškite iš naujo.", "data")
+        d.save(update_fields=["submitting_at"])
+        if kind == "unknown":                 # SDUP kartoti saugu - nauja redakcija pakeičia ankstesnę
+            raise DirectError("Ryšys su Sodra nutrūko – nežinoma, ar SDUP pateiktas. Pateikite dar kartą: "
+                              "nauja redakcija pakeis ankstesnę, dublikato nebus.", "unknown")
+        raise err
+
+    guard.record(d.company, "sodra", "upload", True, declaration=d)
+    guard.note_result(settings, "sodra", ok=True)
+    meta = dict(d.meta or {})
+    meta.setdefault("sent", []).append({"uid": uid, "at": now.isoformat()})
+    d.meta = meta
+    d.external_id = uid
+    d.status = "accepted"
+    d.submitted_at = now
+    d.needs_signature = False
+    d.send_unknown = False
+    d.submitting_at = None
+    d.sign_url, d.sign_url_at = "", None
+    d.external_status, d.external_message = "Pateikta Sodrai", warning or ""
+    if warning:
+        d.errors = list(d.errors or []) + [f"⚠ Sodra: {warning}"]
+    d.last_checked_at, d.check_count, d.next_check_at = None, 0, None
+    d.save()
+    logger.info("SDUP pateiktas: decl=%s -> %s", d.id, uid)
+    return d
+
+
+def check_sdup(decl):
+    """SDUP būsena Sodroje (ACT / EDT / DRF). Nauja redakcija pateikta EDAS -> senas uid neberandamas."""
+    if decl.form != "SDUP" or not decl.external_id:
+        return decl
+    settings = _settings(decl.company)
+    user, pw = credentials(settings, "sodra")
+    guard.allow(decl.company, "sodra", "status", settings)
+    try:
+        code, desc = sodra_ws.pay_gap_status(decl.external_id, user, pw)
+    except (SodraError, requests.RequestException) as e:
+        if isinstance(e, SodraError) and e.code == "WSDATA-8":
+            decl.external_status = "Sodroje pateikta naujesnė redakcija"
+            decl.save(update_fields=["external_status", "updated_at"])
+            return decl
+        raise _fail(e, decl, "sodra", settings, "status")
+    guard.record(decl.company, "sodra", "status", True, declaration=decl)
+    decl.external_status = sodra_ws.PAYGAP_STATES.get(code, code)
+    decl.external_message = (desc or "").strip()
+    decl.last_checked_at = timezone.now()
+    decl.save(update_fields=["external_status", "external_message", "last_checked_at", "updated_at"])
+    return decl
+
+
 # ---------- būsena ----------
 
 def _schedule(d, service, now):
@@ -328,6 +456,11 @@ def check(decl, manual=False, force=False):
     Atnaujinti būseną iš Sodros / VMI. manual - naudotojo paspaudimas (dažniau nei kas 20 s nesikreipiama);
     force - visada kreiptis (atšaukiant siuntimą). Klaida -> DirectError.
     """
+    if decl.form == "SDUP":
+        now = timezone.now()
+        if manual and decl.last_checked_at and now - decl.last_checked_at < MANUAL_CHECK_EVERY:
+            return decl
+        return check_sdup(decl) if manual else decl
     service = service_of(decl.form)
     if service is None or not decl.external_id or decl.status != "submitted":
         return decl

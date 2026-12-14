@@ -175,7 +175,7 @@ def _final_by_leaver(r, paid_in, end_ym):
                 r.final_same_by[e.code] = False
 
 
-def build(parsed_list, force_lag=None, manual=None):
+def build(parsed_list, force_lag=None, manual=None, known=None):
     r = Reconstruction()
     sam_by_month, g313_by_month = defaultdict(list), defaultdict(list)
     # S50: keli failai gali dengti tą patį mėnesį - imamas naujausias (pagal laikotarpio pabaigą), nesumuojama
@@ -319,6 +319,9 @@ def build(parsed_list, force_lag=None, manual=None):
     # "gpm313": {"YYYY-MM": {"g5": .., "gpm": ..}}} - tik tiems mėnesiams, kurių duomenų iš failų nėra
     manual = manual or {}
     r.manual_months = {"income": set(), "gpm313": set()}
+    # ranka pridėti darbuotojai (ataskaitų nėra): be jų rankinės pajamos būtų prarastos
+    for code, stub in (known or {}).items():
+        r.employees.setdefault(code, stub)
     for k, by_code in (manual.get("income") or {}).items():
         ym = (int(k[:4]), int(k[5:7]))
         if ym in r.income_months:

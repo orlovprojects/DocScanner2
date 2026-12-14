@@ -63,7 +63,7 @@ const STATUS = {
   waiting: { label: "Laukia pasirašymo", color: "#C4320A", background: "#FFF4ED" },
 };
 
-// tiesioginis teikimas: it.service = "sodra" | "vmi" | null (SDUP ir kt. - tik failu)
+// tiesioginis teikimas: it.service = "sodra" | "vmi" | null (tik failu); SDUP - "sodra", kai Sodra įjungė sąsają
 const SERVICE = {
   sodra: { send: "Siųsti į Sodrą", sign: "Pasirašyti EDAS", portal: "EDAS", connect: "Sodrą", url: "https://draudejai.sodra.lt/edas" },
   vmi: { send: "Siųsti į EDS", sign: "Patvirtinti EDS", portal: "EDS", connect: "VMI EDS", url: "https://deklaravimas.vmi.lt" },
@@ -247,7 +247,7 @@ function PrevSystemCard({ it, start }) {
   );
 }
 
-function DeclarationCard({ it, today, busy, onGenerate, onDownload, onSubmit, onResend, onConnect, onSign, onCancel, onCheck, onMark, onEditGpm }) {
+function DeclarationCard({ it, today, busy, onGenerate, onDownload, onSubmit, onSubmitSdup, onResend, onConnect, onSign, onCancel, onCheck, onMark, onEditGpm }) {
   const d = it.declaration;
   const [menuAnchor, setMenuAnchor] = useState(null);
   const working = busy === itemKey(it);
@@ -256,6 +256,7 @@ function DeclarationCard({ it, today, busy, onGenerate, onDownload, onSubmit, on
   const waiting = awaitsSignature(d);                    // išsiųsta, laukia pasirašymo / patvirtinimo
   const inFlight = Boolean(d && d.status === "submitted" && d.sent_via_api);
   const fileExtension = it.format === "json" ? ".json" : ".ffdata";
+  const sdupApi = it.form === "SDUP" && Boolean(svc);     // SDUP per sąsają - pateikiama iš karto, be pasirašymo
   const canDownload = Boolean(d && d.status !== "error");
   const closeMenuAnd = (callback) => {
     setMenuAnchor(null);
@@ -267,6 +268,8 @@ function DeclarationCard({ it, today, busy, onGenerate, onDownload, onSubmit, on
     primary = { label: d ? "Paruošti iš naujo" : "Paruošti deklaraciją", action: () => onGenerate(it, d?.manual_values) };
   } else if (d.status === "ready" && svc && d.send_unknown) {
     primary = { label: "Siųsti dar kartą", icon: <CloudUploadOutlinedIcon />, action: () => onResend(it) };
+  } else if (d.status === "ready" && sdupApi) {
+    primary = { label: "Pateikti į Sodrą", icon: <CloudUploadOutlinedIcon />, action: () => (it.service_ready ? onSubmitSdup(it) : onConnect(it)) };
   } else if (d.status === "ready" && svc) {
     primary = { label: svc.send, icon: <CloudUploadOutlinedIcon />, action: () => (it.service_ready ? onSubmit(it) : onConnect(it)) };
   } else if (d.status === "ready") {
@@ -295,6 +298,9 @@ function DeclarationCard({ it, today, busy, onGenerate, onDownload, onSubmit, on
   }
   if (inFlight) {
     menuOptions.push({ label: "Pažymėti priimta", action: () => onMark(it, "accepted") });
+  }
+  if (it.form === "SDUP" && d?.status === "accepted" && d.sent_via_api) {
+    menuOptions.push({ label: "Tikrinti būseną Sodroje", action: () => onCheck(it) });
   }
 
   return (
@@ -360,7 +366,9 @@ function DeclarationCard({ it, today, busy, onGenerate, onDownload, onSubmit, on
           <Alert severity="info" icon={<InfoOutlinedIcon fontSize="inherit" />} sx={{ borderRadius: 1.8, py: 0, ".MuiAlert-message": { py: .6 } }}>
             {it.correction
               ? "Pateikite patikslintą SDUP per 2 darbo dienas – su visais šio mėnesio darbuotojais."
-              : "Sodros EDAS → SDUP → Įkelti JSON failą. Duomenys – iš patvirtinto mėnesio DU."}
+              : sdupApi
+                ? "Pateikiama tiesiogiai į Sodrą – pasirašyti EDAS nereikia. Duomenys – iš patvirtinto mėnesio DU."
+                : "Sodros EDAS → SDUP → Įkelti JSON failą. Duomenys – iš patvirtinto mėnesio DU."}
           </Alert>
         )}
 
@@ -404,6 +412,12 @@ function DeclarationCard({ it, today, busy, onGenerate, onDownload, onSubmit, on
 
         {d?.status === "submitted" && !waiting && d.external_status && (
           <Alert severity="info" sx={{ borderRadius: 1.8, py: 0, ".MuiAlert-message": { py: .6 } }}>
+            <strong>{d.external_status}.</strong> {d.external_message}
+          </Alert>
+        )}
+
+        {it.form === "SDUP" && d?.status === "accepted" && d.sent_via_api && d.external_status && (
+          <Alert severity="success" sx={{ borderRadius: 1.8, py: 0, ".MuiAlert-message": { py: .6 } }}>
             <strong>{d.external_status}.</strong> {d.external_message}
           </Alert>
         )}
@@ -555,6 +569,26 @@ function ConfirmDialog({ data, onClose, onConfirm }) {
   if (!data) return null;
   const svc = SERVICE[data.it.service] || SERVICE.sodra;
   const cancel = data.kind === "cancel";
+  if (data.kind === "sdup") {
+    return (
+      <Dialog open onClose={onClose} fullWidth maxWidth="xs" disableScrollLock PaperProps={{ sx: { borderRadius: 2.5 } }}>
+        <DialogTitle sx={{ fontWeight: 750, pb: 1 }}>Pateikti SDUP Sodrai?</DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" color="text.secondary" sx={{ lineHeight: 1.7 }}>
+            {data.it.title} bus <b>pateiktas iš karto</b> – pasirašyti EDAS nereikės. Duomenys imami iš patvirtinto mėnesio DU.
+            {" "}Jei vėliau DU pataisysite, SDUP bus paruoštas iš naujo – pateikus dar kartą, nauja redakcija pakeis ankstesnę.
+          </Typography>
+        </DialogContent>
+        <DialogActions sx={{ px: 3, py: 2 }}>
+          <Button color="inherit" onClick={onClose} sx={{ textTransform: "none" }}>Atšaukti</Button>
+          <Button variant="contained" onClick={() => { onClose(); onConfirm(data); }}
+            sx={{ boxShadow: "none", textTransform: "none", fontWeight: 700 }}>
+            Pateikti
+          </Button>
+        </DialogActions>
+      </Dialog>
+    );
+  }
   return (
     <Dialog open onClose={onClose} fullWidth maxWidth="xs" disableScrollLock PaperProps={{ sx: { borderRadius: 2.5 } }}>
       <DialogTitle sx={{ fontWeight: 750, pb: 1 }}>{cancel ? "Atšaukti siuntimą?" : "Siųsti dar kartą?"}</DialogTitle>
@@ -656,7 +690,8 @@ export default function DeklaracijosPage() {
   const [filter, setFilter] = useState("all");
   const [pending, setPending] = useState([]);          // išsiųstos, bet nepasirašytos / nepatvirtintos (visi laikotarpiai)
   const [signInfo, setSignInfo] = useState(null);      // priminimo dialogas po išsiuntimo
-  const [confirm, setConfirm] = useState(null);        // { kind: "cancel" | "resend", it }
+  const [confirm, setConfirm] = useState(null);        // { kind: "cancel" | "resend" | "sdup", it }
+  const [notice, setNotice] = useState("");            // sėkmė (pvz. SDUP pateiktas)
   const [settingsOpen, setSettingsOpen] = useState(false);
   const recheck = useRef(null);                        // deklaracija, kurią naudotojas nuėjo pasirašyti - grįžus tikrinama
   const requestId = useRef(0);
@@ -731,11 +766,15 @@ export default function DeklaracijosPage() {
   // išsiųsti į Sodrą / EDS; pavykus - priminimas, kad deklaraciją dar reikia pasirašyti / patvirtinti
   const submit = (it, force = false) => runAction(it, async () => {
     const r = await payrollApi.submitDeclaration(it.declaration.id, force);
-    setSignInfo({ id: r.id, service: r.service, title: it.title, url: r.sign_url, message: r.external_message, justSent: true });
+    if (r.needs_signature) {
+      setSignInfo({ id: r.id, service: r.service, title: it.title, url: r.sign_url, message: r.external_message, justSent: true });
+    } else {
+      setNotice(`${it.title} – pateikta Sodrai.${r.external_message ? ` Sodros perspėjimas: ${r.external_message}` : ""}`);
+    }
   });
   const checkState = (it) => runAction(it, () => payrollApi.checkDeclaration(it.declaration.id));
   const cancelSend = (it) => runAction(it, () => payrollApi.cancelDeclaration(it.declaration.id));
-  const onConfirmed = ({ kind, it }) => (kind === "cancel" ? cancelSend(it) : submit(it, true));
+  const onConfirmed = ({ kind, it }) => (kind === "cancel" ? cancelSend(it) : kind === "sdup" ? submit(it) : submit(it, true));
 
   // atidaryti pasirašymą (Sodra - visada galiojanti nuoroda) arba EDS; target: { id, service, title }
   const openSign = async (target) => {
@@ -798,6 +837,7 @@ export default function DeklaracijosPage() {
     onGenerate: generate,
     onDownload: download,
     onSubmit: (it) => submit(it),
+    onSubmitSdup: (it) => setConfirm({ kind: "sdup", it }),
     onResend: (it) => setConfirm({ kind: "resend", it }),
     onConnect: () => setSettingsOpen(true),
     onSign: signItem,
@@ -844,6 +884,7 @@ export default function DeklaracijosPage() {
       </Stack>
 
       {error && <Alert severity="error" onClose={() => setError("")} sx={{ mb: 2.3, borderRadius: 2 }}>{error}</Alert>}
+      {notice && <Alert severity="success" onClose={() => setNotice("")} sx={{ mb: 2.3, borderRadius: 2 }}>{notice}</Alert>}
 
       {pending.length > 0 && (
         <Paper variant="outlined" sx={{ mb: 2.3, px: { xs: 1.6, md: 2 }, py: 1.6, borderRadius: 2.5, borderColor: "#FEC84B", bgcolor: "#FFFCF5" }}>

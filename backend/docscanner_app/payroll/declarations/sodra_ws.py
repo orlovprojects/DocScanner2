@@ -4,6 +4,8 @@ Sodros EDAS DataService (SOAP 1.2, WS-Security UsernameToken) - pranešimų teik
   getDocumentLink      - nauja pasirašymo nuoroda anksčiau įkeltam dokumentui
   getDocumentStatus    - būsena: DRF ruošinys, NST nepateiktas, PRC apdorojamas, FNS priimtas, ERR atmestas, ARC archyve
   getPossibleDocuments - priimamų formų kodai ir versijos (naudojama ryšio patikrai)
+  sendPayGapData       - SDUP (JSON) pateikimas IŠ KARTO (pasirašyti nereikia); nauja redakcija pakeičia ankstesnę
+  getPayGapDataStatus  - SDUP būsena: DRF ruošinys, ACT aktualus, EDT tikslinamas aktualus
 Ribojimai: po 5 klaidingų slaptažodžių paslauga naudotojui IŠJUNGIAMA (įjungti iš naujo galima tik EDAS).
 Į Sodros leidžiamų sąrašą įtrauktas tik serverio IPv4 adresas, todėl jungiamasi TIK per IPv4.
 Schema be elementFormDefault: operacijos elementas - su vardų sritimi, jo vaikai (fileName, document, docUID) - be jos.
@@ -23,6 +25,7 @@ WSSE = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secex
 PW_TEXT = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordText"
 USER_AGENT = "DokSkenas/1.0 (+https://atlyginimoskaiciuokle.com)"
 
+PAYGAP_STATES = {"DRF": "Ruošinys", "ACT": "Aktualus", "EDT": "Tikslinamas aktualus"}
 DOC_STATES = {"DRF": "Ruošinys", "NST": "Nepateiktas", "PRC": "Apdorojamas", "FNS": "Priimtas",
               "ERR": "Atmestas dėl klaidų", "ARC": "Archyve"}
 # WSDATA-1 - nerastas naudotojas / neteisingi prisijungimo parametrai. ⚠ Kitų kodų reikšmės - iš errorMsg teksto.
@@ -37,9 +40,10 @@ class SodraError(Exception):
                blocked - užklausa nepasiekė Sodros (Cloudflare); network - ryšio klaida.
     delivered: False - Sodra užklausos tikrai neįvykdė; None - nežinoma (nutrūko ryšys jau išsiuntus).
     """
-    def __init__(self, code, message, kind="system", delivered=False):
+    def __init__(self, code, message, kind="system", delivered=False, info=""):
         super().__init__(f"{code}: {message}")
         self.code, self.message, self.kind, self.delivered = code, message, kind, delivered
+        self.info = info or ""          # errorInfo - pvz. SDUP WSDATA-10: {globalErrors, fieldErrors}
 
     @property
     def is_auth(self):
@@ -111,7 +115,8 @@ def _fault(root):
         kind = "auth"
     else:
         kind = "data" if etype == "DATA" else "system"
-    return SodraError(code or "SOAP_FAULT", msg or reason or "Nežinoma Sodros klaida", kind, delivered=False)
+    return SodraError(code or "SOAP_FAULT", msg or reason or "Nežinoma Sodros klaida", kind, delivered=False,
+                      info=_text(detail, "errorInfo"))
 
 
 def parse_response(status_code, content, headers=None):
@@ -183,3 +188,29 @@ def possible_documents(username, password):
     """-> [(formos kodas, versija)] - formos, kurias Sodra šiuo metu priima."""
     root = _call("getPossibleDocuments", "", username, password)
     return [(_text(f, "code"), _text(f, "version")) for f in root.iter() if _local(f) == "forms"]
+
+
+def send_pay_gap(json_text, username, password):
+    """SDUP JSON -> (uid, perspėjimas). Pateikiama iš karto (būsena „Aktualus“). Klaida -> SodraError (WSDATA-10 - .info)."""
+    root = _call("sendPayGapData", f"<json>{escape(json_text)}</json>", username, password, timeout=(10, 90))
+    uid = _text(root, "uid")
+    if not uid:
+        raise SodraError("NO_UID", "Sodra negrąžino pateikimo numerio", "system", delivered=None)
+    return uid, _text(root, "warning")
+
+
+def pay_gap_status(uid, username, password):
+    """-> (DRF | ACT | EDT, aprašymas). Pateikus naują redakciją sena uid neberandama (WSDATA-8)."""
+    root = _call("getPayGapDataStatus", f"<uid>{escape(uid)}</uid>", username, password)
+    return _text(root, "status"), _text(root, "statusDescription")
+
+
+def pay_gap_available(timeout=(3, 6)):
+    """Ar Sodra jau įjungė SDUP teikimą per sąsają (WSDL turi sendPayGapData). Be prisijungimo."""
+    session = requests.Session()
+    session.mount("https://", _IPv4Adapter(max_retries=0))
+    try:
+        r = session.get(f"{URL}?wsdl", timeout=timeout, allow_redirects=False, headers={"User-Agent": USER_AGENT})
+    finally:
+        session.close()
+    return r.status_code == 200 and b"sendPayGapData" in r.content

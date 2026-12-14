@@ -128,7 +128,10 @@ function reportRows(data) {
     return { state: "partial", text: `${items.length - missing.length - pending.length} iš ${items.length} mėn.`,
       issue: `Trūksta: ${missing.join(", ")}. ${notes}`.trim(), block: true, ...extra };
   };
-  const s29 = !forms("S29").length ? { state: "missing", text: "Neįkelta", block: true }
+  const manualPeople = (data.people || []).filter((p) => p.source === "manual").length;
+  const s29 = !forms("S29").length && manualPeople && !files.length
+    ? { state: "partial", text: "Darbuotojai pridėti ranka", issue: "Be S29 patikrinkite kiekvieno darbuotojo darbo pradžios datą, profesiją ir sutarties rūšį (2 žingsnis)." }
+    : !forms("S29").length ? { state: "missing", text: "Neįkelta", block: true }
     : sd.s29_fresh ? { state: "ok", text: "Įkelta" }
       : { state: "partial", text: "Pasenusi", issue: `Įkelta ataskaita ${sd.s29_date || ""} datai. Atsisiųskite šiandienos datai – kitaip sąrašas gali būti netikslus.` };
   return [
@@ -170,6 +173,7 @@ const STATE_COLOR = { ok: "success.main", notneeded: "text.secondary", partial: 
 // Trūkstami mėnesiai, kai failo nėra: GPM313 - išmokėta ir GPM; S50 - darbuotojų Sodros pajamos
 function ManualMonthsDialog({ row, data, busy, onAction, onClose }) {
   const kind = row.manualKind;
+  const [adding, setAdding] = useState(false);
   const saved = data.summary?.choices?.manual?.[kind] || {};
   const months = [...new Set([...(row.missingMonths || []), ...(row.manualMonths || []), ...Object.keys(saved)])].sort();
   const [vals, setVals] = useState(() => JSON.parse(JSON.stringify(saved)));
@@ -200,7 +204,8 @@ function ManualMonthsDialog({ row, data, busy, onAction, onClose }) {
         <Typography sx={{ fontSize: 12.5, color: "text.secondary", mt: 0.5, mb: 1.5, lineHeight: 1.6 }}>
           {kind === "gpm313"
             ? <>Sumas rasite ankstesnėje programoje arba VMI EDS pateiktoje GPM313: <b>5 laukelis</b> – išmokėta,
-              {" "}<b>6 + 7 laukeliai</b> – GPM. Jei tą mėnesį atlyginimų nemokėjote – įveskite 0.</>
+              {" "}<b>6 + 7 laukeliai</b> – GPM. Jei tą mėnesį atlyginimų nemokėjote – įveskite 0.
+              {" "}GPM313 ir failuose yra tik visos įmonės sumos – kiekvieno darbuotojo pajamas (GPM312) imsime iš Sodros pajamų.</>
             : <>Kiekvieno darbuotojo atlyginimas (bruto), nuo kurio skaičiuotos Sodros įmokos – rasite ankstesnėje programoje
               arba SAM deklaracijoje. Nedirbusiems tą mėnesį palikite tuščią.</>}
         </Typography>
@@ -218,6 +223,11 @@ function ManualMonthsDialog({ row, data, busy, onAction, onClose }) {
           </Table>
         ) : (
           <Box sx={{ maxHeight: 460, overflow: "auto" }}>
+            {!people.length && (
+              <Alert severity="info" sx={{ mb: 1, fontSize: 13 }}>
+                Darbuotojų dar nėra. Paprasčiausia – įkelkite <b>S29</b> (apdraustųjų sąrašas iš Sodros EDAS): darbuotojus užpildysime patys.
+                {" "}Arba pridėkite juos čia po vieną.</Alert>
+            )}
             <Table size="small" stickyHeader sx={{ "& td, & th": { fontSize: 12.5, py: 0.5 } }}>
               <TableHead><TableRow><TableCell>Darbuotojas</TableCell>
                 {months.map((mo) => <TableCell key={mo} align="right">{mo}</TableCell>)}</TableRow></TableHead>
@@ -230,6 +240,10 @@ function ManualMonthsDialog({ row, data, busy, onAction, onClose }) {
                 ))}
               </TableBody>
             </Table>
+            <Button size="small" startIcon={<AddIcon />} onClick={() => setAdding(true)} sx={{ textTransform: "none", mt: 1 }}>
+              Pridėti darbuotoją</Button>
+            <AddPersonDialog open={adding} busy={busy} onClose={() => setAdding(false)}
+              onAdd={(f) => { setAdding(false); onAction({ action: "add_person", data: f }); }} />
           </Box>
         )}
         {err && <Alert severity="error" sx={{ mt: 1.5, fontSize: 13 }}>{err}</Alert>}
@@ -243,6 +257,7 @@ function ManualMonthsDialog({ row, data, busy, onAction, onClose }) {
 }
 
 function ReportsStep({ data, busy, locked, onUpload, onAction, issues }) {
+  const navigate = useNavigate();
   const inputRef = useRef(null);
   const [drag, setDrag] = useState(false);
   const [howTo, setHowTo] = useState(false);
@@ -269,6 +284,14 @@ function ReportsStep({ data, busy, locked, onUpload, onAction, issues }) {
           )}
         </Box>
       </Box>
+      {!locked && !files.length && (
+        <Alert severity="info" icon={false} sx={{ mb: 1.5, fontSize: 13, borderRadius: 2.5 }}
+          action={<Button size="small" onClick={() => navigate("/darbo-uzmokestis/darbuotojai")} sx={{ textTransform: "none", whiteSpace: "nowrap" }}>
+            Pridėti darbuotojus →</Button>}>
+          <b>Įmonė nauja arba šiais metais dar nemokėjo atlyginimų?</b> Perėjimo nereikia – tiesiog pridėkite darbuotojus ir skaičiuokite DU DokSkene.
+          {" "}Perėjimas reikalingas, jei šiais metais atlyginimus jau skaičiavo kita programa (dėl GPM312, atostogų likučių ir VDU).
+        </Alert>
+      )}
 
       <Paper sx={{ ...surfaceSx, overflow: "hidden" }}>
         <Box sx={{ ...grid, px: 2, py: 1, bgcolor: "#F6F8FB", display: { xs: "none", md: "grid" } }}>
@@ -1263,19 +1286,23 @@ const r2 = (v) => Math.round(Number(v || 0) * 100) / 100;
 
 function UnpaidMonths({ months }) {
   if (!months?.length) return null;
+  const shifted = months.some((x) => x.src && x.src !== x.ym);
   return (
-    <Table size="small" sx={{ mt: 1, maxWidth: 560, "& td, & th": { fontSize: 12.5, py: 0.5 } }}>
+    <Table size="small" sx={{ mt: 1, maxWidth: 640, "& td, & th": { fontSize: 12.5, py: 0.5 } }}>
       <TableHead><TableRow>
-        <TableCell>GPM313</TableCell><TableCell align="right">Išmokėta (GPM313)</TableCell>
-        <TableCell align="right">Pagal Sodrą</TableCell><TableCell align="right">Skirtumas</TableCell>
+        <TableCell>Mėnuo</TableCell><TableCell align="right">Išmokėta (GPM313)</TableCell>
+        <TableCell align="right">{shifted ? "Už praėjusio mėn. algą (Sodra)" : "Alga (Sodra)"}</TableCell><TableCell align="right">Skirtumas</TableCell>
       </TableRow></TableHead>
       <TableBody>
         {months.map((x) => (
           <TableRow key={x.ym}>
             <TableCell>{x.ym}</TableCell><TableCell align="right">{money(x.g5)}</TableCell>
-            <TableCell align="right">{money(x.inc)}</TableCell>
+            <TableCell align="right">{money(x.inc)}{shifted && x.src ? <Box component="span" sx={{ color: "text.secondary" }}> · už {x.src}</Box> : null}</TableCell>
             <TableCell align="right" sx={{ color: Math.abs(Number(x.diff)) > 0.02 ? "#B54708" : "text.secondary" }}>
-              {Number(x.diff) > 0 ? "+" : ""}{money(x.diff)}{x.sick ? " · liga" : ""}</TableCell>
+              {Number(x.diff) > 0 ? "+" : ""}{money(x.diff)}
+              {x.sick && <Tooltip arrow title={<Typography sx={{ fontSize: 12.5 }}>Išmokėta šiek tiek daugiau, nei rodo Sodra. Tikėtina, tai darbdavio
+                apmokėtos 2 pirmosios ligos dienos – jos apmokestinamos GPM, bet Sodros pajamose nerodomos. Neišmokėtai sumai įtakos neturi.</Typography>}>
+                <Box component="span" sx={{ cursor: "help", textDecoration: "underline dotted" }}> · liga?</Box></Tooltip>}</TableCell>
           </TableRow>
         ))}
       </TableBody>
@@ -1375,6 +1402,8 @@ function UnpaidDialog(props) {
 
 function UnpaidDialogBody({ data, locked, busy, onClose, onAction }) {
   const c = unpaidCalc(data);
+  const last = dayjs(data.du_start).subtract(1, "month").format("YYYY-MM");
+  const start = dayjs(data.du_start).format("YYYY-MM");
   const calc = c.people || {};
   const people = data.people.filter((p) => p.include && !(!p.employed && p.end_date && p.end_date >= data.du_start)
     && (calc[p.person_code] || Number(p.unpaid_amount) > 0 || (p.employed && !(p.start_date && p.start_date >= data.du_start))));
@@ -1417,7 +1446,10 @@ function UnpaidDialogBody({ data, locked, busy, onClose, onAction }) {
       <DialogTitle sx={{ pb: 0.5 }}>Neišmokėta perėjimo dienai ({data.du_start})</DialogTitle>
       <DialogContent>
         <Typography sx={{ fontSize: 12.5, color: "text.secondary", mb: 1.5, lineHeight: 1.55 }}>
-          Kiek DU į rankas darbuotojui dar neišmokėta – bus sukurti išmokėjimai DU pradžios mėnesiui.
+          {Number(data.summary?.lag) === 1
+            ? <><b>{cap(monGen(last))} atlyginimą mokate {monAcc(start)}</b>, todėl perėjimo dieną jis dar neišmokėtas. Iš bruto atėmėme mokesčius
+              (GPM ir Sodros įmokas) – gavome sumą į rankas. Jai bus sukurti išmokėjimai {monGen(start)} mėnesiui.</>
+            : <><b>{cap(monGen(last))} atlyginimą mokate dar {monAcc(last)}</b>, todėl neišmokėta lieka tik tai, ko pagal sumas trūksta.</>}
           {ahead > 0 && <> Pagal GPM313 ir Sodros skirtumą jau išmokėta <b>{money(ahead)}</b> daugiau – tikėtina, avansai ar atostoginiai už paskutinį mėnesį.
             {Number(c.advance_unassigned) > 0 ? <> Kam ir kiek – iš ataskaitų nustatyti negalime: <b>įrašykite stulpelyje „Jau išmokėta“</b>.</> : <> Priskyrėme pagal sumas – patikrinkite.</>}</>}
           {c.arrears_unassigned && <> Dar <b>{money(c.arrears_unassigned.gross)}</b> (bruto) už {c.arrears_unassigned.months.join(", ")} neišmokėta, bet suma nesutampa
@@ -1431,7 +1463,7 @@ function UnpaidDialogBody({ data, locked, busy, onClose, onAction }) {
           sx={{ width: 260, mb: 1, "& input": { fontSize: 13 } }} />}
         <Table size="small" sx={{ "& td, & th": { fontSize: 13, px: 1 } }}>
           <TableHead><TableRow>
-            <TableCell>Darbuotojas</TableCell><TableCell align="right">Paskutinio mėn. DU</TableCell>
+            <TableCell>Darbuotojas</TableCell><TableCell align="right">{cap(monGen(last))} DU (bruto)</TableCell>
             <TableCell align="right">Į rankas (apsk.)</TableCell>
             {hasArr && <TableCell align="right">Anksčiau neišmokėta</TableCell>}
             <TableCell align="right">Jau išmokėta</TableCell>
@@ -1454,7 +1486,9 @@ function UnpaidDialogBody({ data, locked, busy, onClose, onAction }) {
           </TableBody>
         </Table>
         {c.months?.length > 0 && <Box sx={{ mt: 1.5 }}>
-          <Typography sx={{ fontSize: 12.5, fontWeight: 600 }}>Skirtumai pagal mėnesius</Typography>
+          <Typography sx={{ fontSize: 12.5, fontWeight: 600 }}>Kaip patikrinome: kiek kas mėnesį išmokėta ir už kurį mėnesį</Typography>
+          <Typography sx={{ fontSize: 12, color: "text.secondary", mt: 0.25 }}>
+            Jei sumos sutampa – atlyginimai išmokėti laiku ir skolų nėra. Skirtumas rodo avansus, skolas ar kitas išmokas.</Typography>
           <UnpaidMonths months={c.months} />
         </Box>}
       </DialogContent>
