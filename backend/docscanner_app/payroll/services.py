@@ -3367,8 +3367,10 @@ def sdup_overview_item(company, year, month):
             # DU DokSkenas neskaičiuojamas (ar mėnuo nepatvirtintas) - pildoma rankiniu būdu / iš S50, SAM
             "manual": run is None}
     pending_fix = d and (d.meta or {}).get("correction") and d.status not in ("submitted", "accepted")
+    # DU patvirtintas iš naujo po pateikimo, o SDUP po to dar neperskaičiuotas (perskaičiuotas ir nepasikeitė - nieko)
     if run and run.approved_at and (pending_fix or (d and d.status in ("submitted", "accepted") and d.submitted_at
-                                                     and run.approved_at > d.submitted_at)):
+                                                     and run.approved_at > d.submitted_at
+                                                     and d.updated_at < run.approved_at)):
         approved = timezone.localtime(run.approved_at).date()
         item.update(correction=True, deadline=next_work_day(next_work_day(approved)),
                     title=item["title"] + " – PATIKSLINTI (DU pakeistas po pateikimo)")
@@ -3508,8 +3510,23 @@ def gpm312_rows(company, year):
         acc[(h.employee_id, "01", "")]["gpm"] += gpm
         monthly[h.paid_month][0] += inc
         monthly[h.paid_month][1] += gpm
+    # perėjimas: darbdavio apmokėtos ligos dienos (GPM313 > Sodra) - priskirtos darbuotojams (Sodros pajamose jų nėra)
+    from docscanner_app.models import Employee, PayrollMigration
+    mig = PayrollMigration.objects.filter(company=company, status="confirmed").first()
+    for x in ((mig.summary or {}).get("sick_pay_applied") or []) if mig else []:
+        if int(x["paid_year"]) != year:
+            continue
+        eid = int(x["employee"])
+        e = Employee.objects.filter(id=eid, company=company).first()
+        if e is None:
+            continue
+        people[eid] = e
+        amt, gpm = Decimal(x["amount"]), Decimal(x["gpm"])
+        acc[(eid, "01", "")]["amount"] += amt
+        acc[(eid, "01", "")]["gpm"] += gpm
+        monthly[int(x["paid_month"])][0] += amt
+        monthly[int(x["paid_month"])][1] += gpm
     # neišmokėta perėjimo dieną / skola darbuotojui - pagal faktinę išmokėjimo datą
-    from docscanner_app.models import Employee
     for income, gpm, _day, _name, emp_id, mo in unpaid_paid_parts(company, year):
         if not emp_id:
             continue

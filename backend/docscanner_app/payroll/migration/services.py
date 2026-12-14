@@ -549,7 +549,131 @@ def _reconstruct(m):
         r.warnings.insert(0, "Neįtraukta kitos įmonės ataskaitų (įmonės kodas "
                           + ", ".join(sorted({p.company_code for p in foreign})) + "): "
                           + ", ".join(p.file_name for p in foreign[:10]) + " - pašalinkite jas")
+    _sick_warning(r, m)
     return r
+
+
+SICK_WARN = "GPM313 išmokėta daugiau nei Sodros pajamose"
+EMPLOYER_SICK_REASONS = {"1", "2", "3", "7"}          # liga / trauma - pirmas 2 dienas moka darbdavys (sick_import)
+
+
+def _employer_sick_days(r):
+    """S15 -> [(kodas, diena)] - darbo dienos, už kurias moka darbdavys (2 pirmos ligos dienos, ne tęsinys)."""
+    out, last = [], {}
+    for c in sorted(r.s15, key=lambda c: (c["person"].code, c["start"])):
+        code = c["person"].code
+        prev = last.get(code)
+        cont = bool(prev and prev[0] == c.get("kind") and c["start"] <= prev[1] + timedelta(days=1))
+        last[code] = (c.get("kind"), max(c["end"], prev[1]) if prev else c["end"])
+        if cont or c.get("kind") != "NEDP" or str(c.get("reason") or "") not in EMPLOYER_SICK_REASONS:
+            continue
+        for k in range(2):
+            d = c["start"] + timedelta(days=k)
+            if d <= c["end"] and _workdays(d, d):
+                out.append((code, d))
+    return out
+
+
+def _sick_pay_items(r, m):
+    """
+    GPM313 > Sodra (darbdavio apmokėtos ligos dienos - Sodroje jų nėra): kam priklauso skirtumas (GPM312 pajamoms).
+    S15: vienas sirgęs tą mėnesį -> jam visa suma; keli - pagal dienas x dienos uždarbį, jei tarifas tikėtinas
+    (62,06–100 % VDU) - vartotojas patvirtina; kitaip / be S15 - nurodo pats.
+    -> [{ym, paid, diff, auto: {kodas: suma} | None, how: single | split | None, cand: [{code, days}]}]
+    """
+    if not r.sick_suspect:
+        return []
+    days = _employer_sick_days(r)
+    out = []
+    for md in r.month_diffs:
+        src = md.get("src")
+        if not md.get("sick") or not src or md["diff"] <= 0:
+            continue
+        a = date(src[0], src[1], 1)
+        b = date(*_month_add(src[0], src[1], 1), 1) - timedelta(days=1)
+        per = defaultdict(int)
+        for code, d in days:
+            if a <= d <= b and code in r.employees:
+                per[code] += 1
+        diff, auto, how = md["diff"], None, None
+        if per:
+            wd = _workdays(a, b) or 21
+            w = {}
+            for code, n in per.items():                 # tikėtina darbdavio išmoka: dienos x dienos uždarbis
+                e = r.employees[code]
+                inc = e.income.get(tuple(_month_add(src[0], src[1], -1))) or e.income.get(src) or ZERO
+                w[code] = Decimal(n) * inc / wd
+            tot = sum(w.values(), ZERO)
+            # tarifas 62,06–100 % VDU (su atsarga); kitaip skirtumas - ne (vien) ligos išmoka -> nurodo vartotojas
+            if tot > 0 and Decimal("0.55") <= diff / tot <= Decimal("1.1"):
+                auto, left = {}, diff
+                for i, (code, x) in enumerate(sorted(w.items())):
+                    v = left if i == len(w) - 1 else _q(diff * x / tot)
+                    auto[code], left = v, left - v
+                how = "single" if len(per) == 1 else "split"
+        out.append({"ym": f"{src[0]}-{src[1]:02d}", "paid": f"{md['ym'][0]}-{md['ym'][1]:02d}", "diff": str(diff),
+                    "auto": {c: str(v) for c, v in auto.items()} if auto else None, "how": how,
+                    "cand": [{"code": c, "days": n} for c, n in sorted(per.items())]})
+    return out
+
+
+def sick_pay_split(m, items=None):
+    """Galutinis priskyrimas {ym: {kodas: Decimal}}: vartotojo įvestas, kitaip - automatinis (S15)."""
+    items = items if items is not None else ((m.summary or {}).get("sick_pay") or [])
+    manual = (((m.summary or {}).get("choices") or {}).get("sick_pay") or {})
+    out = {}
+    for it in items:
+        src = manual.get(it["ym"]) if it["ym"] in manual else it.get("auto")
+        split = {c: Decimal(str(v)) for c, v in (src or {}).items() if Decimal(str(v)) > 0}
+        if split:
+            out[it["ym"]] = split
+    return out
+
+
+def set_sick_pay(m, ym, split):
+    """Vartotojas nurodė, kam priklauso darbdavio ligos išmoka (GPM313 > Sodra) - {kodas: suma}."""
+    items = {it["ym"]: it for it in (m.summary or {}).get("sick_pay") or []}
+    if ym not in items:
+        raise ValueError("Neteisingas mėnuo")
+    codes = {p.person_code for p in m.people.all()}
+    clean, total = {}, ZERO
+    for code, v in (split or {}).items():
+        d = _dec_in(v)
+        if d is None or d == 0:
+            continue
+        if code not in codes or d < 0:
+            raise ValueError("Neteisinga suma arba darbuotojas")
+        clean[code], total = str(_q(d)), total + _q(d)
+    if total > Decimal(items[ym]["diff"]) + Decimal("0.01"):
+        raise ValueError(f"Suma viršija skirtumą ({items[ym]['diff']} €)")
+    s = dict(m.summary or {})
+    ch = dict(s.get("choices") or {})
+    ch["sick_pay"] = dict(ch.get("sick_pay") or {}, **{ym: clean})
+    s["choices"] = ch
+    m.summary = s
+    m.save(update_fields=["summary", "updated_at"])
+
+
+def _sick_warning(r, m):
+    """
+    Darbdavio apmokėtos ligos dienos (GPM313 > Sodra) svarbios tik VDU: įspėjame, kai toks mėnuo patenka į VDU
+    laikotarpį (3 mėn. iki DU pradžios) ir ligos dienų nežinome (nėra S15). Ankstesni mėnesiai VDU neturi įtakos.
+    """
+    i = next((k for k, w in enumerate(r.warnings) if w.startswith(SICK_WARN)), None)
+    if i is None:
+        return
+    a, b = _vdu_window(m)
+    in_vdu = [(y, mo) for y, mo in r.sick_suspect if a <= date(y, mo, 1) <= b]
+    if not in_vdu or r.s15:
+        del r.warnings[i]
+        return
+    diffs = dict(re.findall(r"(\d{4}-\d{2}) \(\+([\d.]+) €\)", r.warnings[i]))      # iš reconstruct teksto
+    months = ", ".join(f"{y}-{mo:02d}" + (f" (+{diffs[f'{y}-{mo:02d}']} €)" if f"{y}-{mo:02d}" in diffs else "")
+                       for y, mo in in_vdu)
+    r.warnings[i] = (f"{SICK_WARN} už {months} – tikėtina darbdavio apmokėtos ligos dienos. Mėnuo patenka į VDU "
+                     f"laikotarpį: " + ("įkelta S15 neturi ligos pažymų – suformuokite S15 nuo "
+                                         if r.s15_loaded else "įkelkite S15 nuo ")
+                     + f"{a:%Y-%m-%d}, kad ligos dienos nebūtų įskaičiuotos į VDU")
 
 
 def _gap_drafts(m, gap):
@@ -1444,6 +1568,7 @@ def analyze(m):
         "mva": str(_mva(s)),
         # S15 rekomenduojamas: GPM313 rodo darbdavio apmokėtas ligos dienas, o S15 neįkeltas
         "sick_suspect": [f"{y}-{mo:02d}" for y, mo in r.sick_suspect] if not r.s15 else [],
+        "sick_pay": _safe(lambda: _sick_pay_items(r, m), []),
         "vacation_date": (s - timedelta(days=1)).isoformat(),
         "s29_missing": s29_missing,
         "du_start": s.isoformat(), "gap_mode": m.gap_mode, "lag": r.lag,
@@ -2492,6 +2617,12 @@ def confirm(m, user, strict=True):
         for (y, mo), v in e.income.items():
             if (code, y, mo) not in moved:
                 paid_total[paid_month(e, y, mo)] += v
+    # darbdavio apmokėtos ligos dienos (Sodroje nėra): kam priklauso - į GPM paskirstymą ir GPM312 (ne į VDU)
+    sick_items = _safe(lambda: _sick_pay_items(r, m), [])
+    sick_split = sick_pay_split(m, sick_items)
+    sick_paid = {it["ym"]: (int(it["paid"][:4]), int(it["paid"][5:7])) for it in sick_items}
+    for ym, split in sick_split.items():
+        paid_total[sick_paid[ym]] += sum(split.values(), ZERO)
 
     resume = _kind(m) == "resume"
     gap = set(resume_gap(m)) if resume else set()
@@ -2567,6 +2698,17 @@ def confirm(m, user, strict=True):
         if p.vacation_balance is not None and p.employed:
             set_vacation_balance(e, s - timedelta(days=1), p.vacation_balance, "Perkelta iš ankstesnės programos")
         _transition_absence(m, p, e)
+
+    sick_applied = []
+    for ym, split in sick_split.items():
+        py, pm = sick_paid[ym]
+        total = paid_total[(py, pm)]
+        for code, amt in split.items():
+            if code in emp_objs:
+                gpm = _q(gpm_by_paid.get((py, pm), ZERO) * amt / total) if total else ZERO
+                sick_applied.append({"employee": emp_objs[code].id, "ym": ym, "paid_year": py, "paid_month": pm,
+                                     "amount": str(_q(amt)), "gpm": str(gpm)})
+    m.summary = dict(m.summary or {}, sick_pay_applied=sick_applied)
 
     # su susietu išmokėjimu GPM313 skaičiuoja neišmokėtą dalį pati - paid_before reikia tik senam būdui
     paid_before = {} if track_unpaid else {str(emp_objs[c].id): str(v) for c, v in early_by_code.items() if c in emp_objs}
@@ -3074,7 +3216,7 @@ def _dec_in(v):
         raise ValueError("Neteisinga suma")
 
 
-CHECK_KEYS = ("salary", "unpaid", "vacation", "gone")
+CHECK_KEYS = ("salary", "unpaid", "vacation", "gone", "sickpay")
 
 
 def set_checked(m, key, value=True):
@@ -3187,6 +3329,11 @@ def set_garnish(m, answer, items=None):
             last, debt = _dec_in(it.get("last_amount")), _dec_in(it.get("total_debt"))
             if last is not None and last < 0 or debt is not None and debt < 0:
                 raise ValueError(f"{name}: neteisinga suma")
+            if kind == "ordinary" and not debt:          # be likučio išskaita niekada nesustotų
+                raise ValueError(f"{name}: nurodykite, kiek skolos liko išieškoti (iš antstolio patvarkymo, "
+                                 "atėmus jau išskaitytas sumas)")
+            if kind == "maintenance":
+                debt = None                              # alimentai - periodinė išmoka, ne skola
             clean.append({"person_code": code, "kind": kind, "method": method,
                           "percent": str(pct) if method == "percent" else None,
                           "amount": str(amt) if method == "fixed" else None,

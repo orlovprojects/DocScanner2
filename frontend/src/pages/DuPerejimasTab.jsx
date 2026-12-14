@@ -1,7 +1,7 @@
 import { Fragment, cloneElement, memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   Alert, Autocomplete, Box, Button, Checkbox, Chip, CircularProgress, Collapse, Dialog, DialogActions, DialogContent,
-  DialogTitle, FormControlLabel, IconButton, LinearProgress, MenuItem, Paper, Popover, Radio, RadioGroup, Table, TableBody,
+  DialogTitle, FormControlLabel, IconButton, InputAdornment, LinearProgress, MenuItem, Paper, Popover, Radio, RadioGroup, Table, TableBody,
   Switch, TableCell, TableContainer, TableHead, TablePagination, TableRow, TextField, ToggleButton, ToggleButtonGroup, Tooltip,
   Typography,
 } from "@mui/material";
@@ -1083,7 +1083,7 @@ function RecomputedReview({ data, busy, onAction }) {
 
 // Paskutinį mėnesį išmokėta daugiau nei pagal Sodrą: avansas ar ligos dienos / kitos išmokos?
 // Klausimas eilute: numeris (✓ atsakius), klausimas, atsakymų mygtukai; foot - papildomas turinys (pvz. išskaitų forma)
-function QWrap({ n, done, title, sub, children, foot }) {
+function QWrap({ n, done, title, tip, sub, children, foot }) {
   return (
     <Box sx={{ display: "flex", gap: 1.25, alignItems: "flex-start", p: 1.25, mb: 1, borderRadius: 2, border: "1px solid",
       borderColor: done ? "#ABEFC6" : "#FECDCA", bgcolor: done ? "#F6FEF9" : "#FEF3F2", "&:last-of-type": { mb: 0 } }}>
@@ -1092,7 +1092,11 @@ function QWrap({ n, done, title, sub, children, foot }) {
       <Box sx={{ flex: 1, minWidth: 0 }}>
         <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
           <Box sx={{ flex: "1 1 240px", minWidth: 0 }}>
-            <Typography sx={{ fontSize: 13.5, fontWeight: 700, color: "#101828" }}>{title}</Typography>
+            <Typography sx={{ fontSize: 13.5, fontWeight: 700, color: "#101828" }}>{title}
+              {tip && <Tooltip arrow placement="top" title={<Box sx={{ fontSize: 12.5, lineHeight: 1.55, p: 0.25 }}>{tip}</Box>}>
+                <HelpOutlineIcon sx={{ fontSize: 16, color: "#98A2B3", cursor: "help", ml: 0.5, verticalAlign: "-3px" }} />
+              </Tooltip>}
+            </Typography>
             {sub && <Typography component="div" sx={{ fontSize: 12.5, color: "#475467", mt: 0.25, lineHeight: 1.5 }}>{sub}</Typography>}
           </Box>
           {children}
@@ -1184,7 +1188,7 @@ function GarnishChoice({ data, locked, busy, onAction, n }) {
   const tip = "Išskaitų Sodros ir VMI ataskaitose nėra, todėl jas reikia nurodyti. Jos bus išskaičiuojamos skaičiuojant DU DokSkene, "
     + "o antstoliui ar alimentų gavėjui bus sukurtas atskiras išmokėjimas.";
   return (
-    <QWrap n={n} done={answered} title="Ar kuriems nors darbuotojams daromos išskaitos (antstoliai, alimentai)?"
+    <QWrap n={n} done={answered} title="Ar kuriems nors darbuotojams daromos išskaitos (antstoliai, alimentai)?" tip={tip}
       sub={answered ? (g.answer === "no" ? "Išskaitų nėra" : saved.map((x) => nameOf(x.person_code)).join(", ")) : null}
       foot={editing && (
         <Box sx={{ mt: 1 }}>
@@ -1206,8 +1210,11 @@ function GarnishChoice({ data, locked, busy, onAction, n }) {
               <TextField size="small" label={x.kind === "voluntary" ? "Gavėjas" : "Antstolis"} value={x.recipient_name || ""} onChange={upd(i, "recipient_name")} />
               <TextField size="small" label="Gavėjo sąskaita (IBAN)" value={x.recipient_iban || ""} onChange={upd(i, "recipient_iban")} />
               {x.kind !== "voluntary" ? <TextField size="small" label="Bylos nr. (nebūtina)" value={x.case_no || ""} onChange={upd(i, "case_no")} /> : <Box />}
-              {x.kind === "ordinary" ? <TextField size="small" label="Liko skolos, € (nebūtina)" value={x.total_debt || ""} onChange={upd(i, "total_debt")}
-                helperText="Kai bus išskaityta – išskaita sustos" /> : <Box />}
+              {x.kind === "ordinary" ? <TextField size="small" label="Liko išieškoti, €" required value={x.total_debt || ""} onChange={upd(i, "total_debt")}
+                helperText={lag1 ? `Patvarkymo suma, atėmus jau išskaitytas (ir iš ${monGen(last)} algos). Išskaičius – sustos`
+                  : "Patvarkymo suma, atėmus jau išskaitytas. Išskaičius – išskaita sustos"} />
+                : x.kind === "voluntary" ? <TextField size="small" label="Liko skolos, € (nebūtina)" value={x.total_debt || ""} onChange={upd(i, "total_debt")}
+                  helperText="Išskaičius – išskaita sustos" /> : <Box />}
               {lag1 && <TextField size="small" label={`Išskaityta iš ${monGen(last)} algos, €`} value={x.last_amount || ""} onChange={upd(i, "last_amount")}
                 helperText={`Bus pervesta gavėjui, o darbuotojui – ${monGen(last)} alga be šios sumos`} sx={{ gridColumn: { md: "span 2" } }} />}
               <Box sx={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gridColumn: { md: lag1 ? "span 2" : "4" } }}>
@@ -1231,7 +1238,7 @@ function GarnishChoice({ data, locked, busy, onAction, n }) {
       {answered && !locked && <Button size="small" disabled={busy} sx={{ textTransform: "none", minWidth: 0 }}
         onClick={() => setRows(saved.length ? saved.map((x) => ({ ...x })) : [{ ...G_EMPTY }])}>Keisti</Button>}
       {!answered && !editing && !locked && <>
-        <QOpt label="Ne, išskaitų nėra" disabled={busy} onClick={() => onAction({ action: "set_garnish", answer: "no" })} tip={tip} />
+        <QOpt label="Ne, išskaitų nėra" disabled={busy} onClick={() => onAction({ action: "set_garnish", answer: "no" })} />
         <QOpt label="Taip – nurodyti" disabled={busy} onClick={() => setRows([{ ...G_EMPTY }])} />
       </>}
     </QWrap>
@@ -1301,12 +1308,104 @@ function UnpaidMonths({ months }) {
             <TableCell align="right" sx={{ color: Math.abs(Number(x.diff)) > 0.02 ? "#B54708" : "text.secondary" }}>
               {Number(x.diff) > 0 ? "+" : ""}{money(x.diff)}
               {x.sick && <Tooltip arrow title={<Typography sx={{ fontSize: 12.5 }}>Išmokėta šiek tiek daugiau, nei rodo Sodra. Tikėtina, tai darbdavio
-                apmokėtos 2 pirmosios ligos dienos – jos apmokestinamos GPM, bet Sodros pajamose nerodomos. Neišmokėtai sumai įtakos neturi.</Typography>}>
+                apmokėtos 2 pirmosios ligos dienos – jos apmokestinamos GPM, bet Sodros pajamose nerodomos. Neišmokėtai sumai įtakos neturi.
+                Kam ji priklauso (GPM312) – „Ką reikia padaryti“ → „Išmokos be Sodros“.</Typography>}>
                 <Box component="span" sx={{ cursor: "help", textDecoration: "underline dotted" }}> · liga?</Box></Tooltip>}</TableCell>
           </TableRow>
         ))}
       </TableBody>
     </Table>
+  );
+}
+
+// Išmokėta daugiau nei Sodroje (dažniausiai darbdavio apmokėtos ligos dienos): kam priklauso - GPM312 pajamoms
+function SickPayDialog({ open, data, locked, busy, onAction, onClose }) {
+  const items = data.summary?.sick_pay || [];
+  const manual = data.summary?.choices?.sick_pay || {};
+  const [vals, setVals] = useState({});
+  const [dirty, setDirty] = useState({});
+  useEffect(() => {
+    if (!open) return;
+    setVals(Object.fromEntries(items.map((it) => [it.ym, { ...((it.ym in manual ? manual[it.ym] : it.auto) || {}) }])));
+    setDirty({});
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!open) return null;
+  const people = (data.people || []).filter((p) => p.include || p.employed);
+  const nameOf = (c) => { const p = (data.people || []).find((x) => x.person_code === c); return p ? `${p.first_name} ${p.last_name}` : c; };
+  const num = (x) => Number(String(x ?? "").replace(",", ".")) || 0;
+  const setVal = (ym, code, v) => { setVals((o) => ({ ...o, [ym]: { ...(o[ym] || {}), [code]: v } })); setDirty((d) => ({ ...d, [ym]: true })); };
+  const save = async () => {
+    for (const it of items.filter((x) => dirty[x.ym])) {
+      const split = Object.fromEntries(Object.entries(vals[it.ym] || {}).filter(([, v]) => num(v) > 0).map(([c, v]) => [c, String(num(v))]));
+      if (!(await onAction({ action: "set_sick_pay", ym: it.ym, split }))) return;
+    }
+    onClose();
+  };
+  const chip = (it) => (it.ym in manual ? ["Nurodyta", "#ECFDF3", "#067647"] : it.how === "single" ? ["Pagal S15", "#ECFDF3", "#067647"]
+    : it.how === "split" ? ["Patikrinkite", "#FFFAEB", "#B54708"] : ["Nenurodyta", "#F2F4F7", "#475467"]);
+  return (
+    <Dialog open onClose={onClose} fullWidth maxWidth="md" disableScrollLock PaperProps={{ sx: { borderRadius: 3 } }}>
+      <DialogTitle sx={{ fontWeight: 700, pb: 0.5 }}>Išmokėta daugiau nei Sodroje – kam priklauso?</DialogTitle>
+      <DialogContent>
+        <Typography sx={{ fontSize: 13, color: "text.secondary", mb: 1.5, lineHeight: 1.6 }}>
+          Šiais mėnesiais pagal GPM313 išmokėta daugiau, nei rodo Sodros pajamos. Dažniausiai tai darbdavio apmokėtos
+          2 pirmosios ligos dienos – jos apmokestinamos GPM, bet Sodroje nematyti. Į <b>GPM312</b> šias sumas reikia įtraukti
+          konkrečiam darbuotojui – nurodykite kam ir kiek (rasite ankstesnės programos žiniaraštyje). VDU ir neišmokėtai sumai
+          įtakos neturi. Nežinote – palikite tuščią: GPM312 tiesiog bus mažesnė už GPM313 šia suma.
+        </Typography>
+        {items.map((it) => {
+          const v = vals[it.ym] || {};
+          const cand = Object.fromEntries((it.cand || []).map((c) => [c.code, c.days]));
+          const codes = [...new Set([...Object.keys(cand), ...Object.keys(v)])];
+          const sum = codes.reduce((a, c) => a + num(v[c]), 0);
+          const [lbl, bg, fg] = chip(it);
+          return (
+            <Box key={it.ym} sx={{ border: "1px solid #EAECF0", borderRadius: 2, p: 1.5, mb: 1.25 }}>
+              <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
+                <Typography sx={{ fontSize: 14, fontWeight: 700, flex: 1 }}>
+                  {it.ym} DU <Box component="span" sx={{ fontWeight: 400, color: "text.secondary" }}>(išmokėta {it.paid})</Box> · +{money(it.diff)}
+                </Typography>
+                <Chip size="small" label={lbl} sx={{ height: 22, fontSize: 11.5, fontWeight: 600, bgcolor: bg, color: fg }} />
+              </Box>
+              {it.how && !(it.ym in manual) && (
+                <Typography sx={{ fontSize: 12, color: "text.secondary", mt: 0.25 }}>
+                  {it.how === "single" ? "Pagal S15 tą mėnesį darbdavio apmokamas ligos dienas turėjo tik vienas darbuotojas."
+                    : "Pagal S15 padalinta pagal ligos dienas ir atlyginimą – patikrinkite."}</Typography>
+              )}
+              {codes.map((c) => (
+                <Box key={c} sx={{ display: "flex", alignItems: "center", gap: 1, mt: 0.75 }}>
+                  <Typography sx={{ fontSize: 13, flex: 1, minWidth: 0 }}>{nameOf(c)}
+                    {cand[c] ? <Box component="span" sx={{ color: "text.secondary", fontSize: 12 }}> · S15: {cand[c]} d. apmoka darbdavys</Box> : null}
+                  </Typography>
+                  <TextField size="small" disabled={locked} value={toComma(v[c] ?? "")} onChange={(e) => setVal(it.ym, c, e.target.value)}
+                    sx={{ width: 130 }} inputProps={{ style: { textAlign: "right" } }}
+                    InputProps={{ endAdornment: <InputAdornment position="end">€</InputAdornment> }} />
+                </Box>
+              ))}
+              <Box sx={{ display: "flex", alignItems: "center", gap: 1, mt: 1, flexWrap: "wrap" }}>
+                {!locked && (
+                  <TextField select size="small" value="" label="Pridėti darbuotoją" sx={{ width: 240 }}
+                    SelectProps={{ MenuProps: { disableScrollLock: true } }} onChange={(e) => setVal(it.ym, e.target.value, "")}>
+                    {people.filter((p) => !codes.includes(p.person_code)).map((p) => (
+                      <MenuItem key={p.person_code} value={p.person_code}>{p.first_name} {p.last_name}</MenuItem>))}
+                  </TextField>
+                )}
+                <Box sx={{ flex: 1 }} />
+                <Typography sx={{ fontSize: 12.5, color: Math.abs(sum - num(it.diff)) < 0.02 ? "#067647" : sum > num(it.diff) ? "error.main" : "text.secondary" }}>
+                  Priskirta {money(sum)} iš {money(it.diff)}{sum > 0 && sum < num(it.diff) - 0.02 ? " – likusi dalis liks nepriskirta" : ""}
+                  {sum > num(it.diff) + 0.02 ? " – daugiau nei skirtumas" : ""}
+                </Typography>
+              </Box>
+            </Box>
+          );
+        })}
+      </DialogContent>
+      <DialogActions sx={{ px: 3, pb: 2 }}>
+        <Button onClick={onClose} sx={{ textTransform: "none" }}>Atšaukti</Button>
+        {!locked && <Button variant="contained" disableElevation disabled={busy} onClick={save} sx={{ textTransform: "none", fontWeight: 600 }}>
+          Išsaugoti</Button>}
+      </DialogActions>
+    </Dialog>
   );
 }
 
@@ -1921,7 +2020,7 @@ const PersonRow = memo(function PersonRow({ p, locked, onPerson, onAction, onOpe
 });
 
 // „Ką reikia padaryti“ - visas perėjimo darbas vienoje vietoje: ką įvesti, ką patikrinti, kas nebūtina
-function Checklist({ data, locked, busy, onAction, onFilter, onUnpaid, onGone, active, goneWorking }) {
+function Checklist({ data, locked, busy, onAction, onFilter, onUnpaid, onGone, onSickPay, active, goneWorking }) {
   const c = unpaidCalc(data);
   const g = data.summary?.choices?.garnish || {};
   const chk = data.summary?.choices?.checked || {};
@@ -1937,6 +2036,9 @@ function Checklist({ data, locked, busy, onAction, onFilter, onUnpaid, onGone, a
   const vduN = n(vduCheck);
   const vacN = n((p) => data.summary?.vacation_auto?.[p.person_code] && !p.vacation_edited);
   const ibanN = n((p) => !p.iban);
+  const sp = data.summary?.sick_pay || [];
+  const spManual = data.summary?.choices?.sick_pay || {};
+  const spOpen = sp.filter((it) => !(it.ym in spManual) && it.how !== "single").length;
   const total = data.people.filter((p) => p.include).reduce((a, p) => a + Number(p.unpaid_amount || 0), 0);
   const req = [
     c.lag_ambiguous && { done: c.lag_choice != null, title: `Kada mokate ${monGen(last)} DU`, sub: "klausimas viršuje", go: scrollQ },
@@ -1959,6 +2061,9 @@ function Checklist({ data, locked, busy, onAction, onFilter, onUnpaid, onGone, a
       act: !chk.unpaid && !locked ? ["Patikrinau", () => mark("unpaid")] : null },
     vacN > 0 && { done: !!chk.vacation, title: `Atostogų likučiai – ${vacN} apskaičiuoti`, sub: "palyginkite su ankstesne programa",
       go: () => onFilter("all"), act: !chk.vacation && !locked ? ["Patikrinau", () => mark("vacation")] : null },
+    sp.length > 0 && { done: !spOpen || !!chk.sickpay, title: spOpen ? `Išmokos be Sodros – ${spOpen} mėn.` : "Išmokos be Sodros (liga)",
+      sub: "kam priklauso – dėl GPM312", go: onSickPay,
+      act: spOpen && !chk.sickpay && !locked ? ["Palikti", () => mark("sickpay")] : null },
     goneWorking.length > 0 && { done: !!chk.gone, title: `Nedirbantys – ${goneWorking.length} pagal Sodrą dar dirba`,
       sub: "jiems nebus DAS ir SDUP", go: onGone, act: !chk.gone && !locked ? ["Patikrinau", () => mark("gone")] : null },
   ].filter(Boolean);
@@ -2017,6 +2122,7 @@ const FILTERS = { need: "Reikia įvesti", check: "Patikrinti", ok: "Paruošta", 
 function PeopleStep({ data, locked, busy, onPerson, onAction, onExcel }) {
   const fileRef = useRef(null);
   const [unpaidOpen, setUnpaidOpen] = useState(false);
+  const [sickOpen, setSickOpen] = useState(false);
   const [adding, setAdding] = useState(false);
   const [kids, setKids] = useState(null);
   const [askGone, setAskGone] = useState(null);
@@ -2187,6 +2293,7 @@ function PeopleStep({ data, locked, busy, onPerson, onAction, onExcel }) {
         </Box>
       )}
       <UnpaidDialog open={unpaidOpen} data={data} locked={locked} busy={busy} onClose={() => setUnpaidOpen(false)} onAction={onAction} />
+      <SickPayDialog open={sickOpen} data={data} locked={locked} busy={busy} onClose={() => setSickOpen(false)} onAction={onAction} />
 
       {gone.length > 0 && (
         <Paper id="perejimas-nedirba" sx={{ ...surfaceSx, mt: 1.5 }}>
@@ -2220,7 +2327,7 @@ function PeopleStep({ data, locked, busy, onPerson, onAction, onExcel }) {
       {(active.length > 0 || gone.length > 0) && (
         <Box sx={{ flex: "1 1 280px", maxWidth: { xs: "100%", lg: 340 }, minWidth: 0 }}>
           <Checklist data={data} locked={locked} busy={busy} onAction={onAction} active={active} goneWorking={goneWorking}
-            onFilter={pickFilter} onUnpaid={() => setUnpaidOpen(true)}
+            onFilter={pickFilter} onUnpaid={() => setUnpaidOpen(true)} onSickPay={() => setSickOpen(true)}
             onGone={() => { setShowGone(true); setTimeout(() => document.getElementById("perejimas-nedirba")?.scrollIntoView({ behavior: "smooth", block: "center" }), 50); }} />
         </Box>
       )}

@@ -486,7 +486,7 @@ def build(parsed_list, force_lag=None, manual=None, known=None):
         # atostoginiai išmokami prieš atostogas: dalis kito mėnesio DU išmokėta jau šį mėnesį (+X),
         # o kitą mėnesį jos trūksta (-X) - tai ne klaida, sumos sutampa
         for row in rows:                                # likučiui perėjimo dienai - neapdoroti skirtumai
-            r.month_diffs.append({"ym": row["ym"], "g5": row["g"]["G5"], "inc": row["inc"], "diff": row["diff"],
+            r.month_diffs.append({"ym": row["ym"], "src": row["src"], "g5": row["g"]["G5"], "inc": row["inc"], "diff": row["diff"],
                                   "known": row["src"] in r.income_months, "sick": False,
                                   "per": paid_by(row["ym"], r.lag), "per_items": paid_by(row["ym"], r.lag, True)})
         for a, b in zip(rows, rows[1:]):
