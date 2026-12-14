@@ -168,6 +168,9 @@ def checks(m, summary=None, people=None):
             odd.append(f"{_name(p)} (alga {base} €, pajamos ~{last3[-1] if stable else med} €)")
     if odd:
         add("warn", "salary_odd", f"Mėnesinė alga labai skiriasi nuo Sodros pajamų: {_names(odd)}")
+    ow = s.get("owners") or {}
+    if ow:
+        add("info", "owners", f"Ne darbuotojai ({', '.join(sorted({v.get('role', '') for v in ow.values()}))}): {len(ow)}")
     sc = s.get("salary_check") or {}
     if sc:
         add("info", "salary_check", f"Alga pasiūlyta pagal Sodrą (reikia patikrinti): {len(sc)}")

@@ -4,6 +4,7 @@ darbuotojai, mėnesio pajamos (S50 arba SAM + 2-SD), datos (S31 / S29 / 1-SD / 2
 išmokėjimo poslinkis ir GPM pagal GPM313.
 """
 import calendar
+import html
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -70,6 +71,8 @@ class Reconstruction:
     s29_date: object = None                          # naujausio S29 data
     s29_codes: set = field(default_factory=set)      # kas dirba pagal naujausią S29
     insurer_code: str = ""                           # Sodros draudėjo kodas (SDUP insurerCode)
+    insurer_name: str = ""                           # draudėjo pavadinimas (Sodros ataskaitų antraštė)
+    applicant: str = ""                              # kas atsisiuntė Sodros ataskaitas (Pareiskejas)
     s15: list = field(default_factory=list)          # nedarbingumo pažymėjimai (S15)
     sick_suspect: list = field(default_factory=list) # (y, m) pajamų mėnesiai, kai GPM313 rodo darbdavio apmokėtą ligą
     final_same_month: bool = True                    # atleistiems galutinis atsiskaitymas - atleidimo mėnesį (ne kitą)
@@ -210,6 +213,10 @@ def build(parsed_list, force_lag=None, manual=None, known=None):
             s50_tail.append((p.period[1], max(data) if data else None))
         if (p.header or {}).get("DraudejoKodas"):
             r.insurer_code = re.sub(r"\D", "", p.header["DraudejoKodas"])
+        if (p.header or {}).get("DraudejoPavadinimas"):
+            r.insurer_name = html.unescape(p.header["DraudejoPavadinimas"]).strip()
+        if (p.header or {}).get("Pareiskejas"):
+            r.applicant = html.unescape(p.header["Pareiskejas"]).strip()
         if p.form == "S29" and p.period[1] and (r.s29_date is None or p.period[1] >= r.s29_date):
             r.s29_date = p.period[1]
             r.s29_codes = {row["person"].code for row in p.rows}

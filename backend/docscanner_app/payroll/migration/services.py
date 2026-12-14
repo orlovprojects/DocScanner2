@@ -575,6 +575,27 @@ def _employer_sick_days(r):
     return out
 
 
+_OWNER_FORMS = (                                   # įmonės teisinė forma -> kas joje dirba be darbo sutarties
+    ("IĮ savininkas", re.compile(r"^\W*(IĮ|I\.\s*Į\.)(\W|$)|\W(IĮ|I\.\s*Į\.)\W*$|individuali įmonė", re.I)),
+    ("MB narys", re.compile(r"^\W*MB(\W|$)|\WMB\W*$|mažoji bendrija", re.I)),
+    ("ŪB narys", re.compile(r"^\W*(TŪB|KŪB|ŪB)(\W|$)|\W(TŪB|KŪB|ŪB)\W*$|ūkinė bendrija", re.I)),
+)
+
+
+def _owner_role(r, m):
+    """'IĮ savininkas' / 'MB narys' / 'ŪB narys' arba None - pagal įmonės pavadinimą."""
+    names = [getattr(r, "insurer_name", "") or "", getattr(m.company, "name", "") or ""]
+    for role, rx in _OWNER_FORMS:
+        if any(rx.search(n) for n in names):
+            return role
+    return None
+
+
+def _same_person(name, applicant):
+    norm = lambda x: sorted(re.sub(r"[^\w ]", " ", (x or "").upper()).split())
+    return bool(applicant) and norm(name) == norm(applicant)
+
+
 DU_312_CODES = ("01", "03")                           # GPM312 kodai, patenkantys į GPM313 5 laukelį (DU, darbdavio ligos)
 
 
@@ -1553,6 +1574,8 @@ def analyze(m):
     dok = _dok_months(m.company) if resume else set()
     salary_check = {}                                   # {asmens kodas: {reason, suggested}} - pasiūlyta alga gali būti netiksli
     not_employees = []                                  # S31 be pabaigos, bet nėra S29 ir pajamų (pvz. MB nariai)
+    owners = {}                                         # {asmens kodas: {role, applicant}} - IĮ savininkas / MB, ŪB narys
+    owner_role = _owner_role(r, m)
     summed_hint = {}                                    # {asmens kodas: priežastis} - galbūt suminė apskaita (tik užuomina)
     summed_auto = {}                                    # {asmens kodas: priežastis} - suminė parinkta automatiškai
     vacation_auto = {}                                  # {asmens kodas: paaiškinimas} - atostogų likutis apskaičiuotas
@@ -1593,7 +1616,11 @@ def analyze(m):
         if (m.mode != "sdup" and r.s29_codes and code not in r.s29_codes and not e.end
                 and not any(v > 0 for v in e.income.values()) and (not e.start or e.start <= r.s29_date)):
             auto["employed"] = auto["include"] = False
-            not_employees.append(f"{e.first_name} {e.last_name}")
+            if owner_role:
+                owners[code] = {"role": owner_role,
+                                "applicant": _same_person(f"{e.first_name} {e.last_name}", getattr(r, "applicant", ""))}
+            else:
+                not_employees.append(f"{e.first_name} {e.last_name}")
         if (m.mode != "sdup" and e.end and e.end >= s and r.s29_codes and code not in r.s29_codes
                 and r.s29_date and e.end <= r.s29_date):
             auto["employed"] = False                    # išėjo po DU pradžios, 2-SD pateikė sena programa
@@ -1734,7 +1761,7 @@ def analyze(m):
             file_periods[fid] = [fp.period[0].isoformat() if fp.period[0] else None, fp.period[1].isoformat()]
     people_all = list(m.people.all())
     s29_missing = [p.id for p in people_all if r.s29_codes and p.person_code not in r.s29_codes
-                   and p.include and p.employed and p.source != "manual"]
+                   and p.source != "manual"]
     sdup_diff = {
         "new": [f"{p.first_name} {p.last_name}" for p in people_all if p.employed and p.include and not p.employee_id],
         "gone": [f"{p.first_name} {p.last_name}" for p in people_all if not p.employed and p.employee_id
@@ -1804,6 +1831,7 @@ def analyze(m):
                        and date.today() >= date(*_month_add(s.year, s.month, 1), 1) else [])
                     + ([f"{', '.join(not_employees)}: yra S31, bet nėra S29 ir Sodros pajamų – greičiausiai MB nariai "
                         f"ar nebedirbantys. Į DU neįtraukti (jei dirba – pažymėkite „Dirba“)"] if not_employees else []),
+        "owners": owners,
         "gpm312_prev_years": sorted(y for y in r.gpm312 if y < s.year or s.month == 1),
         "gpm312_check": _safe(lambda: dict(_gpm312_check(r, m) or {}, use=bool(_gpm312_cover(r, m)[1])), {}) or None,
         "other_codes": sorted({row["income_code"] for yr, rows in r.gpm312.items() if yr < s.year for row in rows

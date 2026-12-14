@@ -2277,7 +2277,8 @@ function PeopleStep({ data, locked, busy, onPerson, onAction, onExcel }) {
     && (!qq || `${p.first_name} ${p.last_name} ${p.person_code} ${p.lpk_name || ""}`.toLowerCase().includes(qq)));
   const pageRows = shown.slice(page * perPage, page * perPage + perPage);   // didelėms įmonėms - ne visi iš karto (greičiau)
   const gone = data.people.filter((p) => !p.include || !p.employed);
-  const goneWorking = gone.filter((p) => workingSigns(p, data));
+  const owners = data.summary?.owners || {};
+  const goneWorking = gone.filter((p) => !owners[p.person_code] && workingSigns(p, data));
   const openP = data.people.find((p) => p.id === openId) || null;
   const vduP = vduAt ? data.people.find((p) => p.id === vduAt.id) : null;
   const calcPeople = unpaidCalc(data).people || {};
@@ -2428,7 +2429,7 @@ function PeopleStep({ data, locked, busy, onPerson, onAction, onExcel }) {
         <Paper id="perejimas-nedirba" sx={{ ...surfaceSx, mt: 1.5 }}>
           <Box onClick={() => setShowGone((v) => !v)} sx={{ px: 2, py: 1.25, display: "flex", alignItems: "center", gap: 1, cursor: "pointer" }}>
             {showGone ? <ExpandLessIcon fontSize="small" /> : <ExpandMoreIcon fontSize="small" />}
-            <Typography sx={{ fontSize: 13.5 }}><b>Nebedirba ({gone.length})</b> – perkeliami tik metinei GPM312, nieko pildyti nereikia
+            <Typography sx={{ fontSize: 13.5 }}><b>{gone.some((p) => owners[p.person_code]) ? "Nebedirba / ne pagal darbo sutartį" : "Nebedirba"} ({gone.length})</b> – perkeliami tik metinei GPM312, nieko pildyti nereikia
               {goneWorking.length > 0 && <Box component="span" sx={{ display: "block", fontSize: 12.5, color: "warning.dark", mt: 0.25 }}>
                 ⚠ {goneWorking.length} iš jų pagal ataskaitas dar dirba – patikrinkite</Box>}</Typography>
             {!showGone && <Typography noWrap sx={{ fontSize: 12.5, color: "text.secondary", ml: "auto", minWidth: 0 }}>
@@ -2441,7 +2442,9 @@ function PeopleStep({ data, locked, busy, onPerson, onAction, onExcel }) {
                   <Box component="span" sx={{ color: "text.secondary", ml: 1, fontSize: 12 }}>
                     {p.start_date ? `${p.start_date} – ` : ""}{p.end_date || "?"}</Box>
                   {p.end_date && p.end_date >= data.du_start && <Box component="span" sx={{ display: "block", fontSize: 11.5, color: "text.secondary", mt: 0.25 }}>
-                    Išėjo po DU pradžios – galutinis atsiskaitymas ankstesnėje programoje: įtrauksime į {p.end_date.slice(0, 7)} GPM313 ir GPM312</Box>}</Typography>
+                    Išėjo po DU pradžios – galutinis atsiskaitymas ankstesnėje programoje: įtrauksime į {p.end_date.slice(0, 7)} GPM313 ir GPM312</Box>}
+                  {owners[p.person_code] && <Box component="span" sx={{ display: "block", fontSize: 11.5, color: "text.secondary", mt: 0.25 }}>
+                    {owners[p.person_code].role} – dirba ne pagal darbo sutartį: DU, DAS, pareigybių grupių ir SDUP nereikia</Box>}</Typography>
                 {goneWorking.includes(p) && <Typography sx={{ fontSize: 11.5, color: "warning.dark", maxWidth: 260 }}>
                   Pagal ataskaitas dar dirba – nebus DAS, pareigybių grupėse ir SDUP</Typography>}
                 {!locked && <Button size="small" variant={goneWorking.includes(p) ? "outlined" : "text"}
