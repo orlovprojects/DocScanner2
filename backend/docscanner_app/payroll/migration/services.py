@@ -554,6 +554,7 @@ def _reconstruct(m):
 
 
 SICK_WARN = "GPM313 išmokėta daugiau nei Sodros pajamose"
+TOL_SICK = Decimal("0.02")
 EMPLOYER_SICK_REASONS = {"1", "2", "3", "7"}          # liga / trauma - pirmas 2 dienas moka darbdavys (sick_import)
 
 
@@ -574,6 +575,95 @@ def _employer_sick_days(r):
     return out
 
 
+DU_312_CODES = ("01", "03")                           # GPM312 kodai, patenkantys į GPM313 5 laukelį (DU, darbdavio ligos)
+
+
+def _gpm312_check(r, m):
+    """
+    GPM312 už einamuosius metus iš ankstesnės programos (suformuota iki perėjimo, nepateikta) - tikslios pajamos ir GPM
+    pagal darbuotojus. Sutikrinama su GPM313: GPM312 DU eilučių (01, 03) suma turi sutapti su GPM313 5 ir 6+7 laukelių
+    suma nuo sausio iki kurio nors mėnesio - taip nustatome, už kurį laikotarpį ji suformuota.
+    -> None (neįkelta) | {status: ok | mismatch | unverified, until, amount, gpm, g313_amount, g313_gpm, months, people, other}
+    """
+    s = m.du_start
+    rows = r.gpm312.get(s.year) if s.month > 1 else None
+    if not rows:
+        return None
+    du = [x for x in rows if str(x.get("klass") or "A").upper() == "A" and x["income_code"] in DU_312_CODES]
+    amount, gpm = sum((x["amount"] for x in du), ZERO), sum((x["gpm"] for x in du), ZERO)
+    cum, ca, cg = [], ZERO, ZERO
+    for k in sorted(k for k in r.gpm313 if k[0] == s.year and k <= (s.year, s.month)):
+        g = r.gpm313[k]
+        ca, cg = ca + g["G5"], cg + g["G6"] + g["G7"]
+        cum.append((k, ca, cg))
+
+    def close(a, b):
+        return abs(a - b) <= max(Decimal("1"), abs(b) * Decimal("0.0005"))
+
+    hit = next((c for c in cum if close(c[1], amount) and close(c[2], gpm)), None)
+    if not cum:
+        status, best = "unverified", (_month_add(s.year, s.month, -1), None, None)
+    elif hit:
+        status, best = "ok", hit
+    else:
+        status, best = "mismatch", min(cum, key=lambda c: abs(c[1] - amount))
+    until = tuple(best[0])
+    # pagal darbuotojus: GPM312 DU (01) ir Sodros pajamos, išmokėtos iki tos pačios datos - skirtumai informacijai
+    paid = _paid_month_fn(r)
+    sodra = defaultdict(lambda: ZERO)
+    for code, e in r.employees.items():
+        for (y, mo), v in e.income.items():
+            k = paid(e, y, mo)
+            if k[0] == s.year and k <= until:
+                sodra[code] += v
+    per, names = defaultdict(lambda: [ZERO, ZERO]), {}
+    for x in du:
+        per[x["code"]][0 if x["income_code"] == "01" else 1] += x["amount"]
+        names[x["code"]] = x.get("name") or ""
+    people = []
+    for code in set(per) | {c for c, v in sodra.items() if v}:
+        e = r.employees.get(code)
+        d = per[code][0] - sodra[code] if code in per else -sodra[code]
+        if abs(d) > 1:
+            people.append({"code": code, "name": (f"{e.first_name} {e.last_name}" if e else names.get(code, code)),
+                           "gpm312": str(per[code][0]) if code in per else None, "sodra": str(sodra[code]), "diff": str(d),
+                           "sick": str(per[code][1])})
+    people.sort(key=lambda x: -abs(Decimal(x["diff"])))
+    return {"status": status, "until": f"{until[0]}-{until[1]:02d}", "amount": str(amount), "gpm": str(gpm),
+            "persons": len({x["code"] for x in du}), "sick": str(sum((x["amount"] for x in du if x["income_code"] == "03"), ZERO)),
+            "g313_amount": str(best[1]) if best[1] is not None else None, "g313_gpm": str(best[2]) if best[2] is not None else None,
+            "months": [{"ym": f"{k[0]}-{k[1]:02d}", "amount": str(a), "gpm": str(g)} for k, a, g in cum],
+            "people": people[:15],
+            "other": [{"name": x.get("name") or x["code"], "income_code": x["income_code"], "amount": str(x["amount"])}
+                      for x in rows if x not in du][:20]}
+
+
+def _gpm312_cover(r, m):
+    """-> (patikra, iki kurio išmokėjimo mėnesio (y, mėn.) imama GPM312 | None - nenaudojama)."""
+    if m is None or not getattr(m, "du_start", None):
+        return None, None
+    try:
+        check = _gpm312_check(r, m)
+    except Exception:                                   # noqa: BLE001
+        logger.exception("GPM312 patikra")
+        return None, None
+    if not check:
+        return None, None
+    choice = (((m.summary or {}).get("choices") or {}).get("gpm312_use"))
+    use = choice is True if check["status"] == "mismatch" else choice is not False
+    return check, ((int(check["until"][:4]), int(check["until"][5:7])) if use else None)
+
+
+def set_gpm312_use(m, use):
+    """GPM312 iš ankstesnės programos: naudoti (True) ar skaičiuoti iš GPM313 (False)."""
+    _editable(m)
+    s = dict(m.summary or {})
+    s["choices"] = dict(s.get("choices") or {}, gpm312_use=bool(use))
+    m.summary = s
+    m.save(update_fields=["summary", "updated_at"])
+    return analyze_async(m)
+
+
 def _sick_pay_items(r, m):
     """
     GPM313 > Sodra (darbdavio apmokėtos ligos dienos - Sodroje jų nėra): kam priklauso skirtumas (GPM312 pajamoms).
@@ -584,10 +674,12 @@ def _sick_pay_items(r, m):
     if not r.sick_suspect:
         return []
     days = _employer_sick_days(r)
+    incs = sorted(md["inc"] for md in r.month_diffs if md.get("inc") and md["inc"] > 0)
+    typical = incs[len(incs) // 2] if incs else ZERO
     out = []
     for md in r.month_diffs:
         src = md.get("src")
-        if not md.get("sick") or not src or md["diff"] <= 0:
+        if not md.get("sick") or not src or md.get("sick_diff", md["diff"]) <= TOL_SICK:
             continue
         a = date(src[0], src[1], 1)
         b = date(*_month_add(src[0], src[1], 1), 1) - timedelta(days=1)
@@ -595,7 +687,7 @@ def _sick_pay_items(r, m):
         for code, d in days:
             if a <= d <= b and code in r.employees:
                 per[code] += 1
-        diff, auto, how = md["diff"], None, None
+        diff, auto, how = md.get("sick_diff", md["diff"]), None, None
         if per:
             wd = _workdays(a, b) or 21
             w = {}
@@ -611,10 +703,33 @@ def _sick_pay_items(r, m):
                     v = left if i == len(w) - 1 else _q(diff * x / tot)
                     auto[code], left = v, left - v
                 how = "single" if len(per) == 1 else "split"
-        out.append({"ym": f"{src[0]}-{src[1]:02d}", "paid": f"{md['ym'][0]}-{md['ym'][1]:02d}", "diff": str(diff),
+        # ligos dienos: Sodroje tą mėnesį yra pajamų ir skirtumas ne didesnis nei ~2 dienos visiems (20 % mėn. DU)
+        likely = "sick" if md.get("inc") and md["inc"] > 0 and diff <= typical * Decimal("0.2") else "other"
+        out.append({"ym": f"{src[0]}-{src[1]:02d}", "paid": f"{md['ym'][0]}-{md['ym'][1]:02d}", "diff": str(diff), "likely": likely,
                     "auto": {c: str(v) for c, v in auto.items()} if auto else None, "how": how,
                     "cand": [{"code": c, "days": n} for c, n in sorted(per.items())]})
+    cov = _gpm312_cover(r, m)[1]                        # GPM312 iš ankstesnės programos - šie mėnesiai jau paskirstyti
+    if cov:
+        out = [x for x in out if (int(x["paid"][:4]), int(x["paid"][5:7])) > cov]
     return out
+
+
+# kas tai per išmoka (vartotojas pasirenka): priskiriama darbuotojams (GPM312) tik tai, ko Sodros pajamose nėra
+EXTRA_KINDS = {
+    "sick": "Darbdavio apmokėtos ligos dienos",
+    "prev_year": "Praėjusių metų DU (skola), išmokėta šiais metais",
+    "other": "Kita išmoka (premija, kompensacija ir pan.), Sodroje nematoma",
+    "late": "Šių metų DU, išmokėtas vėliau",           # jau įskaičiuota - nepriskiriama
+    "advance": "Avansas už kitą mėnesį",               # kito mėnesio DU dalis - nepriskiriama
+}
+EXTRA_ASSIGN = {"sick", "prev_year", "other"}
+
+
+def _extra_choice(v):
+    """Senas formatas {kodas: suma} -> {kind, split}."""
+    if isinstance(v, dict) and ("split" in v or "kind" in v):
+        return v.get("kind") or "", v.get("split") or {}
+    return "sick", v or {}
 
 
 def sick_pay_split(m, items=None):
@@ -623,18 +738,28 @@ def sick_pay_split(m, items=None):
     manual = (((m.summary or {}).get("choices") or {}).get("sick_pay") or {})
     out = {}
     for it in items:
-        src = manual.get(it["ym"]) if it["ym"] in manual else it.get("auto")
+        if it["ym"] in manual:
+            kind, src = _extra_choice(manual[it["ym"]])
+            if kind not in EXTRA_ASSIGN:
+                continue
+        else:
+            src = it.get("auto")
         split = {c: Decimal(str(v)) for c, v in (src or {}).items() if Decimal(str(v)) > 0}
         if split:
             out[it["ym"]] = split
     return out
 
 
-def set_sick_pay(m, ym, split):
-    """Vartotojas nurodė, kam priklauso darbdavio ligos išmoka (GPM313 > Sodra) - {kodas: suma}."""
+def set_sick_pay(m, ym, split, kind="sick"):
+    """Vartotojas nurodė, kas tai per išmoka (GPM313 > Sodra) ir kam ji priklauso - {kodas: suma}."""
     items = {it["ym"]: it for it in (m.summary or {}).get("sick_pay") or []}
     if ym not in items:
         raise ValueError("Neteisingas mėnuo")
+    kind = kind or ""
+    if kind and kind not in EXTRA_KINDS:
+        raise ValueError("Neteisinga išmokos rūšis")
+    if kind not in EXTRA_ASSIGN:
+        split = {}
     codes = {p.person_code for p in m.people.all()}
     clean, total = {}, ZERO
     for code, v in (split or {}).items():
@@ -648,7 +773,7 @@ def set_sick_pay(m, ym, split):
         raise ValueError(f"Suma viršija skirtumą ({items[ym]['diff']} €)")
     s = dict(m.summary or {})
     ch = dict(s.get("choices") or {})
-    ch["sick_pay"] = dict(ch.get("sick_pay") or {}, **{ym: clean})
+    ch["sick_pay"] = dict(ch.get("sick_pay") or {}, **{ym: {"kind": kind, "split": clean}})
     s["choices"] = ch
     m.summary = s
     m.save(update_fields=["summary", "updated_at"])
@@ -752,7 +877,7 @@ def _gpm_std(inc, P):
     return _q((inc - npd) * Decimal("0.20"))
 
 
-NPD_MAX_PEOPLE = 14                                   # 2^14 derinių - daugiau neieškome
+NPD_MAX_PEOPLE = 40                                   # iš jų su NPD > 0 - ne daugiau 14 (2^14 derinių)
 
 
 def _npd_detect(r):
@@ -791,21 +916,26 @@ def _npd_detect(r):
             none.append(_q(inc * Decimal("0.20")))
         base = sum(std, ZERO)
         diffs = [n - st for n, st in zip(none, std)]
+        # NPD = 0 (didelės pajamos) - GPM vienodas su NPD ir be jo: tokie nekeičia sumos, todėl ir nedaro derinių dviprasmiškų
+        var = [i for i in range(len(codes)) if diffs[i] > Decimal("0.005")]
+        if len(var) > 14:
+            continue
         hits = []
-        for mask in range(1 << len(codes)):
-            tot = base + sum((diffs[i] for i in range(len(codes)) if mask >> i & 1), ZERO)
+        for mask in range(1 << len(var)):
+            tot = base + sum((diffs[var[j]] for j in range(len(var)) if mask >> j & 1), ZERO)
             if abs(tot - target) <= Decimal("0.02"):
                 hits.append(mask)
                 if len(hits) > 1:
                     break
         if len(hits) != 1:
             continue
-        mask = hits[0]
+        on = {var[j] for j in range(len(var)) if hits[0] >> j & 1}
         ym = f"{k[0]}-{k[1]:02d}"
         exact[k] = {}
         for i, c in enumerate(codes):
-            off = bool(mask >> i & 1)
-            status[c][ym] = off
+            off = i in on
+            if i in var:                              # NPD = 0 - taikytas ar ne, nežinoma (GPM tas pats)
+                status[c][ym] = off
             exact[k][c] = none[i] if off else std[i]
     return dict(status), exact
 
@@ -1032,7 +1162,9 @@ def _unpaid_calc(r, m, s, npd_status):
     d_start = next((d for d in all_diffs if d["ym"] == (s.year, s.month) and d["known"] and r.lag == 1), None)
     out["months"] = [{"ym": f"{d['ym'][0]}-{d['ym'][1]:02d}", "g5": str(d["g5"]), "inc": str(d["inc"]),
                       "src": "%d-%02d" % _month_add(d["ym"][0], d["ym"][1], -r.lag),   # už kurio mėn. DU išmokėta
-                      "diff": str(d["diff"]), "sick": d["sick"]} for d in diffs + ([d_start] if d_start else [])]
+                      "diff": str(d["diff"]), "sick": d["sick"] and d.get("sick_diff", d["diff"]) > TOL_SICK,
+                      "sick_diff": str(d.get("sick_diff", d["diff"])), "late": str(d.get("late_paid") or ZERO)}
+                     for d in diffs + ([d_start] if d_start else [])]
     # tik einamųjų metų priskaitymai: sausio išmokos už praėjusių metų gruodį (dalis išmokėta dar gruodį) - nevertinamos
     same = getattr(r, "paid_same_month", None) or set()
     cur = [d for d in diffs if d["known"] and (_month_add(d["ym"][0], d["ym"][1], -r.lag)[0] >= s.year
@@ -1253,36 +1385,92 @@ def _late_months(r, calc):
     return out
 
 
-def _gpm_ytd_calc(r, s, npd_status, late=frozenset()):
-    """GPM nuo sausio iki perėjimo pagal darbuotojus - kaip patvirtinant (rodoma lauke kaip apskaičiuota reikšmė)."""
-    paid = _paid_month_fn(r)
+def _gpm_alloc(r, paid, npd_none, late=frozenset(), extra=None):
+    """
+    GPM313 (G6+G7) -> darbuotojų mėnesiai {(kodas, y, mėn.): GPM}. Tikslus derinys (_npd_detect) - tikslus; NPD netaikytas -
+    20 %; kitiems - likutis pagal GPM su NPD (mažesnėms pajamoms NPD didesnis, todėl GPM mažesnis, ne proporcingai pajamoms).
+    extra {išmokėjimo mėn.: (suma, GPM)} - išmokos be Sodros (ligos dienos ir pan.). Tik mėnesiai su GPM313.
+    """
     try:
         _, exact = _npd_detect(r)
     except Exception:                                   # noqa: BLE001
         exact = {}
-    by_paid = {ym: g["G6"] + g["G7"] for ym, g in r.gpm313.items()}
-    total_paid = defaultdict(lambda: ZERO)
-    for c, e in r.employees.items():
-        for (y, mo), v in e.income.items():
-            if (c, y, mo) not in late:
-                total_paid[paid(e, y, mo)] += v
-    out = {}
+    by_paid = {k: g["G6"] + g["G7"] for k, g in r.gpm313.items()}
+    out, fixed, pool_w, inc_tot = {}, defaultdict(lambda: ZERO), defaultdict(dict), defaultdict(lambda: ZERO)
     for code, e in r.employees.items():
-        none = e.npd_none or _npd_verdict(npd_status.get(code) or {})[0] == "none"
-        tot = ZERO
+        none = npd_none(code)
         for (y, mo), inc in e.income.items():
-            if y != s.year or (y, mo) >= (s.year, s.month) or inc <= 0 or (code, y, mo) in late:
-                continue                                # neišmokėta - GPM dar neišskaičiuotas
+            if inc <= 0 or (code, y, mo) in late:
+                continue
             k = paid(e, y, mo)
+            if k not in by_paid:
+                continue
+            inc_tot[k] += inc
             if code in exact.get(k, {}):
-                tot += exact[k][code]
+                out[(code, y, mo)] = exact[k][code]
+                fixed[k] += exact[k][code]
             elif none:
-                tot += _q(inc * Decimal("0.20"))
-            elif total_paid[k]:
-                tot += _q(by_paid.get(k, ZERO) * inc / total_paid[k])
-        if tot:
-            out[code] = str(_q(tot))
+                out[(code, y, mo)] = _q(inc * Decimal("0.20"))
+                fixed[k] += out[(code, y, mo)]
+            else:
+                P = _params(date(y, mo, 1))
+                pool_w[k][(code, y, mo)] = (_gpm_std(inc, P) if P is not None else inc * Decimal("0.20"), inc)
+    for k, (amt, gpm) in (extra or {}).items():
+        if k in by_paid:
+            fixed[k] += gpm
+            inc_tot[k] += amt
+    for k, ws in pool_w.items():
+        pool, tw = by_paid[k] - fixed[k], sum((w for w, _ in ws.values()), ZERO)
+        for key, (w, inc) in ws.items():
+            if tw > 0 and pool >= 0:
+                out[key] = _q(pool * w / tw)
+            else:                                       # nesueina (pvz. NPD netaikytas, bet nežinoma kam) - pagal pajamas
+                out[key] = _q(by_paid[k] * inc / inc_tot[k]) if inc_tot[k] else ZERO
     return out
+
+
+def _extra_rate(m, ym):
+    """GPM tarifas išmokai be Sodros: ligos išmokoms - 15 %, kitoms - 20 %."""
+    manual = (((m.summary or {}).get("choices") or {}).get("sick_pay") or {})
+    kind = _extra_choice(manual[ym])[0] if ym in manual else "sick"
+    return Decimal("0.15") if kind == "sick" else Decimal("0.20")
+
+
+def _sick_extra(r, m, items=None):
+    """Priskirtos išmokos be Sodros -> ({išmokėjimo mėn.: [suma, GPM]}, {(kodas, išmokėjimo mėn.): GPM})."""
+    items = items if items is not None else _sick_pay_items(r, m)
+    paid = {it["ym"]: (int(it["paid"][:4]), int(it["paid"][5:7])) for it in items}
+    by_k, by_person = {}, defaultdict(lambda: ZERO)
+    for ym, split in sick_pay_split(m, items).items():
+        rate = _extra_rate(m, ym)
+        for code, amt in split.items():
+            g = _q(amt * rate)
+            a = by_k.setdefault(paid[ym], [ZERO, ZERO])
+            a[0] += amt
+            a[1] += g
+            by_person[(code, paid[ym])] += g
+    return {k: tuple(v) for k, v in by_k.items()}, by_person
+
+
+def _gpm_ytd_calc(r, s, npd_status, late=frozenset(), m=None):
+    """GPM nuo sausio iki perėjimo pagal darbuotojus - kaip patvirtinant (rodoma lauke kaip apskaičiuota reikšmė)."""
+    none = {c for c, e in r.employees.items() if e.npd_none or _npd_verdict(npd_status.get(c) or {})[0] == "none"}
+    by_k, by_person = _sick_extra(r, m) if m is not None else ({}, {})
+    alloc = _gpm_alloc(r, _paid_month_fn(r), lambda c: c in none, late, by_k)
+    out = defaultdict(lambda: ZERO)
+    for (code, y, mo), g in alloc.items():
+        if y == s.year and (y, mo) < (s.year, s.month):    # kaip _apply_gpm_ytd - šių metų DU mėnesiai
+            out[code] += g
+    for (code, k), g in by_person.items():
+        if k[0] == s.year:
+            out[code] += g
+    if m is not None and _gpm312_cover(r, m)[1]:       # GPM312 iš ankstesnės programos - tikslus GPM
+        draft = defaultdict(lambda: ZERO)
+        for x in r.gpm312.get(s.year) or []:
+            if x["income_code"] in DU_312_CODES:
+                draft[x["code"]] += x["gpm"]
+        out.update(draft)
+    return {c: str(_q(v)) for c, v in out.items() if v}
 
 
 # Profesijos (LPK 4 ženklai), kuriose dažnai taikoma suminė darbo laiko apskaita (pamainos, budėjimai)
@@ -1573,7 +1761,7 @@ def analyze(m):
         "s29_missing": s29_missing,
         "du_start": s.isoformat(), "gap_mode": m.gap_mode, "lag": r.lag,
         "lag_guessed": bool(getattr(r, "lag_guessed", False)), "unpaid_calc": unpaid_calc,
-        "gpm_ytd_calc": _safe(lambda: _gpm_ytd_calc(r, s, npd_status, _late_months(r, unpaid_calc)), {}),
+        "gpm_ytd_calc": _safe(lambda: _gpm_ytd_calc(r, s, npd_status, _late_months(r, unpaid_calc), m), {}),
         "analyze_v": ANALYZE_VERSION,
         "choices": _fresh_summary(m).get("choices") or {},     # vartotojo pasirinkimai - išlieka (ir pakeisti analizės metu)
         "resume": ({"prev_start": (m.history or [{}])[-1].get("du_start"),
@@ -1616,8 +1804,9 @@ def analyze(m):
                        and date.today() >= date(*_month_add(s.year, s.month, 1), 1) else [])
                     + ([f"{', '.join(not_employees)}: yra S31, bet nėra S29 ir Sodros pajamų – greičiausiai MB nariai "
                         f"ar nebedirbantys. Į DU neįtraukti (jei dirba – pažymėkite „Dirba“)"] if not_employees else []),
-        "gpm312_prev_years": sorted(r.gpm312),
-        "other_codes": sorted({row["income_code"] for rows in r.gpm312.values() for row in rows
+        "gpm312_prev_years": sorted(y for y in r.gpm312 if y < s.year or s.month == 1),
+        "gpm312_check": _safe(lambda: dict(_gpm312_check(r, m) or {}, use=bool(_gpm312_cover(r, m)[1])), {}) or None,
+        "other_codes": sorted({row["income_code"] for yr, rows in r.gpm312.items() if yr < s.year for row in rows
                                if row["income_code"] not in ("01", "03", "05", "07", "08")}),
         "accounting": _accounting_info(m),
     }
@@ -2624,6 +2813,11 @@ def confirm(m, user, strict=True):
     for ym, split in sick_split.items():
         paid_total[sick_paid[ym]] += sum(split.values(), ZERO)
 
+    sick_extra = _safe(lambda: _sick_extra(r, m, sick_items)[0], {})
+    gpm_alloc = _safe(lambda: _gpm_alloc(
+        r, paid_month, lambda c: (people[c].npd_mode == "none") if c in people else bool(r.employees[c].npd_none),
+        moved, sick_extra), {})
+
     resume = _kind(m) == "resume"
     gap = set(resume_gap(m)) if resume else set()
     if resume:
@@ -2677,6 +2871,8 @@ def confirm(m, user, strict=True):
             elif tail and (py, pm) not in gpm_by_paid:     # GPM313 dar nėra - pagal NPD
                 P = _params(date(y, mo, 1))
                 gpm = _gpm_std(inc, P) if P is not None else _q(inc * Decimal("0.20"))
+            elif (code, y, mo) in gpm_alloc and (py, pm) == paid_month(hist, y, mo):
+                gpm = gpm_alloc[(code, y, mo)]          # likutis pagal GPM su NPD
             else:
                 total = paid_total[(py, pm)]
                 gpm = _q(gpm_by_paid.get((py, pm), ZERO) * inc / total) if total else ZERO
@@ -2700,15 +2896,27 @@ def confirm(m, user, strict=True):
         _transition_absence(m, p, e)
 
     sick_applied = []
+    sick_manual = (((m.summary or {}).get("choices") or {}).get("sick_pay") or {})
     for ym, split in sick_split.items():
         py, pm = sick_paid[ym]
         total = paid_total[(py, pm)]
         for code, amt in split.items():
             if code in emp_objs:
-                gpm = _q(gpm_by_paid.get((py, pm), ZERO) * amt / total) if total else ZERO
-                sick_applied.append({"employee": emp_objs[code].id, "ym": ym, "paid_year": py, "paid_month": pm,
+                gpm = _q(amt * _extra_rate(m, ym))     # ligos išmokos - 15 %, kitos - 20 % (kaip _gpm_alloc)
+                kind = _extra_choice(sick_manual[ym])[0] if ym in sick_manual else "sick"
+                sick_applied.append({"employee": emp_objs[code].id, "ym": ym, "kind": kind, "paid_year": py, "paid_month": pm,
                                      "amount": str(_q(amt)), "gpm": str(gpm)})
     m.summary = dict(m.summary or {}, sick_pay_applied=sick_applied)
+    _, cov312 = _gpm312_cover(r, m)
+    sm = dict(m.summary)
+    sm.pop("gpm312_draft", None)
+    if cov312:                                          # GPM312 už sausį–cov iš ankstesnės programos - imama kaip yra
+        sm["gpm312_draft"] = {"year": s.year, "until": f"{cov312[0]}-{cov312[1]:02d}", "rows": [
+            {"code": x["code"], "name": x.get("name") or "", "klass": x.get("klass") or "", "income_code": x["income_code"],
+             "natura": x.get("natura") or "", "amount": str(x["amount"]), "rate": str(x.get("rate") or ZERO),
+             "gpm": str(x["gpm"]), "employee": emp_objs[x["code"]].id if x["code"] in emp_objs else None}
+            for x in r.gpm312.get(s.year) or []]}
+    m.summary = sm
 
     # su susietu išmokėjimu GPM313 skaičiuoja neišmokėtą dalį pati - paid_before reikia tik senam būdui
     paid_before = {} if track_unpaid else {str(emp_objs[c].id): str(v) for c, v in early_by_code.items() if c in emp_objs}
@@ -3216,7 +3424,7 @@ def _dec_in(v):
         raise ValueError("Neteisinga suma")
 
 
-CHECK_KEYS = ("salary", "unpaid", "vacation", "gone", "sickpay")
+CHECK_KEYS = ("salary", "unpaid", "vacation", "gone", "sickpay", "gpm")
 
 
 def set_checked(m, key, value=True):

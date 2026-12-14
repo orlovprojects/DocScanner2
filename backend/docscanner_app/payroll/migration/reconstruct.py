@@ -505,10 +505,20 @@ def build(parsed_list, force_lag=None, manual=None, known=None):
                 r.warnings.append(f"GPM313 {a['ym'][0]}-{a['ym'][1]:02d}: {x} € {b['src'][0]}-{b['src'][1]:02d} DU "
                                   f"(tikėtina atostoginiai) išmokėta iš anksto – su {b['ym'][0]}-{b['ym'][1]:02d} "
                                   f"deklaracija sumos sutampa")
+        debt = ZERO                                     # anksčiau neišmokėta (GPM313 < Sodra) - vėliau išmokama
         for row in rows:
             ym, g, src, inc, diff = row["ym"], row["g"], row["src"], row["inc"], row["diff"]
             gpm = g["G6"] + g["G7"]
             known = src in r.income_months
+            late = ZERO                                 # permoka = vėliau išmokėta anksčiau trūkusi suma (ne liga)
+            if known and diff < -TOL and g["G5"] > 0:
+                debt += -diff
+            elif known and diff > TOL and debt > TOL:
+                late = min(debt, diff)
+                debt -= late
+                for md in r.month_diffs:
+                    if md["ym"] == ym:
+                        md["late_paid"] = late
             # išmokėta daugiau nei Sodroje - darbdavio apmokėtos ligos dienos (kai mėnuo atspėtas - tik nedidelė permoka)
             # (apvali suma, pvz. 700.00 - avansas, ne liga)
             sick_diff = known and diff > TOL and (not guessed or (diff < inc * Decimal("0.05") and diff % 10 != 0))
@@ -518,8 +528,10 @@ def build(parsed_list, force_lag=None, manual=None, known=None):
                 for md in r.month_diffs:
                     if md["ym"] == ym:
                         md["sick"] = True
+                        md["sick_diff"] = diff - late      # be vėliau išmokėtos skolos dalies
                 # išmokėta daugiau nei Sodros pajamose - dažniausiai darbdavio apmokėtos 2 ligos dienos (be Sodros įmokų)
-                sick_warn.append(f"{src[0]}-{src[1]:02d} (+{diff} €)")
+                if diff - late > TOL:
+                    sick_warn.append(f"{src[0]}-{src[1]:02d} (+{diff - late} €)")
             elif known and inc > 0 and not g["G5"] and abs(diff) > TOL:   # sutapo su ankstesniu mėn. - ne klaida
                 undeclared.append((ym, src, inc))
             if inc > 0:

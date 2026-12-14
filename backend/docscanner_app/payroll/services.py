@@ -3500,9 +3500,14 @@ def gpm312_rows(company, year):
             monthly[m][1] += res.gpm + res.gpm15
 
     # perkelta iš ankstesnės programos (išmokėta šiais metais)
-    from docscanner_app.models import PayrollHistoryMonth, PayrollMigrationOtherPayment
+    from docscanner_app.models import Employee, PayrollHistoryMonth, PayrollMigration, PayrollMigrationOtherPayment
+    mig = PayrollMigration.objects.filter(company=company, status="confirmed").first()
+    draft = (mig.summary or {}).get("gpm312_draft") if mig else None
+    cov = int(draft["until"][5:7]) if draft and int(draft.get("year") or 0) == year and draft["until"][:4] == str(year) else 0
     tracked = _hist_tracks_unpaid()
     for h in PayrollHistoryMonth.objects.filter(company=company, paid_year=year).select_related("employee"):
+        if h.paid_month <= cov:                       # šiems mėnesiams - GPM312 iš ankstesnės programos (žemiau)
+            continue
         people[h.employee_id] = h.employee
         inc = h.income - (h.unpaid_income if tracked else Decimal("0"))
         gpm = h.gpm - (h.unpaid_gpm if tracked else Decimal("0"))
@@ -3511,10 +3516,8 @@ def gpm312_rows(company, year):
         monthly[h.paid_month][0] += inc
         monthly[h.paid_month][1] += gpm
     # perėjimas: darbdavio apmokėtos ligos dienos (GPM313 > Sodra) - priskirtos darbuotojams (Sodros pajamose jų nėra)
-    from docscanner_app.models import Employee, PayrollMigration
-    mig = PayrollMigration.objects.filter(company=company, status="confirmed").first()
     for x in ((mig.summary or {}).get("sick_pay_applied") or []) if mig else []:
-        if int(x["paid_year"]) != year:
+        if int(x["paid_year"]) != year or int(x["paid_month"]) <= cov:
             continue
         eid = int(x["employee"])
         e = Employee.objects.filter(id=eid, company=company).first()
@@ -3522,10 +3525,26 @@ def gpm312_rows(company, year):
             continue
         people[eid] = e
         amt, gpm = Decimal(x["amount"]), Decimal(x["gpm"])
-        acc[(eid, "01", "")]["amount"] += amt
-        acc[(eid, "01", "")]["gpm"] += gpm
+        code = "03" if x.get("kind", "sick") == "sick" else "01"     # darbdavio ligos išmoka - 03 (VA-9 2 priedas)
+        acc[(eid, code, "")]["amount"] += amt
+        acc[(eid, code, "")]["gpm"] += gpm
         monthly[int(x["paid_month"])][0] += amt
         monthly[int(x["paid_month"])][1] += gpm
+    # GPM312 iš ankstesnės programos (sausis–cov): eilutės kaip yra; darbuotojo eilutės sujungiamos su DokSkeno mėnesiais
+    raw = []
+    if cov:
+        warnings.append(f"Sausio–{cov} mėn. išmokos paimtos iš ankstesnės programos GPM312 (įkelta perėjimo metu)")
+        for x in draft["rows"]:
+            e = Employee.objects.filter(id=x["employee"], company=company).first() if x.get("employee") else None
+            amt, gpm = Decimal(x["amount"]), Decimal(x["gpm"])
+            if e is not None:
+                people[e.id] = e
+                acc[(e.id, x["income_code"], x.get("natura") or "")]["amount"] += amt
+                acc[(e.id, x["income_code"], x.get("natura") or "")]["gpm"] += gpm
+            else:                                     # ne darbuotojas (nuoma ir pan.) ar neperkeltas į DU
+                raw.append(Gpm312Row(x["code"], "1", x.get("name") or "", x["income_code"], amt,
+                                     Decimal(x.get("rate") or "0"), gpm if not x.get("natura") else Decimal("0"),
+                                     x.get("natura") or ""))
     # neišmokėta perėjimo dieną / skola darbuotojui - pagal faktinę išmokėjimo datą
     for income, gpm, _day, _name, emp_id, mo in unpaid_paid_parts(company, year):
         if not emp_id:
@@ -3555,7 +3574,12 @@ def gpm312_rows(company, year):
             warnings.append(f"{e.full_name}: užsienietis - patikrinkite, ar jis nuolatinis Lietuvos gyventojas (L priedas)")
         rows.append(Gpm312Row(e.personal_code, "1", e.full_name, code, v["amount"], rate,
                               v["gpm"] if not nat else Decimal("0"), nat))
+    rows += raw
+    in_draft = {(x["code"], x["income_code"]) for x in (draft or {}).get("rows") or []} if cov else set()
     for o in PayrollMigrationOtherPayment.objects.filter(migration__company=company, year=year):
+        if (o.person_code, o.income_code) in in_draft:
+            warnings.append(f"{o.name}: išmoka (kodas {o.income_code}) yra ir ankstesnės programos GPM312 – patikrinkite, "
+                            "ar ranka įvesta suma neapima tų pačių mėnesių")
         rows.append(Gpm312Row(o.person_code, "1", o.name, o.income_code, o.amount, o.rate, o.gpm))
     if planned:
         warnings.append("Ne visi mokėjimai pažymėti (banko išrašas neįkeltas) - naudojamos planinės datos: "

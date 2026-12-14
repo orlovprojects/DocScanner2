@@ -1898,12 +1898,14 @@ class PayrollMigrationView(PayrollCompanyMixin, APIView):
                 ms.set_unpaid(m, request.data.get("items") or {})
             elif a == "unpaid_reset":
                 ms.reset_unpaid(m)
+            elif a == "gpm312_use":                     # GPM312 iš ankstesnės programos: naudoti ar skaičiuoti iš GPM313
+                ms.set_gpm312_use(m, bool(request.data.get("use")))
             elif a == "set_lag":                        # kada išmokamas DU (kai iš ataskaitų nenustatoma)
                 ms.set_lag(m, int(request.data["lag"]))
             elif a == "manual_set":                     # trūkstamo mėnesio sumos ranka (nėra failo)
                 ms.set_manual(m, request.data.get("kind"), request.data.get("items") or {})
             elif a == "set_sick_pay":                   # kam priklauso darbdavio ligos išmoka (GPM313 > Sodra)
-                ms.set_sick_pay(m, request.data.get("ym"), request.data.get("split") or {})
+                ms.set_sick_pay(m, request.data.get("ym"), request.data.get("split") or {}, request.data.get("kind") or "")
             elif a == "set_checked":                    # „Patikrinkite“ sąrašas - pažymėta patikrinta
                 ms.set_checked(m, request.data.get("key"), bool(request.data.get("value", True)))
             elif a == "bulk":                           # visiems iš karto: VDU tinka, suminė pagal normą, grupės profesija
