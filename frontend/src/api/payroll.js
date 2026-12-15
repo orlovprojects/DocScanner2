@@ -129,7 +129,7 @@ export const payrollApi = {
   // perėjimas iš kitos programos
   migration: () => api.get(`${P}/migration/`).then((r) => r.data),
   migrationAction: (data) => api.post(`${P}/migration/`, data).then((r) => r.data),
-  migrationExcel: () => api.get(`${P}/migration/excel/`, { responseType: "blob" }).then((r) => r.data),
+  migrationExcel: (kind) => api.get(`${P}/migration/excel/`, { params: kind ? { kind } : {}, responseType: "blob" }).then((r) => r.data),
   migrationExcelUpload: (file) => {
     const fd = new FormData();
     fd.append("excel", file);
