@@ -323,6 +323,15 @@ def set_start(m, d, gap_mode=None):
         if dok and (d.year, d.month) <= max(dok):
             y, mo = _month_add(*max(dok), 1)
             raise ValueError(f"Nauja pradžia turi būti ne anksčiau nei {y}-{mo:02d} (paskutinis patvirtintas mėnuo DokSkene)")
+    if m.du_start and m.du_start != d.replace(day=1):
+        # kitas laikotarpis (pvz. grįžo po kelių mėnesių) - sutikrinimai galiojo senam laikotarpiui
+        s = dict(m.summary or {})
+        ch = dict(s.get("choices") or {})
+        ch["checked"] = {k: v for k, v in (ch.get("checked") or {}).items() if k not in ("gpm", "unpaid")}
+        ch.pop("last_month", None)
+        s["choices"] = ch
+        m.summary = s
+        m.save(update_fields=["summary"])
     m.du_start = d.replace(day=1)
     if gap_mode in ("auto", "manual"):
         m.gap_mode = gap_mode
@@ -2036,6 +2045,10 @@ def set_unpaid(m, items):
     """Neišmokėtos sumos perėjimo dienai (dialogas): {id: suma | null | {advance, unpaid}}.
     Kortelės avanso nekeičia; neišmokėta pažymima ranka tik jei skiriasi nuo apskaičiuotos."""
     _editable(m)
+    _set_unpaid(m, items)
+
+
+def _set_unpaid(m, items):
     calc = ((m.summary or {}).get("unpaid_calc") or {}).get("people") or {}
     dec = lambda v: _q(Decimal(str(v).replace(",", "."))) if v not in (None, "") else None   # noqa: E731
     for pid, v in (items or {}).items():
@@ -3407,6 +3420,13 @@ def _recompute_snapshot(m):
     }
 
 
+def _declared(company, form, year, month):
+    """Ar deklaracija jau pateikta DokSkene."""
+    from docscanner_app.models import PayrollDeclaration
+    return PayrollDeclaration.objects.filter(company=company, form=form, year=year, month=month,
+                                             status__in=("submitted", "accepted")).exists()
+
+
 def recompute_blockers(m):
     """Kodėl patvirtinto perėjimo negalima perskaičiuoti automatiškai (tuščia - galima)."""
     from docscanner_app.models import PayrollPayment, PayrollRun
@@ -3494,8 +3514,17 @@ def recompute_confirmed(m, apply=False, user=None):
                 review.append({"code": "estimated", "ym": calc["last_missing"], "count": len(est), "text": f"Nėra {calc['last_missing']} S50 – {len(est)} darbuotojų "
                                "neišmokėta apskaičiuota apytiksliai (pagal algą arba paskutinių mėnesių pajamas). "
                                f"Patikrinkite sumas arba įkelkite {calc['last_missing']} S50"})
-            if (((m.summary or {}).get("choices") or {}).get("garnish") or {}).get("answer") is None:
-                review.append({"code": "garnish", "text": "Ar kuriems nors darbuotojams daromos išskaitos (antstoliai, alimentai)?"})
+            chk_ = (((m.summary or {}).get("choices") or {}).get("checked") or {})
+            gc_ = (m.summary or {}).get("gpm_check") or {}
+            if gc_.get("needed") and not gc_.get("auto_ok") and not chk_.get("gpm"):
+                review.append({"code": "gpm_check", "from": gc_.get("from"), "to": gc_.get("to"), "count": len(gc_.get("people") or []),
+                               "text": "Sutikrinkite GPM nuo sausio iki perėjimo su ankstesne programa (reikia GPM312)"})
+            lm_ = (m.summary or {}).get("last_month") or {}
+            if lm_ and not chk_.get("unpaid") and not _declared(m.company, "GPM313", m.du_start.year, m.du_start.month):
+                review.append({"code": "last_check", "count": len(lm_),
+                               "text": "Sutikrinkite paskutinio mėnesio DU su ankstesnės programos žiniaraščiu (pateks į pirmą GPM313)"})
+            # išskaitų klausimas atsirado vėliau - jau patvirtintuose perėjimuose neklausiama (DU jau skaičiuojamas,
+            # išskaitos - darbuotojų kortelėse)
             if calc.get("missing"):
                 review.append({"code": "missing", "text": "Trūksta GPM313 / S50 už " + ", ".join(calc["missing"])
                                + " – neišmokėta gali būti netiksli"})
@@ -3639,9 +3668,10 @@ def _gpm_check(r, m, npd_status, gpm_calc, late):
         return {"needed": False}
     paid = _paid_month_fn(r)
     income = defaultdict(lambda: ZERO)
+    gap = set(resume_gap(m)) if _kind(m) == "resume" and getattr(m, "company", None) is not None else None
     for code, e in r.employees.items():
         for (y, mo), v in e.income.items():
-            if v <= 0 or (code, y, mo) in late:
+            if v <= 0 or (code, y, mo) in late or (gap is not None and (y, mo) not in gap):
                 continue
             k = paid(e, y, mo)
             if k[0] == s.year and k < (s.year, s.month):
@@ -3658,7 +3688,8 @@ def _gpm_check(r, m, npd_status, gpm_calc, late):
                else "none" if (e and e.npd_none) or mode == "none" else "calc")
         rows.append({"code": code, "name": f"{p.first_name} {p.last_name}".strip(), "id": p.id, "employed": p.employed,
                      "end_date": str(p.end_date) if p.end_date else None, "income": str(_q(inc)),
-                     "gpm": gpm_calc.get(code), "src": src})
+                     "gpm": str(p.gpm_ytd) if p.gpm_ytd is not None else gpm_calc.get(code), "calc": gpm_calc.get(code),
+                     "src": src})
     rows.sort(key=lambda x: (not x["employed"], x["name"]))
     to = date(s.year, s.month, 1) - timedelta(days=1)
     try:
@@ -3670,7 +3701,11 @@ def _gpm_check(r, m, npd_status, gpm_calc, late):
     use312 = bool(_gpm312_cover(r, m)[1]) if check else False
     auto = use312 or len(rows) <= 1 or (bool(months) and all(k in exact for k in months))
     g313 = sum((r.gpm313[k]["G6"] + r.gpm313[k]["G7"] for k in months), ZERO)
-    return {"needed": bool(rows), "auto_ok": auto, "from": f"{s.year}-01-01", "to": str(to), "people": rows,
+    frm = f"{s.year}-01-01"
+    if gap:                                             # po pertraukos - nuo pirmo pertraukos mėnesio
+        gy, gm = min(gap)
+        frm = max(frm, f"{gy}-{gm:02d}-01")
+    return {"needed": bool(rows), "auto_ok": auto, "from": frm, "to": str(to), "people": rows,
             "g313_gpm": str(g313), "use312": use312}
 
 
@@ -3707,6 +3742,11 @@ def _last_month_rows(r, m, npd_status):
 def set_gpm_ytd(m, items):
     """„GPM nuo sausio“ dialogas: {id: suma | null} - null grąžina apskaičiuotą."""
     _editable(m)
+    _set_gpm_ytd(m, items)
+
+
+def _set_gpm_ytd(m, items):
+    out = []
     for pid, v in (items or {}).items():
         p = m.people.filter(id=int(pid)).first()
         if p is None:
@@ -3716,11 +3756,112 @@ def set_gpm_ytd(m, items):
         (edited.add if p.gpm_ytd is not None else edited.discard)("gpm_ytd")
         p.edited = sorted(edited)
         p.save(update_fields=["gpm_ytd", "edited"])
+        out.append(p)
+    return out
+
+
+def save_gpm_check(m, items, user=None):
+    """
+    „GPM nuo sausio – sutikrinkite“: juodraštyje - į perėjimą; patvirtintame - iškart į istoriją iki perėjimo
+    (veikia tik GPM312, todėl galima ir jau skaičiuojant DU DokSkene).
+    """
+    from docscanner_app.models import Employee, PayrollHistoryMonth
+    if m.status != "confirmed":
+        _editable(m)
+        _set_gpm_ytd(m, items)
+        set_checked(m, "gpm", True)
+        return
+    changed = _set_gpm_ytd(m, items)
+    s = dict(m.summary or {})                           # patvirtintame analizė nekartojama - suvestinė atnaujinama čia
+    gc = dict(s.get("gpm_check") or {})
+    by_id = {p.id: p for p in changed}
+    gc["people"] = [dict(x, gpm=str(by_id[x["id"]].gpm_ytd) if by_id[x["id"]].gpm_ytd is not None else x.get("calc"),
+                         src="edited" if by_id[x["id"]].gpm_ytd is not None else x.get("src"))
+                    if x.get("id") in by_id else x for x in gc.get("people") or []]
+    s["gpm_check"] = gc
+    m.summary = s
+    m.save(update_fields=["summary", "updated_at"])
+    for p in changed:
+        q = (Employee.objects.filter(company=m.company, sd_series=p.sd_series, sd_number=p.sd_number)
+             if is_foreign_key(p.person_code) else Employee.objects.filter(company=m.company, personal_code=p.person_code))
+        e = q.first()
+        if e is None:
+            continue
+        late = {(h.year, h.month) for h in PayrollHistoryMonth.objects.filter(employee=e)
+                if getattr(h, "unpaid_income", None) and h.unpaid_income > 0}
+        if p.gpm_ytd is not None:
+            _apply_gpm_ytd(m, p, e, late)
+    set_checked(m, "gpm", True)
+    recompute_review_done(m, "gpm_check")
+    _regen_declaration(m.company, "GPM312", m.du_start.year, None)
+
+
+def _regen_declaration(company, form, year, month):
+    """Jau sugeneruota, bet nepateikta deklaracija - perskaičiuojama (blokavimas nuimamas, sumos atnaujinamos)."""
+    from docscanner_app.models import PayrollDeclaration
+    if not PayrollDeclaration.objects.filter(company=company, form=form, year=year, month=month) \
+            .exclude(status__in=("submitted", "accepted")).exists():
+        return
+    try:
+        from ..services import generate_declaration
+        generate_declaration(company, form, year=year, month=month)
+    except Exception:                                   # noqa: BLE001
+        logger.exception("Perėjimas: %s %s-%s perskaičiuoti nepavyko", form, year, month)
+
+
+def save_last_check(m, sheet, unpaid, user=None):
+    """
+    Paskutinio mėn. DU pagal žiniaraštį + neišmokėta: juodraštyje - į perėjimą; patvirtintame - perskaičiuojama
+    (pirmas GPM313 ir išmokėjimas keičiasi), jei DokSkene dar nėra patvirtintų DU.
+    """
+    if m.status != "confirmed":
+        _editable(m)
+        _set_last_month(m, sheet)
+        _set_unpaid(m, unpaid)
+        set_checked(m, "unpaid", True)
+        return
+    bl = recompute_blockers(m)
+    if bl:
+        raise ValueError("Pakeisti nebegalima (" + "; ".join(bl) + ") – pataisykite DU arba pateikite patikslintą deklaraciją")
+    _set_last_month(m, sheet)
+    _set_unpaid(m, unpaid)
+    set_checked(m, "unpaid", True)
+    res = recompute_confirmed(m, apply=True, user=user)
+    if res["status"] != "ok":
+        raise ValueError(f"Nepavyko perskaičiuoti: {res.get('reason')}")
+    _regen_declaration(m.company, "GPM313", m.du_start.year, m.du_start.month)
+    _regen_declaration(m.company, "GPM312", m.du_start.year, None)
+
+
+def declaration_block(company, form, year, month=None):
+    """
+    Deklaracijos negalima pateikti, kol nesutikrintos perėjimo sumos: GPM313 už perėjimo mėnesį (paskutinio mėnesio
+    DU iš ankstesnės programos) ir GPM312 už perėjimo metus (GPM nuo sausio). -> klaidos tekstas arba None.
+    """
+    from docscanner_app.models import PayrollMigration
+    m = PayrollMigration.objects.filter(company=company, status="confirmed").order_by("-confirmed_at").first()
+    if m is None or m.mode != "full" or not m.du_start:
+        return None
+    s = m.summary or {}
+    chk = (s.get("choices") or {}).get("checked") or {}
+    if form == "GPM313" and (year, month) == (m.du_start.year, m.du_start.month) and s.get("last_month") \
+            and not chk.get("unpaid"):
+        return ("Perėjimas: sutikrinkite paskutinio mėnesio prieš perėjimą DU (bruto, GPM, į rankas) su ankstesnės "
+                "programos žiniaraščiu – „Perėjimas iš kitos programos“ → „Perėjime reikia patikslinti“")
+    gc = s.get("gpm_check") or {}
+    if form == "GPM312" and year == m.du_start.year and gc.get("needed") and not gc.get("auto_ok") and not chk.get("gpm"):
+        return ("Perėjimas: sutikrinkite GPM nuo sausio iki perėjimo su ankstesne programa – „Perėjimas iš kitos "
+                "programos“ → „Perėjime reikia patikslinti“")
+    return None
 
 
 def set_last_month(m, items):
     """Paskutinio mėnesio DU kaip žiniaraštyje: {kodas: {gross, gpm}} - pateks į pirmą GPM313 ir GPM312."""
     _editable(m)
+    _set_last_month(m, items)
+
+
+def _set_last_month(m, items):
     s = dict(m.summary or {})
     ch = dict(s.get("choices") or {})
     cur = dict(ch.get("last_month") or {})

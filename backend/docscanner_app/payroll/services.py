@@ -3347,6 +3347,11 @@ def _generate_declaration(company, form, year=None, month=None, contract=None, m
         return obj
     else:
         raise ValueError("Nežinoma forma")
+    if form in ("GPM313", "GPM312"):                    # perėjimo sumos dar nesutikrintos su ankstesne programa
+        from .migration.services import declaration_block
+        blk = declaration_block(company, form, year, month)
+        if blk:
+            errors = list(errors or []) + [blk]
     blocking = [e for e in errors if not e.startswith("Mokamas avansas") and not e.startswith("⚠")]
     obj, _ = PayrollDeclaration.objects.update_or_create(
         company=company, form=form, **key,

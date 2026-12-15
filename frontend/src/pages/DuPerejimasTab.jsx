@@ -300,6 +300,29 @@ function ManualMonthsDialog({ row, data, busy, onAction, onClose }) {
   );
 }
 
+// Ką galės daryti po perėjimo - kad nemanytų, jog perėjimas tik DAS dokumentui
+const DU_CAN = ["Sugeneruoti DAS dokumentą", "Formuoti darbo grafikus", "Pildyti darbo laiko žiniaraščius (tabelius)",
+  "Skaičiuoti atlyginimus ir atostoginius", "Teikti deklaracijas VMI ir Sodrai", "Teikti SDUP"];
+
+function DuCanStrip({ done }) {
+  return (
+    <Box sx={{ mb: 2, px: 2, py: 1.5, borderRadius: 3, border: "1px solid #D1E9FF", bgcolor: "#F5FAFF" }}>
+      <Typography sx={{ fontSize: 13.5, fontWeight: 800, color: "#1849A9" }}>
+        {done ? "Dabar DokSkene galite" : "Po perėjimo DokSkene galėsite"}</Typography>
+      <Typography sx={{ fontSize: 12.5, color: "text.secondary", mb: 1 }}>
+        Perėjimas – ne tik DAS: perkėlus darbuotojus ir DU istoriją, visą darbo užmokestį galite vesti DokSkene.</Typography>
+      <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr", md: "repeat(3, 1fr)" }, columnGap: 2, rowGap: 0.5 }}>
+        {DU_CAN.map((t) => (
+          <Box key={t} sx={{ display: "flex", alignItems: "center", gap: 0.75 }}>
+            <CheckIcon sx={{ fontSize: 16, color: "#1570EF" }} />
+            <Typography sx={{ fontSize: 13 }}>{t}</Typography>
+          </Box>
+        ))}
+      </Box>
+    </Box>
+  );
+}
+
 function ReportsStep({ data, busy, locked, onUpload, onAction, issues }) {
   const navigate = useNavigate();
   const inputRef = useRef(null);
@@ -1035,6 +1058,7 @@ const names = (a) => (a.length > 4 ? `${a.slice(0, 4).join(", ")} ir dar ${a.len
 
 function RecomputedReview({ data, busy, onAction }) {
   const navigate = useNavigate();
+  const [dlg, setDlg] = useState(null);                 // "gpm" | "last"
   const rc = data.summary?.recomputed;
   const items = rc?.review || [];
   if (!items.length) return null;
@@ -1097,6 +1121,18 @@ function RecomputedReview({ data, busy, onAction }) {
         actions: <>{go("/darbo-uzmokestis/darbuotojai", "Atidaryti darbuotojus")}{ok(x.code, "Sąrašas teisingas")}</>,
       };
     }
+    if (x.code === "gpm_check") return {
+      title: `GPM nuo sausio – sutikrinkite (${x.count} gyv., ir išėję)`,
+      body: <>Kiek GPM išskaičiuota nuo išmokų, išmokėtų <b>{x.from} – {x.to}</b>, ataskaitose tiksliai nematyti – apskaičiavome.
+        Reikia metinei GPM312: kol nesutikrinsite su ankstesne programa, GPM312 pateikti nepavyks.</>,
+      actions: <Button size="small" variant="contained" disableElevation disabled={busy} sx={btn} onClick={() => setDlg("gpm")}>Sutikrinti</Button>,
+    };
+    if (x.code === "last_check") return {
+      title: `${cap(monGen(last))} DU – sutikrinkite su žiniaraščiu (${x.count} darb.)`,
+      body: <>{cap(monGen(last))} atlyginimas išmokamas {monAcc(start)} ir pateks į <b>{start} GPM313</b>. Bruto, GPM ir sumą į rankas
+        apskaičiavome – kol nesutikrinsite su ankstesnės programos žiniaraščiu, šios GPM313 pateikti nepavyks.</>,
+      actions: <Button size="small" variant="contained" disableElevation disabled={busy} sx={btn} onClick={() => setDlg("last")}>Sutikrinti</Button>,
+    };
     if (x.code === "garnish") return {
       title: "Ar kuriems nors darbuotojams daromos išskaitos (antstoliai, alimentai)?",
       body: "Sodros ir VMI ataskaitose išskaitų nėra. Jei jos daromos – įveskite jas darbuotojo kortelėje (skiltis „Išskaitos“), "
@@ -1135,6 +1171,8 @@ function RecomputedReview({ data, busy, onAction }) {
           </Box>
         );
       })}
+      <GpmCheckDialog open={dlg === "gpm"} data={data} locked={false} busy={busy} onClose={() => setDlg(null)} onAction={onAction} />
+      <UnpaidDialog open={dlg === "last"} data={data} locked={false} busy={busy} onClose={() => setDlg(null)} onAction={onAction} />
     </Box>
   );
 }
@@ -1718,9 +1756,8 @@ function UnpaidDialogBody({ data, locked, busy, onClose, onAction }) {
       if (!r || r.gross == null) return;
       sheetItems[r.code] = { gross: Math.abs(r.gross - r.gross0) > 0.004 ? String(r.gross) : "", gpm: Math.abs(r.gpm - r.gpm0) > 0.004 ? String(r.gpm) : "" };
     });
-    (sheet ? onAction({ action: "last_month_set", items: sheetItems }) : Promise.resolve(true))
-      .then((d) => d && onAction({ action: "unpaid_set", items }))
-      .then((d) => d && onAction({ action: "set_checked", key: "unpaid", value: true }))
+    (sheet ? onAction({ action: "last_check_save", sheet: sheetItems, unpaid: items })
+      : onAction({ action: "unpaid_set", items }).then((d) => d && onAction({ action: "set_checked", key: "unpaid", value: true })))
       .then((d) => d && onClose());
   };
   const choice = (k, title, sub) => (
@@ -1784,7 +1821,7 @@ function UnpaidDialogBody({ data, locked, busy, onClose, onAction }) {
             ))}
             <TableRow sx={{ "& td": { fontWeight: 700, borderBottom: 0 } }}>
               <TableCell colSpan={(hasArr ? 4 : 3) + (sheet ? 1 : 0)}>Iš viso
-                <Typography component="span" sx={{ fontSize: 12, fontWeight: 400, color: "text.secondary", ml: 1 }}>({people.length} darb.)</Typography></TableCell>
+                <Typography component="span" sx={{ fontSize: 12, fontWeight: 400, color: "text.secondary", ml: 1 }}>({base.length} darb.)</Typography></TableCell>
               {showAdv && <TableCell align="right">
                 {money(advTotal)}
                 {ahead > 0 && <Typography sx={{ fontSize: 11.5, fontWeight: 400, color: Math.abs(advTotal - ahead) <= 1 ? "success.main" : "warning.dark" }}>
@@ -1837,9 +1874,7 @@ function GpmCheckDialog({ open, data, locked, busy, onClose, onAction }) {
   const same = Math.abs(total - g313) <= 0.05;
   const save = () => {
     const items = Object.fromEntries(Object.entries(vals).map(([id, v]) => [id, v === "" ? null : String(toDot(v))]));
-    (Object.keys(items).length ? onAction({ action: "gpm_set", items }) : Promise.resolve(true))
-      .then((d) => d && onAction({ action: "set_checked", key: "gpm", value: true }))
-      .then((d) => d && onClose());
+    onAction({ action: "gpm_check_save", items }).then((d) => d && onClose());
   };
   return (
     <Dialog open onClose={onClose} fullWidth maxWidth="md" disableScrollLock PaperProps={{ sx: { borderRadius: 3 } }}>
@@ -2772,6 +2807,7 @@ function ConfirmStep({ data, busy, onAction }) {
         )}
         <GapBox gap={data.gap} busy={busy} onAction={onAction} />
         <RecomputedReview data={data} busy={busy} onAction={onAction} />
+        <Box sx={{ maxWidth: 820, mx: "auto", textAlign: "left" }}><DuCanStrip done /></Box>
         <Box sx={{ display: "flex", gap: 1, justifyContent: "center", flexWrap: "wrap" }}>
           <Button variant="contained" disableElevation onClick={() => navigate("/darbo-uzmokestis/darbo-apmokejimo-sistema")} sx={{ textTransform: "none" }}>
             Pareigybių grupės ir DAS
@@ -3083,6 +3119,7 @@ export default function DuPerejimasTab({ onStatus }) {
         </Alert>
       )}
 
+      {step < 2 && !locked && <DuCanStrip />}
       <Box sx={{ mb: 2 }}>
         <Progress data={data} step={step} maxStep={Math.max(maxStep, data.people?.length ? 1 : 0, locked ? 2 : 0)} onGo={go} />
       </Box>
