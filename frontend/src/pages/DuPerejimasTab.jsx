@@ -1602,18 +1602,24 @@ function UnpaidBanner({ data, locked, onOpen }) {
 
 const EMPTY_ROW = {};
 
-const UnpaidRow = memo(function UnpaidRow({ p, x, r, hasArr, locked, onAdvance, onUnpaid }) {
+const UnpaidRow = memo(function UnpaidRow({ p, x, r, hasArr, showAdv, locked, onAdvance, onUnpaid }) {
   const noNet = r.net === null || r.net === undefined;
+  const tax = x && !noNet ? Number(x.income) - Number(r.net) : null;
   return (
     <TableRow>
       <TableCell>{p.first_name} {p.last_name}{!p.employed && <Typography component="span" sx={{ fontSize: 11.5, color: "text.secondary" }}> · išėjo</Typography>}</TableCell>
-      <TableCell align="right">{x ? money(x.income) : "–"}{x?.estimated && <Tooltip title="Apytiksliai pagal paskutinių mėnesių pajamas ar algą – Sodroje šio mėnesio pajamų dar nėra">
-        <Typography component="span" sx={{ fontSize: 11.5, color: "warning.dark", cursor: "help" }}> ~</Typography></Tooltip>}</TableCell>
-      <TableCell align="right" sx={{ color: "text.secondary" }}>{noNet ? "–" : money(r.net)}</TableCell>
+      <TableCell align="right" sx={{ whiteSpace: "nowrap" }}>{x ? money(x.income) : "–"}
+        {x && <Tooltip arrow title={<Typography sx={{ fontSize: 12.5 }}>{x.estimated
+          ? "Sodroje šio mėnesio pajamų dar nėra – bruto paėmėme pagal algą ar paskutinių mėnesių pajamas"
+          : "Bruto – iš Sodros pajamų"}</Typography>}>
+          <Box component="span" sx={{ ml: 0.75, fontSize: 11, px: 0.75, py: 0.1, borderRadius: 5, cursor: "help",
+            bgcolor: x.estimated ? "#F2F4F7" : "#ECFDF3", color: x.estimated ? "#475467" : "#067647" }}>
+            {x.estimated ? "pagal algą" : "iš Sodros"}</Box></Tooltip>}</TableCell>
+      <TableCell align="right" sx={{ color: "text.secondary" }}>{tax === null ? "–" : `−${money(tax)}`}</TableCell>
       {hasArr && <TableCell align="right" sx={{ color: r.arr ? "#B54708" : "text.secondary" }}>{r.arr ? `+${money(r.arr)}` : "–"}</TableCell>}
-      <TableCell align="right">
+      {showAdv && <TableCell align="right">
         <Num size="sm" align="right" suffix="€" value={r.advance ? String(r.advance) : ""} width={100} disabled={locked || noNet} placeholder="0"
-          onSave={(v) => onAdvance(p.id, v)} /></TableCell>
+          onSave={(v) => onAdvance(p.id, v)} /></TableCell>}
       <TableCell align="right">
         <Num size="sm" align="right" suffix="€" value={r.unpaid === "" || r.unpaid === undefined ? "" : String(r.unpaid)} width={120} disabled={locked}
           onSave={(v) => onUnpaid(p.id, v)} /></TableCell>
@@ -1625,10 +1631,13 @@ function UnpaidDialog(props) {
   return props.open ? <UnpaidDialogBody {...props} /> : null;     // uždarytas - nieko neskaičiuojame
 }
 
+// Neišmokėta perėjimo dienai: vienas klausimas (ar paskutinio mėnesio DU jau išmokėtas), aiškus sumų šaltinis,
+// redaguojama tik „Liko išmokėti į rankas“ (ir „Jau išmokėta“ - kai išmokėta dalis / avansas).
 function UnpaidDialogBody({ data, locked, busy, onClose, onAction }) {
   const c = unpaidCalc(data);
   const last = dayjs(data.du_start).subtract(1, "month").format("YYYY-MM");
   const start = dayjs(data.du_start).format("YYYY-MM");
+  const nextMonth = Number(data.summary?.lag) === 1;
   const calc = c.people || {};
   const people = data.people.filter((p) => p.include && !(!p.employed && p.end_date && p.end_date >= data.du_start)
     && (calc[p.person_code] || Number(p.unpaid_amount) > 0 || (p.employed && !(p.start_date && p.start_date >= data.du_start))));
@@ -1644,6 +1653,9 @@ function UnpaidDialogBody({ data, locked, busy, onClose, onAction }) {
     return init;
   };
   const [rows, setRows] = useState(initRows);                // iš karto - be antro piešimo
+  const anyAdv = Object.values(rows).some((r) => Number(r.advance || 0) > 0.009);
+  const [mode, setMode] = useState(anyAdv ? "part" : "no");
+  const [more, setMore] = useState(false);
   const [q, setQ] = useState("");
   const qq = q.trim().toLowerCase();
   const shown = qq ? people.filter((p) => `${p.first_name} ${p.last_name}`.toLowerCase().includes(qq)) : people;
@@ -1655,10 +1667,13 @@ function UnpaidDialogBody({ data, locked, busy, onClose, onAction }) {
   const onUnpaid = useCallback((id, v) => setRows((s) => ({ ...s, [id]: { ...s[id], unpaid: v === "" ? "" : r2(v) } })), []);
   const noAdvances = () => setRows((s) => Object.fromEntries(Object.entries(s).map(([id, r]) =>
     [id, { ...r, advance: 0, unpaid: r.net !== null ? r2(r.net + (r.arr || 0)) : r.unpaid }])));
+  const pick = (m) => { setMode(m); if (m !== "part") noAdvances(); };
   const total = Object.values(rows).reduce((a, r) => a + Number(r.unpaid || 0), 0);
   const advTotal = Object.values(rows).reduce((a, r) => a + Number(r.advance || 0), 0);
   const ahead = Number(c.paid_ahead || 0);
   const hasArr = people.some((p) => Number(calc[p.person_code]?.arrears || 0) > 0);
+  const showAdv = mode === "part" || (!nextMonth && anyAdv);
+  const estimated = people.some((p) => calc[p.person_code]?.estimated);
   const save = () => {
     if (ahead > 0 && Number(c.advance_unassigned) > 0 && advTotal + 1 < ahead
       && !window.confirm(`Paskirstyta ${money(advTotal)} iš ${money(ahead)}. Likusią ${money(ahead - advTotal)} laikyti ne avansu (pvz. ligos dienos, kitos išmokos)?`)) return;
@@ -1666,59 +1681,87 @@ function UnpaidDialogBody({ data, locked, busy, onClose, onAction }) {
     people.forEach((p) => { const r = rows[p.id]; if (r) items[p.id] = { advance: r.net !== null && r.net !== undefined ? String(r.advance || "") : undefined, unpaid: r.unpaid === "" ? null : String(r.unpaid) }; });
     onAction({ action: "unpaid_set", items }).then((d) => d && onClose());
   };
+  const choice = (k, title, sub) => (
+    <Box key={k} onClick={() => !locked && pick(k)} sx={{ flex: "1 1 170px", p: 1.25, borderRadius: 2, cursor: locked ? "default" : "pointer",
+      border: mode === k ? "2px solid #1570EF" : "1px solid #D0D5DD", m: mode === k ? 0 : "1px", bgcolor: mode === k ? "#F5F8FF" : "#fff" }}>
+      <Typography sx={{ fontSize: 13.5, fontWeight: 700 }}>{title}</Typography>
+      <Typography sx={{ fontSize: 12, color: "text.secondary" }}>{sub}</Typography>
+    </Box>
+  );
+  const notes = [
+    ahead > 0 && <>Pagal GPM313 ir Sodros skirtumą jau išmokėta <b>{money(ahead)}</b> daugiau, nei priskaičiuota (avansai ar atostoginiai).
+      {Number(c.advance_unassigned) > 0 ? <> Kam – nežinome: įrašykite stulpelyje „Jau išmokėta“.</> : <> Priskyrėme pagal sumas – patikrinkite.</>}</>,
+    c.arrears_unassigned && <>Dar <b>{money(c.arrears_unassigned.gross)}</b> (bruto) už {c.arrears_unassigned.months.join(", ")} neišmokėta, bet suma nesutampa
+      su jokiu darbuotoju – jei ji dar neišmokėta, padidinkite sumą tiems, kuriems priklauso.</>,
+    ahead < 0 && <>Anksčiau išmokėta <b>{money(-ahead)}</b> mažiau, nei priskaičiuota – pridėjome stulpelyje „Anksčiau neišmokėta“.</>,
+    c.advance_pct && <>Avansas pasiūlytas pagal DU nustatymus – <b>{c.advance_pct} %</b> nuo grynojo. Jei mokate kitaip – pataisykite.</>,
+  ].filter(Boolean);
   return (
     <Dialog open onClose={onClose} fullWidth maxWidth="md" disableScrollLock PaperProps={{ sx: { borderRadius: 3 } }}>
-      <DialogTitle sx={{ pb: 0.5 }}>Neišmokėta perėjimo dienai ({data.du_start})</DialogTitle>
+      <DialogTitle sx={{ pb: 0.5 }}>{nextMonth ? `${cap(monGen(last))} atlyginimas – ar jau išmokėtas?` : `Neišmokėta perėjimo dienai (${data.du_start})`}</DialogTitle>
       <DialogContent>
-        <Typography sx={{ fontSize: 12.5, color: "text.secondary", mb: 1.5, lineHeight: 1.55 }}>
-          {Number(data.summary?.lag) === 1
-            ? <><b>{cap(monGen(last))} atlyginimą mokate {monAcc(start)}</b>, todėl perėjimo dieną jis dar neišmokėtas. Iš bruto atėmėme mokesčius
-              (GPM ir Sodros įmokas) – gavome sumą į rankas. Jai bus sukurti išmokėjimai {monGen(start)} mėnesiui.</>
-            : <><b>{cap(monGen(last))} atlyginimą mokate dar {monAcc(last)}</b>, todėl neišmokėta lieka tik tai, ko pagal sumas trūksta.</>}
-          {ahead > 0 && <> Pagal GPM313 ir Sodros skirtumą jau išmokėta <b>{money(ahead)}</b> daugiau – tikėtina, avansai ar atostoginiai už paskutinį mėnesį.
-            {Number(c.advance_unassigned) > 0 ? <> Kam ir kiek – iš ataskaitų nustatyti negalime: <b>įrašykite stulpelyje „Jau išmokėta“</b>.</> : <> Priskyrėme pagal sumas – patikrinkite.</>}</>}
-          {c.arrears_unassigned && <> Dar <b>{money(c.arrears_unassigned.gross)}</b> (bruto) už {c.arrears_unassigned.months.join(", ")} neišmokėta, bet suma nesutampa
-            su jokiu darbuotoju – jei ji dar neišmokėta, padidinkite „Neišmokėta“ tiems, kuriems priklauso.</>}
-          {ahead < 0 && <> Pagal GPM313 ir Sodros skirtumą išmokėta <b>{money(-ahead)}</b> mažiau – priskyrėme tiems, kuriems tą mėnesį trūko (pagal sumas), stulpelyje „Anksčiau neišmokėta“ (į rankas).</>}
-          {c.advance_pct && <> Avansas pasiūlytas pagal DU nustatymus – <b>{c.advance_pct} %</b> nuo grynojo. Jei mokate kitaip – pataisykite.</>}
-
-          {" "}Į rankas apskaičiuota apytiksliai – tiksliai rasite ankstesnės programos žiniaraštyje.
+        <Typography sx={{ fontSize: 13, color: "text.secondary", mb: 1.5, lineHeight: 1.55 }}>
+          {nextMonth
+            ? <>{cap(monGen(last))} atlyginimą mokate {monAcc(start)}, o DokSkenas DU skaičiuos nuo {monGen(start)}. Jei jo dar neišmokėjote –
+              DokSkenas sukurs išmokėjimą {monGen(start)} mėnesiui ir įtrauks jį į {start} GPM313.</>
+            : <>{cap(monGen(last))} atlyginimą mokate dar {monAcc(last)}, todėl neišmokėta lieka tik tai, ko pagal sumas trūksta.</>}
         </Typography>
+        {nextMonth && <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap", mb: 1.5 }}>
+          {choice("no", "Dar neišmokėjau", "išmokėsiu per DokSkenas")}
+          {choice("paid", `Jau išmokėjau ${monAcc(start)}`, "ankstesnėje programoje")}
+          {choice("part", `Išmokėjau dalį ${monAcc(last)}`, "pvz. avansą")}
+        </Box>}
+        {mode === "paid" && <Alert severity="success" sx={{ mb: 1.5, "& .MuiAlert-message": { fontSize: 12.5 } }}>
+          Gerai – sumos lieka (jos reikalingos {start} GPM313 ir SAM), o DokSkenas jų antrą kartą nemokės:
+          po patvirtinimo „Išmokėjimuose“ pažymėkite juos kaip išmokėtus (data – kada išmokėjote).</Alert>}
+        {Object.keys(calc).length > 0 && <Typography component="div" sx={{ mb: 1, px: 1.5, py: 1, borderRadius: 2, fontSize: 12.5, lineHeight: 1.5,
+          bgcolor: estimated ? "#FFFAEB" : "#F6FEF9", color: estimated ? "#B54708" : "#067647" }}>
+          {estimated
+            ? <>Sodra {monGen(last)} duomenų dar neturi (atsiras po {dayjs(data.du_start).format("MM")}-15) – kai kurių bruto paėmėme pagal algą.
+              Jei kas nors sirgo, atostogavo ar gavo priedų – pataisykite pagal ankstesnės programos žiniaraštį.</>
+            : <>Bruto – iš Sodros {monGen(last)} duomenų, mokesčiai apskaičiuoti pagal NPD ir pensijų kaupimą. Jei ankstesnės programos
+              žiniaraštyje suma į rankas kita – pataisykite.</>}
+        </Typography>}
+        {notes.length > 0 && <Box component="ul" sx={{ m: 0, mb: 1, pl: 2.25, fontSize: 12.5, color: "#344054", "& li": { mb: 0.3 } }}>
+          {notes.map((x, k) => <li key={k}>{x}</li>)}</Box>}
         {people.length > 20 && <TextField size="small" placeholder="Ieškoti darbuotojo" value={q} onChange={(e) => setQ(e.target.value)}
           sx={{ width: 260, mb: 1, "& input": { fontSize: 13 } }} />}
         <Table size="small" sx={{ "& td, & th": { fontSize: 13, px: 1 } }}>
           <TableHead><TableRow>
-            <TableCell>Darbuotojas</TableCell><TableCell align="right">{cap(monGen(last))} DU (bruto)</TableCell>
-            <TableCell align="right">Į rankas (apsk.)</TableCell>
+            <TableCell>Darbuotojas</TableCell><TableCell align="right">{cap(monGen(last))} bruto</TableCell>
+            <TableCell align="right">Mokesčiai</TableCell>
             {hasArr && <TableCell align="right">Anksčiau neišmokėta</TableCell>}
-            <TableCell align="right">Jau išmokėta</TableCell>
-            <TableCell align="right">Neišmokėta</TableCell>
+            {showAdv && <TableCell align="right">Jau išmokėta</TableCell>}
+            <TableCell align="right">Liko išmokėti į rankas</TableCell>
           </TableRow></TableHead>
           <TableBody>
             {shown.map((p) => (
-              <UnpaidRow key={p.id} p={p} x={calc[p.person_code]} r={rows[p.id] || EMPTY_ROW} hasArr={hasArr} locked={locked}
+              <UnpaidRow key={p.id} p={p} x={calc[p.person_code]} r={rows[p.id] || EMPTY_ROW} hasArr={hasArr} showAdv={showAdv} locked={locked}
                 onAdvance={onAdvance} onUnpaid={onUnpaid} />
             ))}
             <TableRow sx={{ "& td": { fontWeight: 700, borderBottom: 0 } }}>
-              <TableCell colSpan={hasArr ? 4 : 3}>Iš viso</TableCell>
-              <TableCell align="right">
+              <TableCell colSpan={hasArr ? 4 : 3}>{nextMonth ? `${cap(monAcc(start))} išmokėsite` : "Iš viso"}
+                <Typography component="span" sx={{ fontSize: 12, fontWeight: 400, color: "text.secondary", ml: 1 }}>({people.length} darb.)</Typography></TableCell>
+              {showAdv && <TableCell align="right">
                 {money(advTotal)}
                 {ahead > 0 && <Typography sx={{ fontSize: 11.5, fontWeight: 400, color: Math.abs(advTotal - ahead) <= 1 ? "success.main" : "warning.dark" }}>
                   {Math.abs(advTotal - ahead) <= 1 ? "✓ sutampa su skirtumu" : `paskirstyta ${money(advTotal)} iš ${money(ahead)}`}</Typography>}
-              </TableCell>
+              </TableCell>}
               <TableCell align="right">{money(total)}</TableCell>
             </TableRow>
           </TableBody>
         </Table>
         {c.months?.length > 0 && <Box sx={{ mt: 1.5 }}>
-          <Typography sx={{ fontSize: 12.5, fontWeight: 600 }}>Kaip patikrinome: kiek kas mėnesį išmokėta ir už kurį mėnesį</Typography>
-          <Typography sx={{ fontSize: 12, color: "text.secondary", mt: 0.25 }}>
-            Jei sumos sutampa – atlyginimai išmokėti laiku ir skolų nėra. Skirtumas rodo avansus, skolas ar kitas išmokas.</Typography>
-          <UnpaidMonths months={c.months} />
+          <Button size="small" onClick={() => setMore((v) => !v)} endIcon={more ? <ExpandLessIcon /> : <ExpandMoreIcon />}
+            sx={{ textTransform: "none", fontSize: 12.5, px: 0 }}>Kaip patikrinome (kiek kas mėnesį išmokėta)</Button>
+          <Collapse in={more}>
+            <Typography sx={{ fontSize: 12, color: "text.secondary", mt: 0.25 }}>
+              Jei sumos sutampa – atlyginimai išmokėti laiku ir skolų nėra. Skirtumas rodo avansus, skolas ar kitas išmokas.</Typography>
+            <UnpaidMonths months={c.months} />
+          </Collapse>
         </Box>}
       </DialogContent>
       <DialogActions sx={{ px: 3, pb: 2, gap: 1, flexWrap: "wrap" }}>
-        {!locked && <Button size="small" onClick={noAdvances} sx={{ textTransform: "none" }}>Nieko neišmokėta iš anksto</Button>}
         {!locked && <Button size="small" disabled={busy} onClick={() => onAction({ action: "unpaid_reset" }).then((d) => d && onClose())}
           sx={{ textTransform: "none", mr: "auto" }}>Atkurti apskaičiuotas</Button>}
         <Button onClick={onClose} sx={{ textTransform: "none" }}>{locked ? "Uždaryti" : "Atšaukti"}</Button>
