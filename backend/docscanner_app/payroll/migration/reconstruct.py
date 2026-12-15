@@ -518,8 +518,8 @@ def build(parsed_list, force_lag=None, manual=None, known=None):
             gpm = g["G6"] + g["G7"]
             known = src in r.income_months
             late = ZERO                                 # permoka = vėliau išmokėta anksčiau trūkusi suma (ne liga)
-            if known and diff < -TOL and g["G5"] > 0:
-                debt += -diff
+            if known and diff < -TOL and (g["G5"] > 0 or src not in r.paid_same_month):
+                debt += -diff                           # ir visai neišmokėtas mėnuo (GPM313 be DU) - išmokamas vėliau
             elif known and diff > TOL and debt > TOL:
                 late = min(debt, diff)
                 debt -= late
@@ -565,4 +565,19 @@ def build(parsed_list, force_lag=None, manual=None, known=None):
             for e in r.employees.values():
                 if any(v > 0 for v in e.income.values()):
                     e.npd_none = True
+    # praėjusių metų GPM312: DU (01) GPM lygiai 20 % - NPD netaikytas (kita darbovietė ar prašymas) - laikome, kad ir
+    # šiais metais (kortelėje galima pakeisti)
+    cur = max((y for e in r.employees.values() for (y, _) in e.income), default=None)
+    prev = max((y for y in (r.gpm312 or {}) if cur and y < cur), default=None)
+    if prev:
+        sums = {}
+        for x in r.gpm312[prev]:
+            if x.get("income_code") == "01" and x.get("code"):
+                a_, g_ = sums.get(x["code"], (ZERO, ZERO))
+                sums[x["code"]] = (a_ + Decimal(str(x["amount"])), g_ + Decimal(str(x["gpm"])))
+        for code, (amt, g_) in sums.items():
+            e = r.employees.get(code)
+            if e and e.npd_none is None and amt > 0 and abs(g_ - (amt * Decimal("0.20")).quantize(Decimal("0.01"))) <= Decimal("0.5"):
+                e.npd_none = True
+                e.npd_none_src = f"{prev} m. GPM312"
     return r

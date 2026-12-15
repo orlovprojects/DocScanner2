@@ -2908,8 +2908,21 @@ def gpm313_totals(company, year, month):
                         "jei DokSkene šį mėnesį išmokėjote dar ką nors")
     before_ym = (mig.du_start.year - (mig.du_start.month == 1), (mig.du_start.month - 2) % 12 + 1) if mig else None
     tracked = _hist_tracks_unpaid()
+    # paskutinio mėnesio prieš perėjimą DU dalis, kurią ankstesnė programa jau išmokėjo: jei ne paskutinio mėnesio
+    # GPM313 (avansas - matosi GPM313 ir Sodros skirtume „paid_ahead“), vadinasi išmokėta jau perėjimo mėnesį -
+    # ją deklaruoja DokSkenas šio mėnesio GPM313 (kitaip, pvz. visą lapkričio DU išmokėjus gruodžio pradžioje,
+    # gruodžio GPM313 jo neturėtų)
+    du_month = bool(mig) and (year, month) == (mig.du_start.year, mig.du_start.month) and paid_last != f"{year}-{month:02d}"
+    ahead_before = max(Decimal(str(((mig.summary or {}).get("unpaid_calc") or {}).get("paid_ahead") or "0")), Decimal("0")) \
+        if mig else Decimal("0")
+    paid_early = []                                   # (pajamos, GPM) - išmokėta ankstesnėje programoje
     for h in PayrollHistoryMonth.objects.filter(company=company, paid_year=year, paid_month=month).select_related("employee"):
         un_inc, un_gpm = (h.unpaid_income, h.unpaid_gpm) if tracked else (Decimal("0"), Decimal("0"))
+        if tracked and du_month and (h.year, h.month) == before_ym:
+            # paskutinio mėnesio DU: neišmokėta dalis - kai išmokės (unpaid_paid_parts), išmokėta - žr. žemiau
+            if h.income - un_inc > Decimal("0.01") or h.gpm - un_gpm > Decimal("0.01"):
+                paid_early.append((h.income - un_inc, h.gpm - un_gpm))
+            continue
         if tracked and h.payment_id:
             # dalis, išmokėta dar ankstesnėje programoje (avansas) - ją jau deklaravo ankstesnė programa
             if h.income - un_inc <= Decimal("0.01") and h.gpm - un_gpm <= Decimal("0.01"):
@@ -2932,6 +2945,18 @@ def gpm313_totals(company, year, month):
             g6 += h.gpm - un_gpm
         else:
             g7 += h.gpm - un_gpm
+    early_inc = sum((x[0] for x in paid_early), Decimal("0"))
+    if early_inc > ahead_before + Decimal("0.01"):
+        # avansu (paskutinio mėnesio GPM313) deklaruota tik ahead_before - likusi dalis išmokėta šį mėnesį
+        k = (early_inc - ahead_before) / early_inc
+        g5 += (early_inc * k).quantize(Decimal("0.01"))
+        g_early = (sum((x[1] for x in paid_early), Decimal("0")) * k).quantize(Decimal("0.01"))
+        if (st.salary_day or 10) <= 15:
+            g6 += g_early
+        else:
+            g7 += g_early
+        warnings.append(f"Įtraukta {(early_inc * k).quantize(Decimal('0.01'))} € {before_ym[0]}-{before_ym[1]:02d} DU, kurį ankstesnė "
+                        f"programa išmokėjo jau {year}-{month:02d} (perėjime nurodyta kaip išmokėta)")
     # neišmokėta perėjimo dieną / skola darbuotojui: į GPM313 - tą mėnesį, kai FAKTIŠKAI išmokėta (banko išrašas ar žyma)
     for income, gpm, day, *_ in unpaid_paid_parts(company, year, month):
         g5 += income

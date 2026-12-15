@@ -1742,6 +1742,7 @@ def analyze(m):
             twin.save()
         p.delete()
 
+    gpm_calc_all = _safe(lambda: _gpm_ytd_calc(r, s, npd_status, _late_months(r, unpaid_calc), m), {})
     starts = [e.start for e in r.employees.values() if e.start]
     company_start = min(starts) if starts else None
     sam_need, g313_need = _required_months(m, company_start, "full")      # DU: istorija nuo praeitų metų spalio
@@ -1804,7 +1805,11 @@ def analyze(m):
         "s29_missing": s29_missing,
         "du_start": s.isoformat(), "gap_mode": m.gap_mode, "lag": r.lag,
         "lag_guessed": bool(getattr(r, "lag_guessed", False)), "unpaid_calc": unpaid_calc,
-        "gpm_ytd_calc": _safe(lambda: _gpm_ytd_calc(r, s, npd_status, _late_months(r, unpaid_calc), m), {}),
+        "gpm_ytd_calc": gpm_calc_all,
+        "gpm_check": _safe(lambda: _gpm_check(r, m, npd_status, dict(gpm_calc_all, _src="gpm312" if _gpm312_cover(r, m)[1]
+                                                                    else "calc"), _late_months(r, unpaid_calc)),
+                           {"needed": False}),
+        "last_month": _safe(lambda: _last_month_rows(r, m, npd_status) if r.lag == 1 else {}, {}),
         # GPM nuo sausio skaičiuojamas iš įkeltų GPM313: iki kurio mėnesio ir kurių šių metų dar trūksta
         "gpm313_until": (lambda ks: f"{ks[-1][0]}-{ks[-1][1]:02d}" if ks else None)(
             sorted(k for k in r.gpm313 if k[0] == s.year and k < (s.year, s.month))),
@@ -2394,6 +2399,13 @@ def vdu_auto(m, p):
             income = Decimal(inc) if inc is not None else None
             if income is None and units > 0:                # dirbo, bet pajamų nėra - trūksta S50 / SAM
                 missing.append(ym)
+            elif income is not None and income <= 0 and units > 0:
+                # Sodroje 0 € - tą mėnesį nedirbo (nemokamos atostogos, nedarbingumas be S15 ir pan.):
+                # dirbtų dienų nėra, į VDU mėnuo neįeina (ne 0 € / 22 d.)
+                why = "pajamų Sodroje nėra – nedirbo"
+                excluded += days_n
+                reasons[why] = reasons.get(why, 0) + days_n
+                units, days_n, hours_n = ZERO, 0, ZERO
             months.append({"ym": ym, "y": y, "mo": mo, "income": income,
                            "units": units, "norm": norm, "excluded": excluded, "reasons": reasons,
                            "days": days_n, "hours": hours_n, "partial": (lo, hi) != (first, last)})
@@ -2440,7 +2452,20 @@ def vdu_auto(m, p):
         value = _q(sum((x["adj"] for x in used), ZERO) / total_units)
         rates = sorted(x["rate"] for x in used)
         median = rates[len(rates) // 2]
+        full_inc = [x["income"] for x in used if not x["excluded"] and not x["partial"]]
+        # visi pilni mėnesiai su vienodomis pajamomis - nebuvimų nebuvo; skirtumas nuo algos = algos pakeitimas
+        # (pvz. įvesta nauja alga nuo perėjimo), ne VDU klaida
+        stable = len(full_inc) >= 2 and max(full_inc) - min(full_inc) <= max(full_inc) * Decimal("0.01")
         for x in used:
+            if hourly:
+                # valandinis atlygis / suminė: Sodroje tik pajamos, dirbtų valandų nėra - kalendoriaus norma tik spėjimas
+                # (pvz. 1153 € / 176 val. = 6,55, nors dirbo 151 val. po 7,61) - valandas būtina patikrinti
+                x["flag"] = (f"dirbtų valandų Sodroje nėra – paėmėme pagal kalendorių ({_q(x['units'])} val.). "
+                             "Įrašykite faktiškai dirbtas valandas iš senos programos")
+                flags.append(f"{x['ym']}: {x['flag']}")
+                continue
+            if stable and x["income"] in full_inc:
+                continue
             k, hi_k, lo_k = ratio(x, median)
             pct = int(((k - 1) * 100).quantize(Decimal("1")))
             if k > hi_k:
@@ -2856,6 +2881,14 @@ def confirm(m, user, strict=True):
             problems.append(f"{p.first_name} {p.last_name}: {', '.join(miss)}")
     if problems:
         raise ValueError("Trūksta duomenų – " + "; ".join(problems[:8]))
+    summ = m.summary or {}
+    chk = (summ.get("choices") or {}).get("checked") or {}
+    gc = summ.get("gpm_check") or {}
+    if strict and gc.get("needed") and not gc.get("auto_ok") and not chk.get("gpm"):
+        raise ValueError("Sutikrinkite „GPM nuo sausio“ su ankstesne programa (Ką reikia padaryti)")
+    if strict and summ.get("last_month") and m.people.filter(include=True, employed=True).exists() and not chk.get("unpaid"):
+        raise ValueError("Sutikrinkite paskutinio mėnesio DU su ankstesnės programos žiniaraščiu (Ką reikia padaryti)")
+    last_over = (summ.get("choices") or {}).get("last_month") or {}
     s = m.du_start
     last_y, last_m = _month_add(s.year, s.month, -1)
     lag = r.lag if r.lag is not None else 1
@@ -2952,14 +2985,25 @@ def confirm(m, user, strict=True):
                 gpm = gpm_exact[(py, pm)][code]
             elif p.npd_mode == "none":
                 gpm = _q(inc * Decimal("0.20"))
-            elif tail and (py, pm) not in gpm_by_paid:     # GPM313 dar nėra - pagal NPD
-                P = _params(date(y, mo, 1))
-                gpm = _gpm_std(inc, P) if P is not None else _q(inc * Decimal("0.20"))
+            elif (py, pm) not in gpm_by_paid:
+                # išmokėjimo mėnesio GPM313 dar nėra (pvz. lapkričio DU, išmokamas gruodį - perėjimo mėnesį): GPM pagal
+                # NPD formulę, ne GPM313 dalis (kitaip 0 € ir gruodžio GPM313 / GPM312 be šio GPM).
+                # Tos pačios pajamos kaip praėjusį mėnesį - tas pats GPM, kaip skaičiavo ankstesnė programa (jos NPD).
+                pv = _month_add(y, mo, -1)
+                if hist and hist.income.get(pv) == inc and (code, *pv) in gpm_alloc and p.npd_mode != "none":
+                    gpm = gpm_alloc[(code, *pv)]
+                else:
+                    P = None if p.npd_mode == "none" else _params(date(y, mo, 1))
+                    gpm = _gpm_std(inc, P) if P is not None else _q(inc * Decimal("0.20"))
             elif (code, y, mo) in gpm_alloc and (py, pm) == paid_month(hist, y, mo):
                 gpm = gpm_alloc[(code, y, mo)]          # likutis pagal GPM su NPD
             else:
                 total = paid_total[(py, pm)]
                 gpm = _q(gpm_by_paid.get((py, pm), ZERO) * inc / total) if total else ZERO
+            lmo = last_over.get(code) if (y, mo) == (last_y, last_m) and lag == 1 else None
+            if lmo:                                     # paskutinis mėnuo - kaip ankstesnės programos žiniaraštyje
+                inc = Decimal(lmo["gross"]) if lmo.get("gross") else inc
+                gpm = Decimal(lmo["gpm"]) if lmo.get("gpm") else gpm
             wd, wh = _worked_from(y, mo, p.start_date, p.end_date)
             defaults = {"company": m.company, "income": inc, "gpm": gpm, "paid_year": py, "paid_month": pm,
                         "worked_days": wd, "worked_hours": wh, "source": "sam"}
@@ -3582,6 +3626,122 @@ def _dec_in(v):
 
 
 CHECK_KEYS = ("salary", "unpaid", "vacation", "gone", "sickpay", "gpm")
+
+
+def _gpm_check(r, m, npd_status, gpm_calc, late):
+    """
+    „GPM nuo sausio“ sutikrinimas: kiekvienam (ir išėjusiems), kam šiais metais iki perėjimo kas nors išmokėta -
+    išmokėta bruto ir GPM (pagal IŠMOKĖJIMO datą). Reikia metinei GPM312. auto_ok - abejonių nėra (GPM312 sutampa
+    arba kiekvieno mėnesio GPM313 išskaidytas tiksliai) - sutikrinti nebūtina.
+    """
+    s = m.du_start
+    if s.month == 1:
+        return {"needed": False}
+    paid = _paid_month_fn(r)
+    income = defaultdict(lambda: ZERO)
+    for code, e in r.employees.items():
+        for (y, mo), v in e.income.items():
+            if v <= 0 or (code, y, mo) in late:
+                continue
+            k = paid(e, y, mo)
+            if k[0] == s.year and k < (s.year, s.month):
+                income[code] += v
+    people = {p.person_code: p for p in m.people.filter(include=True)}
+    rows = []
+    for code, inc in income.items():
+        p = people.get(code)
+        e = r.employees.get(code)
+        if p is None or not inc:
+            continue
+        mode, _ = _npd_verdict(npd_status.get(code) or {})
+        src = ("edited" if p.gpm_ytd is not None else "gpm312" if (gpm_calc.get("_src") == "gpm312")
+               else "none" if (e and e.npd_none) or mode == "none" else "calc")
+        rows.append({"code": code, "name": f"{p.first_name} {p.last_name}".strip(), "id": p.id, "employed": p.employed,
+                     "end_date": str(p.end_date) if p.end_date else None, "income": str(_q(inc)),
+                     "gpm": gpm_calc.get(code), "src": src})
+    rows.sort(key=lambda x: (not x["employed"], x["name"]))
+    to = date(s.year, s.month, 1) - timedelta(days=1)
+    try:
+        _, exact = _npd_detect(r)
+    except Exception:                                   # noqa: BLE001
+        exact = {}
+    months = [k for k, g in r.gpm313.items() if k[0] == s.year and k < (s.year, s.month) and g["G6"] + g["G7"] > 0]
+    check = _gpm312_check(r, m) if hasattr(r, "gpm312") else None
+    use312 = bool(_gpm312_cover(r, m)[1]) if check else False
+    auto = use312 or len(rows) <= 1 or (bool(months) and all(k in exact for k in months))
+    g313 = sum((r.gpm313[k]["G6"] + r.gpm313[k]["G7"] for k in months), ZERO)
+    return {"needed": bool(rows), "auto_ok": auto, "from": f"{s.year}-01-01", "to": str(to), "people": rows,
+            "g313_gpm": str(g313), "use312": use312}
+
+
+def _last_month_rows(r, m, npd_status):
+    """
+    Paskutinio mėnesio prieš perėjimą DU, išmokamas perėjimo mėnesį (lag 1) - pateks į pirmą GPM313: bruto (Sodra),
+    GPM (tos pačios pajamos kaip ankstesnį mėnesį - tas pats GPM kaip skaičiavo ankstesnė programa; kitaip - pagal NPD),
+    darbuotojo Sodra. -> {kodas: {gross, gpm, sodra, pension}}
+    """
+    s = m.du_start
+    ly, lm = _month_add(s.year, s.month, -1)
+    pv = _month_add(ly, lm, -1)
+    try:
+        alloc = _gpm_alloc(r, _paid_month_fn(r), lambda c: bool(r.employees[c].npd_none)
+                           or _npd_verdict(npd_status.get(c) or {})[0] == "none")
+    except Exception:                                   # noqa: BLE001
+        alloc = {}
+    out = {}
+    for code, e in r.employees.items():
+        inc = e.income.get((ly, lm))
+        if not inc or inc <= 0:
+            continue
+        none = bool(e.npd_none) or _npd_verdict(npd_status.get(code) or {})[0] == "none"
+        if e.income.get(pv) == inc and (code, *pv) in alloc:
+            gpm = alloc[(code, *pv)]
+        else:
+            P = None if none else _params(date(ly, lm, 1))
+            gpm = _gpm_std(inc, P) if P is not None else _q(inc * Decimal("0.20"))
+        rate = EMPLOYEE_RATE + (PENSION_RATE if e.pension else ZERO)
+        out[code] = {"gross": str(inc), "gpm": str(gpm), "sodra": str(_q(inc * rate / 100)), "pension": bool(e.pension)}
+    return out
+
+
+def set_gpm_ytd(m, items):
+    """„GPM nuo sausio“ dialogas: {id: suma | null} - null grąžina apskaičiuotą."""
+    _editable(m)
+    for pid, v in (items or {}).items():
+        p = m.people.filter(id=int(pid)).first()
+        if p is None:
+            continue
+        p.gpm_ytd = _q(Decimal(str(v).replace(",", ".").replace(" ", ""))) if v not in (None, "") else None
+        edited = set(p.edited or [])
+        (edited.add if p.gpm_ytd is not None else edited.discard)("gpm_ytd")
+        p.edited = sorted(edited)
+        p.save(update_fields=["gpm_ytd", "edited"])
+
+
+def set_last_month(m, items):
+    """Paskutinio mėnesio DU kaip žiniaraštyje: {kodas: {gross, gpm}} - pateks į pirmą GPM313 ir GPM312."""
+    _editable(m)
+    s = dict(m.summary or {})
+    ch = dict(s.get("choices") or {})
+    cur = dict(ch.get("last_month") or {})
+    for code, v in (items or {}).items():
+        v = v or {}
+        rec = {}
+        for k in ("gross", "gpm"):
+            x = v.get(k)
+            if x not in (None, ""):
+                d = _q(Decimal(str(x).replace(",", ".").replace(" ", "")))
+                if d < 0:
+                    raise ValueError("Suma negali būti neigiama")
+                rec[k] = str(d)
+        if rec:
+            cur[str(code)] = rec
+        else:
+            cur.pop(str(code), None)
+    ch["last_month"] = cur
+    s["choices"] = ch
+    m.summary = s
+    m.save(update_fields=["summary", "updated_at"])
 
 
 def set_checked(m, key, value=True):

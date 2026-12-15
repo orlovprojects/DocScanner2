@@ -1901,6 +1901,11 @@ class PayrollMigrationView(PayrollCompanyMixin, APIView):
                 ms.set_unpaid(m, request.data.get("items") or {})
             elif a == "unpaid_reset":
                 ms.reset_unpaid(m)
+            elif a == "gpm_set":                        # „GPM nuo sausio“ sutikrinimas: {id: suma | null}
+                ms.set_gpm_ytd(m, request.data.get("items") or {})
+                ms.analyze_async(m)
+            elif a == "last_month_set":                 # paskutinio mėn. DU kaip žiniaraštyje: {kodas: {gross, gpm}}
+                ms.set_last_month(m, request.data.get("items") or {})
             elif a == "gpm312_use":                     # GPM312 iš ankstesnės programos: naudoti ar skaičiuoti iš GPM313
                 ms.set_gpm312_use(m, bool(request.data.get("use")))
             elif a == "set_lag":                        # kada išmokamas DU (kai iš ataskaitų nenustatoma)
