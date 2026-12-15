@@ -929,6 +929,14 @@ def _recalculate_run(run):
     run_warnings = []
     if P.has_preliminary:
         run_warnings.append(f"Laikini parametrai: {', '.join(sorted(P.preliminary_keys))}")
+    # gruodžio DU likutis išmokamas sausį (iki kito mėn. salary_day) -> GPM / NPD pagal kitų metų parametrus
+    P_gpm = None
+    if run.month == 12:
+        P_gpm = get_params(date(run.year + 1, 1, 1))
+        if P_gpm.mma != P.mma or P_gpm.gpm_threshold_1_amount != P.gpm_threshold_1_amount:
+            run_warnings.append(f"Gruodžio DU išmokamas {run.year + 1} m. sausį, todėl GPM ir NPD apskaičiuoti pagal "
+                                f"{run.year + 1} m. dydžius (MMA {P_gpm.mma} €). Jei visą gruodžio DU išmokėsite dar gruodį – "
+                                f"GPM turėtų būti pagal {run.year} m. dydžius")
 
     employees = Employee.objects.filter(company=run.company).filter(
         contracts__start_date__lte=last).distinct()
@@ -939,7 +947,7 @@ def _recalculate_run(run):
         inp, contract = build_employee_input(run, emp, settings)
         if inp is None:
             continue
-        res = calculate_employee_month(P, inp)
+        res = calculate_employee_month(P, inp, P_gpm)
 
         if inp.employed_to and contract.termination_date and not any(l.code == "ISE" for l in res.lines):
             months, approx = severance_estimate(contract, res.daily_vdu)
@@ -987,7 +995,8 @@ def _recalculate_run(run):
             calc_snapshot={
                 "worked_days": ts.worked_days, "worked_hours": str(ts.worked_hours),
                 "scheduled_days": ts.scheduled_days, "limits_used": {k: str(v) for k, v in res.limits_used.items()},
-                "params_date": str(first), "insured_fraction": str(inp.insured_fraction),
+                "params_date": str(first), "gpm_params_date": str(P_gpm.on_date if P_gpm else first),
+                "insured_fraction": str(inp.insured_fraction),
                 "vsd_base": str(t.vsd_base), "cap_reached": t.cap_reached,
                 "sdup_hours": str(res.sdup_hours),
                 "income_exempt": str(res.tax_input.income_exempt),

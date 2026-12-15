@@ -1789,6 +1789,10 @@ def analyze(m):
         "du_start": s.isoformat(), "gap_mode": m.gap_mode, "lag": r.lag,
         "lag_guessed": bool(getattr(r, "lag_guessed", False)), "unpaid_calc": unpaid_calc,
         "gpm_ytd_calc": _safe(lambda: _gpm_ytd_calc(r, s, npd_status, _late_months(r, unpaid_calc), m), {}),
+        # GPM nuo sausio skaičiuojamas iš įkeltų GPM313: iki kurio mėnesio ir kurių šių metų dar trūksta
+        "gpm313_until": (lambda ks: f"{ks[-1][0]}-{ks[-1][1]:02d}" if ks else None)(
+            sorted(k for k in r.gpm313 if k[0] == s.year and k < (s.year, s.month))),
+        "gpm313_missing": [f"{s.year}-{mo:02d}" for mo in range(1, s.month) if (s.year, mo) not in r.gpm313],
         "analyze_v": ANALYZE_VERSION,
         "choices": _fresh_summary(m).get("choices") or {},     # vartotojo pasirinkimai - išlieka (ir pakeisti analizės metu)
         "resume": ({"prev_start": (m.history or [{}])[-1].get("du_start"),
@@ -2226,8 +2230,9 @@ MONTHS_GEN = ("sausio", "vasario", "kovo", "balandžio", "gegužės", "birželio
 
 def _clean_vdu_months(v):
     """
-    VDU pagal mėnesius - buhalterio įvestas mėnesio VDU (€/d. arba €/val.) vietoj apskaičiuoto iš Sodros:
-    {"2026-09": {"rate": "79,50"}} arba {"2026-08": {"ok": true}} - patikrinta, Sodros duomenys tinka. Tuščia -> None.
+    VDU pagal mėnesius - buhalterio įvesti duomenys vietoj apskaičiuotų iš Sodros:
+    {"2026-09": {"income": "1540", "days": "22"}} - uždarbis ir dirbtos dienos (valandos) iš senos programos;
+    {"2026-09": {"rate": "79,50"}} - senas formatas (mėnesio VDU €/d.); {"2026-08": {"ok": true}} - patikrinta, tinka.
     """
     if not isinstance(v, dict):
         return None
@@ -2245,6 +2250,19 @@ def _clean_vdu_months(v):
             if d <= 0 or d > Decimal("9999"):
                 raise ValueError(f"{ym}: neteisingas VDU „{x}“")
             clean["rate"] = str(d.quantize(Decimal("0.01")))
+        for key, top in (("income", Decimal("999999")), ("days", Decimal("31")), ("hours", Decimal("744"))):
+            x = row.get(key)
+            if x in (None, ""):
+                continue
+            try:
+                d = Decimal(str(x).replace(",", ".").replace(" ", ""))
+            except ArithmeticError:
+                raise ValueError(f"{ym}: neteisingas skaičius „{x}“")
+            if d < 0 or d > top:
+                raise ValueError(f"{ym}: neteisinga reikšmė „{x}“")
+            clean[key] = str(d.quantize(Decimal("0.01")))
+        if "income" in clean:
+            clean.pop("rate", None)                       # uždarbis + dienos pakeičia seną €/d. įrašą
         if row.get("ok"):
             clean["ok"] = True
         if clean:
@@ -2481,17 +2499,33 @@ def vdu_state(m, p):
         if gap is not None and x["ym"] not in gap:
             continue                                  # DokSkenas mėnuo - VDU iš DokSkenas
         e = edits.get(x["ym"]) or {}
-        days, hours = Decimal(x["days"]), Decimal(x["hours"])
+        a_days, a_hours = Decimal(x["days"]), Decimal(x["hours"])
+        a_units = a_hours if unit == "hour" else a_days
+        days = Decimal(e["days"]) if "days" in e else a_days
+        if "hours" in e:
+            hours = Decimal(e["hours"])
+        elif "days" in e and a_days > 0:
+            hours = _q(a_hours * days / a_days)          # pakeistos tik dienos - valandos proporcingai
+        else:
+            hours = a_hours
         units = hours if unit == "hour" else days
-        sodra_rate = (Decimal(x["income"]) / units) if x["income"] is not None and units > 0 else None
-        rate = Decimal(e["rate"]) if "rate" in e else sodra_rate
-        touched = bool(e.get("ok") or "rate" in e)
+        sodra_rate = (Decimal(x["income"]) / a_units) if x["income"] is not None and a_units > 0 else None
+        if "income" in e:
+            rate = (Decimal(e["income"]) / units) if units > 0 else None
+        elif "rate" in e:
+            rate = Decimal(e["rate"])
+        elif ("days" in e or "hours" in e) and x["income"] is not None:
+            rate = (Decimal(x["income"]) / units) if units > 0 else None
+        else:
+            rate = sodra_rate
+        edited = any(k in e for k in ("rate", "income", "days", "hours"))
+        touched = bool(e.get("ok") or edited)
         flag = None
         if not touched and units > 0:
             if x.get("flag"):
                 flag = x["flag"]
             elif x["income"] is None:
-                flag = "Sodroje šio mėnesio pajamų nėra – įveskite VDU iš senos programos"
+                flag = "Sodroje šio mėnesio pajamų nėra – įveskite mėnesio bruto (be atostoginių ir ligos) ir dirbtas dienas iš senos programos"
             elif hourly_pay:
                 flag = "VDU apskaičiuotas pagal valandas be viršvalandžių – patikrinkite senoje programoje"
         auto_flag = x.get("flag") or ("Sodroje šio mėnesio pajamų nėra" if x["income"] is None and units > 0 else None)
@@ -2502,7 +2536,8 @@ def vdu_state(m, p):
                      "sodra_rate": str(_q(sodra_rate)) if sodra_rate is not None else None,
                      "sodra_income": x["income"], "units": str(_q(units)), "days": str(days), "hours": str(_q(hours)),
                      "income": str(_q(inc)) if inc is not None else None, "excluded": x["excluded"],
-                     "edited": "rate" in e, "ok": bool(e.get("ok")), "flag": flag, "auto_flag": auto_flag})
+                     "auto_days": str(a_days), "auto_hours": str(_q(a_hours)),
+                     "edited": edited, "ok": bool(e.get("ok")), "flag": flag, "auto_flag": auto_flag})
         if inc is not None and units > 0:
             tot_inc += inc
             tot_units += units
@@ -3170,11 +3205,43 @@ def payroll_control_amounts(company):
 # Excel šablonas
 # ============================================================
 
-def export_excel(m):
+def excel_kind(m):
+    """„short“ - įkeltos Sodros ataskaitos (tik patikslinimai), „full“ - be ataskaitų (viskas Excel)."""
+    if m.mode == "sdup":
+        return "full"
+    forms = set(m.files.values_list("form", flat=True))
+    return "short" if forms & {"S29", "S50", "SAM"} else "full"
+
+
+def export_excel(m, kind=None):
     """Šablone - tik dirbantys (nebedirbantys perkeliami automatiškai iš ataskaitų)."""
-    from .excel import export
+    from .excel import export, export_short
     people = [p for p in m.people.all() if p.include and p.employed]
     summ = m.summary or {}
+    if (kind or excel_kind(m)) == "short":
+        calc = (summ.get("unpaid_calc") or {}).get("people") or {}
+        sc = summ.get("salary_check") or {}
+        gpm_calc = summ.get("gpm_ytd_calc") or {}
+        use312 = bool((summ.get("gpm312_check") or {}).get("use"))
+        rows, yms = [], set()
+        for p in people:
+            chk = sc.get(p.person_code)
+            hint = (chk["reason"] if chk and p.base_amount is not None and "base_amount" not in (p.edited or [])
+                    and _q(p.base_amount) == _q(Decimal(str(chk.get("suggested") or 0))) else None)
+            v = _safe(lambda: vdu_state(m, p), None)
+            vdu = None
+            if v:
+                vdu = {"unit": v.get("effective_unit"), "months": {}}
+                for x in v.get("rows") or []:
+                    vdu["months"][x["ym"]] = {"income": x["income"], "days": x["days"], "hours": x["hours"],
+                                              "flag": x.get("flag")}
+                    yms.add(x["ym"])
+            rows.append({"p": p, "salary_hint": hint,
+                         "unpaid_estimated": bool((calc.get(p.person_code) or {}).get("estimated"))
+                                             and "unpaid_amount" not in (p.edited or []),
+                         "vdu": vdu,
+                         "gpm": gpm_calc.get(p.person_code), "gpm_estimated": bool(summ.get("gpm_split_estimated"))})
+        return export_short(rows, du_start=m.du_start, with_gpm=not use312 and bool(gpm_calc), vdu_yms=sorted(yms))
     return export(people, m.mode, du_start=m.du_start, salary_check=summ.get("salary_check") or {},
                   summed_start=summed_default_start(m) if m.mode != "sdup" else None)
 
@@ -3199,14 +3266,55 @@ def import_excel(m, file_obj):
         else:
             upd += 1
         edited = set(p.edited or [])
+        vin = rec.pop("vdu_in", None)
         if rec.get("lpk_code"):
             rec["lpk4"] = rec["lpk_code"][:4]
         for k, v in rec.items():
             setattr(p, k, v)
             edited.add(k)
+        if vin and p.pk:
+            try:
+                if _apply_vdu_excel(m, p, vin):
+                    edited.add("vdu_months")
+            except ValueError as e:
+                errors.append(f"{p.first_name} {p.last_name}: {e}")
         p.edited = sorted(edited)
         p.save()
     return upd, new, errors
+
+
+def _apply_vdu_excel(m, p, vin):
+    """
+    Excel VDU pagal mėnesius {ym: {income, days, hours}} -> p.vdu_months (uždarbis ir dirbtas laikas).
+    Įrašoma tik tai, kas skiriasi nuo šiuo metu naudojamų reikšmių (nepakeistus mėnesius paliekame automatinius).
+    """
+    st = vdu_state(m, p)
+    if not st:
+        return False
+    months = dict(getattr(p, "vdu_months", None) or {})
+    changed = False
+    for row in st.get("rows") or []:
+        x = vin.get(row["ym"])
+        if not x:
+            continue
+        cur = {"income": row.get("income"), "days": row.get("days"), "hours": row.get("hours")}
+        new = {}
+        for k in ("income", "days", "hours"):
+            if x.get(k) is None:
+                continue
+            if cur[k] is None or abs(Decimal(str(x[k])) - Decimal(str(cur[k]))) >= Decimal("0.01"):
+                new[k] = str(x[k])
+        if not new:
+            continue
+        rec = {k: v for k, v in (months.get(row["ym"]) or {}).items() if k != "rate"}
+        rec.update(new)
+        if "income" not in rec and row.get("income") is not None and ("days" in new or "hours" in new):
+            rec["income"] = str(row["income"])            # pakeistas tik dirbtas laikas - uždarbis kaip buvo
+        months[row["ym"]] = rec
+        changed = True
+    if changed:
+        p.vdu_months = _clean_vdu_months(months)
+    return changed
 
 
 # ============================================================

@@ -24,8 +24,7 @@ PARAMETERS = [
     ("MVA", D("7.05"), Y2026, Y2026_END, False, "LRV nutarimas, MVA 2026"),
     ("MVA", D("7.61"), Y2027, None, False, "LRV nutarimas Nr. 509 (2026-07-01)"),
     ("VDU", D("2312.15"), Y2026, Y2026_END, False, "Draudžiamųjų pajamų dydis 2026"),
-    # LAIKINA: 2027 VDU bus patvirtintas gruodį su Sodros biudžetu
-    ("VDU", D("2312.15"), Y2027, None, True, "LAIKINA - pakeisti patvirtinus 2027 VDU"),
+    ("VDU", D("2522.15"), Y2027, None, False, "Socialinių fondų biudžetų 2027 m. rodiklių įstatymas (XVP-1986, Seimas 2026-12-10)"),
 
     # --- NPD ---
     ("NPD_MAX", D("747"), Y2026, None, False, "GPMĮ 20 str."),

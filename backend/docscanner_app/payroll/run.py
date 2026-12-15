@@ -300,7 +300,8 @@ def sdup_paid_hours(ts, study_paid=False):
     return hours
 
 
-def calculate_employee_month(P, inp):
+def calculate_employee_month(P, inp, P_gpm=None):
+    """P - priskaitymo mėnesio parametrai (Sodra, MMA, VDU); P_gpm - išmokėjimo metų (GPM, NPD), jei kiti."""
     warnings = []
     primary = sorted(inp.segments, key=lambda s: s.valid_from)[-1]
     # kiekviena diena - pagal tą dieną galiojusias sąlygas (sąlygos gali keistis vidury mėnesio)
@@ -314,10 +315,10 @@ def calculate_employee_month(P, inp):
 
     lines = _build_lines(inp, P, ts, primary, vdu.daily, warnings, vdu.hourly, vdu.bonus_part)
     ti, used = _tax_input(inp, P, lines, warnings)
-    taxes = calculate(P, ti)
+    taxes = calculate(P, ti, P_gpm)
     warnings.extend(taxes.notes)
     npd_base = ti.income_standard + ti.income_sick
-    npd_auto = min(calc_npd(npd_base, P, inp.npd_mode), npd_base)
+    npd_auto = min(calc_npd(npd_base, P_gpm or P, inp.npd_mode), npd_base)
     if inp.npd_override is not None and taxes.npd_total > npd_auto:
         warnings.append(f"NPD nustatytas ranka ({taxes.npd_total:.2f} €) didesnis nei pagal formulę ({npd_auto:.2f} €) – "
                         "metinėje deklaracijoje darbuotojui gali tekti primokėti GPM")

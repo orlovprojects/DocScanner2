@@ -14,6 +14,8 @@ Taisyklės (patikrinta 2026-09):
   (Sodra, „Aktuali informacija draudėjams 2026“). PSD, GAR, ILG lubos netaikomos.
 - SAM: A12 = round(A11 x P3). Darbdavio VSD koreguojamas centu, kad komponentų suma = SAM.
 - Grindys (MMA): priemoka iš darbdavio lėšų: 19,5 % + darbdavio VSD + ILG. GAR ir kaupimas - ne.
+- GPM / NPD - pagal IŠMOKĖJIMO metų parametrus (P_gpm): sausį išmokant praėjusių metų gruodžio DU taikomas
+  tik sausio NPD (VMI); Sodra - pagal priskaičiavimo mėnesio parametrus (P).
 """
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_HALF_UP
@@ -249,19 +251,20 @@ def calc_grindys(P, inp, r):
 # PAGRINDINĖ FUNKCIJA
 # ============================================================
 
-def calculate(P, inp):
+def calculate(P, inp, P_gpm=None):
     r = TaxResult()
+    Pg = P_gpm or P                                   # GPM / NPD - išmokėjimo metų parametrai
 
     # NPD
     npd_base = inp.income_standard + inp.income_sick
-    npd_calc = inp.npd_fixed if inp.npd_fixed is not None else calc_npd(npd_base, P, inp.npd_mode)
+    npd_calc = inp.npd_fixed if inp.npd_fixed is not None else calc_npd(npd_base, Pg, inp.npd_mode)
     r.npd_total = min(npd_calc, npd_base)
     r.npd_standard, r.npd_sick = split_npd(r.npd_total, inp.income_standard, inp.income_sick)
 
     # GPM
     taxable = max(inp.income_standard - r.npd_standard, ZERO) + inp.income_standard_no_npd
-    r.gpm = calc_gpm_standard(taxable, P, inp.progressive_request, inp.gpm_taxable_ytd)
-    r.gpm_sick = pct(max(inp.income_sick - r.npd_sick, ZERO), P.gpm_sick)
+    r.gpm = calc_gpm_standard(taxable, Pg, inp.progressive_request, inp.gpm_taxable_ytd)
+    r.gpm_sick = pct(max(inp.income_sick - r.npd_sick, ZERO), Pg.gpm_sick)
 
     # Sodra
     calc_sodra(P, inp, r)

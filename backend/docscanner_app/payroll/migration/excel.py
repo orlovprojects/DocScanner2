@@ -124,7 +124,7 @@ LEGACY = {
     "Suminė: dirbta iki perėjimo, val.": "summed_worked_hours", "Suminė: nebuvimai iki perėjimo, val.": "summed_absence_hours",
     "Suminė: jau apmokėta viršvalandžių, val.": "summed_paid_overtime", "IBAN (nebūtina)": "iban",
     "El. paštas (nebūtina)": "email", "Telefonas (nebūtina)": "phone", "Profesijų grupė (tik informacija)": "lpk4",
-    "Profesija (LPK, 6 sk.)": "lpk_code",
+    "Profesija (LPK, 6 sk.)": "lpk_code", "Neišmokėta į rankas, €": "unpaid_amount",
 }
 
 BOOL = {YES: True, NO: False}
@@ -328,6 +328,155 @@ def export(people, mode="full", du_start=None, salary_check=None, summed_start=N
     return buf.getvalue()
 
 
+# Trumpas šablonas (kai įkeltos Sodros / VMI ataskaitos): tik tai, ko ataskaitose nėra arba kas apytiksliai
+SHORT_ID = "Asmens kodas arba SD Nr."
+SHORT = [
+    (SHORT_ID, "person_code", 15, "Darbuotojas atpažįstamas pagal šį numerį – nekeiskite. Užsieniečiui be Lietuvos asmens "
+                                  "kodo – Sodros socialinio draudimo numeris (pvz. AB1234567)."),
+    ("Vardas", "first_name", 14, ""),
+    ("Pavardė", "last_name", 16, ""),
+    ("Apmokėjimas", "pay_form", 12, "Mėnesinis – alga per mėnesį; Valandinis – įkainis už valandą."),
+    ("Alga per mėn. arba įkainis per val., €", "base_amount", 14,
+     "Mėnesiniam – pareiginė alga per mėnesį (bruto, be premijų), valandiniam – įkainis už valandą. "
+     "Oranžinė – pasiūlyta pagal Sodrą, patikrinkite."),
+    ("Atostogų likutis, d.", "vacation_balance", 12, "Kiek kasmetinių atostogų dienų liko dieną prieš perėjimą (iš senos "
+                                                     "programos atostogų likučių ataskaitos), pvz. 12,5."),
+    ("Neišmokėta į rankas, €", "unpaid_amount", 13, "Kiek DU į rankas perėjimo dieną darbuotojui dar neišmokėta (iš senos "
+                                                    "programos žiniaraščio, stulpelis „Išmokėti“). Jei jau išmokėjote – 0. "
+                                                    "Oranžinė – apskaičiuota apytiksliai, patikrinkite."),
+    ("GPM nuo sausio iki perėjimo, €", "gpm_ytd", 14, "Išskaičiuotas GPM už šiuos metus iki perėjimo (iš senos programos "
+                                                      "išmokų / GPM ataskaitos). Tuščia – paliekame apskaičiuotą (žr. komentarą)."),
+]
+VDU_PARTS = (("income", "bruto be atostoginių ir ligos, €", 14,
+              "Mėnesio DU ant popieriaus (bruto) už dirbtą laiką: alga, priedai, viršvalandžiai. Neįtraukite atostoginių, "
+              "mamadienių, ligos išmokos, ketvirtinių / metinių premijų, išeitinės ir kompensacijų – jie į VDU neįeina "
+              "(VDU pažymoje ar atostoginių skaičiavime senoje programoje ši suma jau atskirta). Užpildyta pagal Sodrą – "
+              "joje gali būti ir atostoginiai."),
+             ("days", "dirbta d.", 8, "Faktiškai dirbtos dienos (be atostogų, ligos, nebuvimų). Užpildyta pagal kalendorių."),
+             ("hours", "dirbta val.", 8, "Faktiškai dirbtos valandos – būtina valandiniam atlygiui ir suminei apskaitai."))
+VDU_RE = re.compile(r"^(\d{4}-\d{2}): (bruto be atostoginių ir ligos, €|uždarbis VDU, €|dirbta d\.|dirbta val\.)$")
+VDU_KEY = {"bruto be atostoginių ir ligos, €": "income", "uždarbis VDU, €": "income", "dirbta d.": "days", "dirbta val.": "hours"}
+
+
+def export_short(rows, du_start=None, with_gpm=True, vdu_yms=()):
+    """
+    rows: [{"p", "salary_hint", "unpaid_estimated", "gpm", "gpm_estimated",
+            "vdu": {"unit": day|hour, "months": {ym: {income, days, hours, flag}}}}]. Tik dirbantys.
+    Įkeliama tuo pačiu import_excel (antraštės atpažįstamos parse()).
+    """
+    cols = [c for c in SHORT if with_gpm or c[1] != "gpm_ytd"]
+    vac_day = (du_start.replace(day=1) - timedelta(days=1)).isoformat() if du_start else ""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Darbuotojai"
+    grey_font = Font(color="595959")
+    orange = PatternFill("solid", fgColor="FFF4E5")
+    red = PatternFill("solid", fgColor="FDECEA")
+    grey = PatternFill("solid", fgColor="F2F2F2")
+    head_fill = PatternFill("solid", fgColor="EDEDED")
+    vdu_fill = PatternFill("solid", fgColor="FFF2CC")
+
+    def head(c, title, width, tip, fill):
+        h = ws.cell(row=2, column=c, value=title)
+        h.font = Font(bold=True, color="1F2937", size=10)
+        h.fill = fill
+        h.alignment = Alignment(wrap_text=True, vertical="bottom")
+        if tip:
+            h.comment = _comment(tip)
+        ws.column_dimensions[get_column_letter(c)].width = width
+
+    for c, (title, field, width, tip) in enumerate(cols, start=1):
+        head(c, f"Atostogų likutis {vac_day}, d." if field == "vacation_balance" and vac_day else title, width, tip, head_fill)
+    vcol = {}
+    c = len(cols) + 1
+    for ym in vdu_yms:
+        g = ws.cell(row=1, column=c, value=f"{ym} – VDU skaičiavimui")
+        g.font = Font(bold=True, color="FFFFFF", size=10)
+        g.alignment = Alignment(horizontal="center")
+        for i, (key, label, width, tip) in enumerate(VDU_PARTS):
+            ws.cell(row=1, column=c + i).fill = PatternFill("solid", fgColor="BF8F00")
+            head(c + i, f"{ym}: {label}", width, tip, vdu_fill)
+            vcol[(ym, key)] = c + i
+        ws.merge_cells(start_row=1, start_column=c, end_row=1, end_column=c + len(VDU_PARTS) - 1)
+        c += len(VDU_PARTS)
+    ws.row_dimensions[2].height = 58
+    ws.freeze_panes = "D3"
+    ws.page_setup.orientation = "landscape"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
+    letters = {f: get_column_letter(i) for i, (_, f, _, _) in enumerate(cols, start=1)}
+    for r, x in enumerate(rows, start=3):
+        p = x["p"]
+        for c, (_, field, _, _) in enumerate(cols, start=1):
+            v = None if field == "gpm_ytd" and getattr(p, field, None) in (None, "") else _out(field, p, {})
+            cell = ws.cell(row=r, column=c, value=v)
+            if field in MONEY:
+                cell.number_format = "0.00"
+            if field == "person_code":
+                cell.number_format = "@"
+            if field in ("person_code", "first_name", "last_name"):
+                cell.font = grey_font
+        if x.get("salary_hint"):
+            cell = ws[f"{letters['base_amount']}{r}"]
+            cell.fill = orange
+            cell.comment = _comment(f"Pasiūlyta pagal Sodrą – patikrinkite: {x['salary_hint']}.")
+        if x.get("unpaid_estimated"):
+            cell = ws[f"{letters['unpaid_amount']}{r}"]
+            cell.fill = orange
+            cell.comment = _comment("Apskaičiuota apytiksliai (paskutinio mėnesio Sodros duomenų dar nėra) – "
+                                    "įrašykite sumą iš senos programos žiniaraščio.")
+        if with_gpm and x.get("gpm") and getattr(p, "gpm_ytd", None) in (None, ""):
+            cell = ws[f"{letters['gpm_ytd']}{r}"]
+            cell.comment = _comment(f"Apskaičiavome {str(x['gpm']).replace('.', ',')} € iš GPM313 (visos įmonės sumų) – "
+                                    "įrašykite tikslų iš senos programos.")
+            if x.get("gpm_estimated"):
+                cell.fill = orange
+        if getattr(p, "vacation_balance", None) in (None, ""):
+            ws[f"{letters['vacation_balance']}{r}"].fill = red
+        vdu = x.get("vdu") or {}
+        for ym in vdu_yms:
+            mo = (vdu.get("months") or {}).get(ym)
+            if mo is None:                                   # mėnuo VDU nereikalingas (dar nedirbo ir pan.)
+                for key, *_ in VDU_PARTS:
+                    ws.cell(row=r, column=vcol[(ym, key)]).fill = grey
+                continue
+            for key, *_ in VDU_PARTS:
+                val = mo.get(key)
+                cell = ws.cell(row=r, column=vcol[(ym, key)], value=float(val) if val not in (None, "") else None)
+                cell.number_format = "0.00" if key == "income" else "0.##"
+            if mo.get("flag"):
+                cell = ws.cell(row=r, column=vcol[(ym, "income")])
+                cell.fill = orange
+                cell.comment = _comment(f"{mo['flag']}.")
+            if vdu.get("unit") == "hour":
+                ws.cell(row=r, column=vcol[(ym, "hours")]).fill = orange if mo.get("flag") else PatternFill()
+            else:
+                ws.cell(row=r, column=vcol[(ym, "hours")]).font = grey_font
+    dv = DataValidation(type="list", formula1='"' + ",".join(PAY.values()) + '"', allow_blank=True)
+    dv.add(f"{letters['pay_form']}3:{letters['pay_form']}{ROWS}")
+    ws.add_data_validation(dv)
+    info = wb.create_sheet("Paaiškinimai")
+    for row in [
+        ["Kaip pildyti"],
+        ["Kitus duomenis paėmėme iš Sodros ir VMI ataskaitų. Čia – tik tai, ko ataskaitose nėra arba kas apskaičiuota apytiksliai."],
+        ["Duomenis paimkite iš senos programos: atostogų likučių ataskaitos, paskutinio mėnesio DU žiniaraščio, VDU pažymos "
+         "(kiekvieno iš 3 mėnesių uždarbis ir dirbtos dienos / valandos), GPM / išmokų ataskaitos nuo metų pradžios."],
+        ["VDU skaičiavimui: kiekvieno mėnesio bruto už dirbtą laiką (be atostoginių, ligos išmokų, ketvirtinių / metinių premijų) ir "
+         "faktiškai dirbtos dienos. Užpildyta pagal Sodros pajamas ir kalendorių – pataisykite, jei senoje programoje kitaip "
+         "(atostogos, nemokamos atostogos, viršvalandžiai). Valandiniam atlygiui ir suminei apskaitai svarbios valandos."],
+        ["Oranžinė – apskaičiuota apytiksliai, patikrinkite. Raudona – būtina įvesti. Pilka – nereikia."],
+        ["Užsienietis be Lietuvos asmens kodo atpažįstamas pagal Sodros socialinio draudimo numerį (pvz. AB1234567)."],
+        ["Kitus laukus (profesiją, darbo laiką, vaikus ir kt.) patogiau patikslinti programoje. Pilną šabloną rasite prie "
+         "mygtuko „pilnas“."],
+    ]:
+        info.append(row)
+    info.column_dimensions["A"].width = 120
+    info["A1"].font = Font(bold=True)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 def _export_sdup(people):
     wb = Workbook()
     ws = wb.active
@@ -387,10 +536,10 @@ def parse(file_obj):
     rows = list(ws.iter_rows(values_only=True))
     kid_rows = list(wb["Vaikai"].iter_rows(values_only=True))[1:] if "Vaikai" in wb.sheetnames else []
     wb.close()
-    head_i = next((i for i, r in enumerate(rows[:4]) if r and str(r[0] or "").strip() == "Asmens kodas"), None)
+    head_i = next((i for i, r in enumerate(rows[:4]) if r and str(r[0] or "").strip().startswith("Asmens kodas")), None)
     if head_i is None:
         return [], ["Nerastas stulpelis „Asmens kodas“ – naudokite atsisiųstą šabloną"]
-    titles = {t: f for t, f, _, _ in COLUMNS + SDUP_COLUMNS}
+    titles = {t: f for t, f, _, _ in COLUMNS + SDUP_COLUMNS + SHORT}
     titles.update(LEGACY)
     idx = {}
     for i, c in enumerate(rows[head_i]):
@@ -398,6 +547,11 @@ def parse(file_obj):
         if f and f not in idx:
             idx[f] = i
     label = {f: str(rows[head_i][i] or "") for f, i in idx.items()}
+    vdu_idx = {}                                           # trumpas šablonas: {(mėnuo, income|days|hours): stulpelis}
+    for i, c in enumerate(rows[head_i]):
+        mm = VDU_RE.match(str(c or "").strip())
+        if mm:
+            vdu_idx[(mm.group(1), VDU_KEY[mm.group(2)])] = i
     out, errors = [], []
     for n, row in enumerate(rows[head_i + 1:], start=head_i + 2):
         if not row or not any(c not in (None, "") for c in row):
@@ -487,6 +641,20 @@ def parse(file_obj):
                 continue
             if v is not None:
                 rec[field] = v
+        vin = {}
+        for (ym, key), i in vdu_idx.items():
+            v = row[i] if i < len(row) else None
+            if v in (None, ""):
+                continue
+            try:
+                d = _dec(v)
+                if d < 0:
+                    raise ValueError("negali būti neigiamas")
+                vin.setdefault(ym, {})[key] = d
+            except ValueError as e:
+                problems.append(f"{n} eilutė, {ym} VDU: {e}")
+        if vin:
+            rec["vdu_in"] = vin
         # Apskaita -> režimo kodas: suminė - 02, standartinė - SDUP stulpelis arba 01
         if "work_regime" in rec:
             if rec["work_regime"] == "summed":

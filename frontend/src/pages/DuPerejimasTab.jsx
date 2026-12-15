@@ -864,7 +864,8 @@ function vduHelp(v, hourly) {
 // VDU reikia patikrinti (neblokuoja): yra neaiškių mėnesių arba reikia faktiškai dirbtų valandų
 const vduCheck = (p) => !!p.vdu_auto?.check;
 
-// VDU pagal mėnesius: kiekvieno iš 3 mėn. VDU (€/d. arba €/val.) - iš Sodros arba įvestas iš senos programos.
+// VDU pagal mėnesius: kiekvieno iš 3 mėn. uždarbis ir dirbtos dienos (valandos) - iš Sodros arba iš senos programos.
+// VDU = visų 3 mėn. uždarbis / visos dirbtos dienos (ne mėnesių VDU vidurkis), todėl prašome ir dirbto laiko.
 // Neaiškūs mėnesiai pažymimi - patikrinti rekomenduojama, bet perėjimo neblokuoja.
 function VduBlock({ p, locked, set }) {
   const a = p.vdu_auto;
@@ -876,6 +877,7 @@ function VduBlock({ p, locked, set }) {
     );
   }
   const empUnit = a.unit === "hour" ? "€/val." : "€/d.";
+  const hourUnit = a.unit === "hour";
   const edits = p.vdu_months || {};
   const ymLabel = (ym) => `${ym.slice(0, 4)} ${MONTHS_NOM[Number(ym.slice(5, 7)) - 1]}`;
   const saveMonth = (ym, patch) => {
@@ -898,18 +900,27 @@ function VduBlock({ p, locked, set }) {
       <Box sx={{ border: "1px solid #EAECF0", borderRadius: 2, overflow: "hidden" }}>
         {a.rows.map((x, i) => {
           const e = edits[x.ym] || {};
+          const uKey = hourUnit ? "hours" : "days";
+          const autoUnits = hourUnit ? x.auto_hours : x.auto_days;
           return (
             <Box key={x.ym} sx={{ px: 1.5, py: 1, borderTop: i ? "1px solid #EAECF0" : 0, ...(x.flag ? hl : {}) }}>
-              <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, flexWrap: "wrap" }}>
-                <Typography sx={{ fontSize: 13, fontWeight: 600, width: 120 }}>{ymLabel(x.ym)}</Typography>
-                {locked ? <Typography sx={{ fontSize: 13 }}>{x.rate ? `${toComma(x.rate)} ${empUnit}` : "–"}</Typography>
-                  : <Num value={e.rate ?? ""} width={140} suffix={empUnit} placeholder={x.sodra_rate ? toComma(x.sodra_rate) : "įveskite"}
-                      onSave={(v) => saveMonth(x.ym, { rate: v })} />}
-                <Typography sx={{ fontSize: 11.5, color: "text.secondary" }}>
-                  {x.sodra_rate ? `Sodra: ${toComma(x.sodra_rate)} ${empUnit}` : "Sodroje nėra"}
-                  {x.excluded > 0 && ` · be ${x.excluded} d. ligos / nebuvimo`}
-                </Typography>
+              <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
+                <Typography sx={{ fontSize: 13, fontWeight: 600, width: 112 }}>{ymLabel(x.ym)}</Typography>
+                {locked ? <Typography sx={{ fontSize: 13 }}>{x.income ? `${toComma(x.income)} € / ${toComma(hourUnit ? x.hours : x.days)} ${hourUnit ? "val." : "d."}` : "–"}</Typography>
+                  : <>
+                    <Num value={e.income ?? ""} width={118} suffix="€" placeholder={x.sodra_income ? toComma(x.sodra_income) : "bruto"}
+                      onSave={(v) => saveMonth(x.ym, { income: v, rate: "" })} />
+                    <Typography sx={{ fontSize: 13, color: "text.secondary" }}>/</Typography>
+                    <Num value={e[uKey] ?? ""} width={84} suffix={hourUnit ? "val." : "d."} placeholder={toComma(autoUnits)}
+                      onSave={(v) => saveMonth(x.ym, { [uKey]: v, rate: "" })} />
+                  </>}
+                <Typography sx={{ fontSize: 12.5, fontWeight: 600, ml: 0.5 }}>{x.rate ? `= ${toComma(x.rate)} ${empUnit}` : ""}</Typography>
               </Box>
+              <Typography sx={{ fontSize: 11.5, color: "text.secondary", mt: 0.25 }}>
+                {x.sodra_rate ? `Sodra: ${toComma(x.sodra_income)} € / ${toComma(autoUnits)} ${hourUnit ? "val." : "d."} pagal kalendorių` : "Sodroje nėra"}
+                {x.excluded > 0 && ` · be ${x.excluded} d. ligos / nebuvimo`}
+                {e.rate && !e.income && ` · anksčiau įvesta ${toComma(e.rate)} ${empUnit}`}
+              </Typography>
               {x.flag && <Typography sx={{ fontSize: 12, color: "#B54708", mt: 0.5 }}>⚠ {x.flag}</Typography>}
               {!locked && x.flag && (
                 <Box component="span" onClick={() => saveMonth(x.ym, { ok: true })}
@@ -2014,7 +2025,7 @@ const summedMiss = (p) => !!p.summed_mid_period && (p.summed_worked_hours === nu
 const vduUnit = (a) => (a?.unit === "hour" ? "€/val." : "€/d.");
 
 const PersonRow = memo(function PersonRow({ p, locked, onPerson, onAction, onOpen, warn, mva, sumAuto, sumHint, vacAuto, onGone,
-  onVdu, showUnpaid, unpaidEst, showGpm, gpmCalc, gpmFrom312 }) {
+  onVdu, showUnpaid, unpaidEst, unpaidCalcVal, showGpm, gpmCalc, gpmFrom312, gpmUntil, gpmMissing }) {
   const set = (patch) => onPerson(p.id, patch);
   const miss = rowMissing(p);
   const hourly = p.pay_form === "hourly";
@@ -2028,7 +2039,12 @@ const PersonRow = memo(function PersonRow({ p, locked, onPerson, onAction, onOpe
     {(p.gpm_ytd === null || p.gpm_ytd === undefined || p.gpm_ytd === "") && gpmCalc && (
       <Tooltip arrow title={<Typography sx={{ fontSize: 12.5 }}>Išskaičiuotas GPM už šių metų mėnesius – reikia metinei GPM312.
         Apskaičiuota iš GPM313 (visos įmonės sumos) pagal kiekvieno pajamas ir NPD. Jei turite tikslią sumą iš ankstesnės programos – įrašykite.</Typography>}>
-        <Typography sx={{ ...small, color: "text.secondary", cursor: "help" }}>{gpmFrom312 ? "iš GPM312" : "apskaičiuota"}</Typography></Tooltip>)}
+        <Typography sx={{ ...small, color: "text.secondary", cursor: "help" }}>{gpmFrom312 ? "iš GPM312"
+          : `apskaičiuota${gpmUntil ? ` (išmokos iki ${gpmUntil})` : ""}`}</Typography></Tooltip>)}
+    {!gpmFrom312 && gpmMissing?.length > 0 && (p.gpm_ytd === null || p.gpm_ytd === undefined || p.gpm_ytd === "") && (
+      <Tooltip arrow title={<Typography sx={{ fontSize: 12.5 }}>Šių mėnesių GPM313 dar neįkelta, todėl jų GPM į sumą neįtrauktas.
+        Įkelkite GPM313 (kai pateiksite) arba įrašykite tikslią sumą iš ankstesnės programos.</Typography>}>
+        <Typography sx={{ ...small, color: "warning.dark", cursor: "help" }}>be {gpmMissing.join(", ")}</Typography></Tooltip>)}
   </>) : null;
   return (
     <TableRow hover>
@@ -2116,11 +2132,16 @@ const PersonRow = memo(function PersonRow({ p, locked, onPerson, onAction, onOpe
             <Typography sx={{ ...small, color: "text.secondary", cursor: "help", display: "inline-block" }}>auto</Typography>
           </Tip>)}</TableCell>
       {showUnpaid && <TableCell>
+        {showGpm && <Typography sx={{ ...small, mt: 0, color: "text.secondary", mb: 0.25 }}>Neišmokėta į rankas</Typography>}
         <Num value={p.unpaid_amount === null || p.unpaid_amount === undefined ? "" : String(p.unpaid_amount)} width={100} align="right"
           suffix="€" disabled={locked} placeholder="0" onSave={(x) => set({ unpaid_amount: x === "" ? "0" : x })} />
         {unpaidEst && !p.unpaid_edited && <Tooltip arrow title={<Typography sx={{ fontSize: 12.5 }}>Apytiksliai – paskutinio mėnesio Sodros pajamų dar nėra. Patikrinkite pagal ankstesnės programos žiniaraštį.</Typography>}>
           <Typography sx={{ ...small, color: "warning.dark", cursor: "help" }}>~ apytiksliai</Typography></Tooltip>}
-        {showGpm && <Box sx={{ mt: 1 }}><Typography sx={{ ...small, color: "text.secondary", mb: 0.25 }}>GPM nuo sausio</Typography>{gpmField}</Box>}
+        {p.unpaid_edited && unpaidCalcVal !== undefined && Math.abs(Number(unpaidCalcVal) - Number(p.unpaid_amount || 0)) >= 0.01 && (
+          <Tooltip arrow title={<Typography sx={{ fontSize: 12.5 }}>Įrašyta ranka. Pagal Sodros ir VMI ataskaitas apskaičiavome {money(unpaidCalcVal)} –
+            tiek DU į rankas perėjimo dieną dar nebuvo išmokėta. Jei jau išmokėjote – palikite 0.</Typography>}>
+            <Typography sx={{ ...small, color: "text.secondary", cursor: "help" }}>apskaičiuota {money(unpaidCalcVal)}</Typography></Tooltip>)}
+        {showGpm && <Box sx={{ mt: 1.5, pt: 1, borderTop: "1px dashed", borderColor: "divider" }}><Typography sx={{ ...small, color: "text.secondary", mb: 0.25 }}>GPM nuo sausio</Typography>{gpmField}</Box>}
       </TableCell>}
       {showGpm && !showUnpaid && <TableCell>{gpmField}</TableCell>}
       <TableCell>
@@ -2303,11 +2324,14 @@ function PeopleStep({ data, locked, busy, onPerson, onAction, onExcel }) {
       return { lpk4, code, name: g.name[code], n: g.missing };
     });
   })();
-  const download = async () => {
-    const blob = await payrollApi.migrationExcel();
+  // įkeltos Sodros ataskaitos -> trumpas šablonas (tik ko ataskaitose nėra), be jų - pilnas
+  const hasReports = (data.summary?.files || []).some((f) => ["S29", "S50", "SAM"].includes(String(f.form || "").replace(/-/g, "")));
+  const download = async (kind) => {
+    const blob = await payrollApi.migrationExcel(kind);
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = url; a.download = "darbuotojai_perejimas.xlsx"; a.click(); URL.revokeObjectURL(url);
+    a.href = url; a.download = kind === "full" || !hasReports ? "darbuotojai_perejimas.xlsx" : "perejimas_patikslinimai.xlsx";
+    a.click(); URL.revokeObjectURL(url);
   };
   const nextOf = (id) => {
     const i = active.findIndex((p) => p.id === id);
@@ -2337,9 +2361,18 @@ function PeopleStep({ data, locked, busy, onPerson, onAction, onExcel }) {
         {!locked && (
           <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
             <Button size="small" variant="outlined" startIcon={<AddIcon />} onClick={() => setAdding(true)} sx={{ textTransform: "none" }}>Naujas darbuotojas</Button>
-            <Tooltip arrow title={<Typography sx={{ fontSize: 12.5 }}>Visi laukai vienoje lentelėje: būtini – kairėje, nebūtini – dešinėje. Užpildykite ir įkelkite atgal.</Typography>}>
-              <Button size="small" startIcon={<DownloadIcon />} onClick={download} sx={{ textTransform: "none" }}>Excel šablonas</Button>
-            </Tooltip>
+            {hasReports ? (<>
+              <Tooltip arrow title={<Typography sx={{ fontSize: 12.5 }}>Trumpas Excel – tik tai, ko Sodros ir VMI ataskaitose nėra arba kas
+                apskaičiuota apytiksliai: alga, atostogų likutis, neišmokėta, VDU, GPM nuo sausio. Užpildykite iš senos programos ir įkelkite atgal.</Typography>}>
+                <Button size="small" startIcon={<DownloadIcon />} onClick={() => download("short")} sx={{ textTransform: "none" }}>Excel patikslinimams</Button>
+              </Tooltip>
+              <Tooltip arrow title={<Typography sx={{ fontSize: 12.5 }}>Pilnas šablonas – visi darbuotojų laukai (profesija, darbo laikas, suminė, vaikai ir kt.).</Typography>}>
+                <Button size="small" onClick={() => download("full")} sx={{ textTransform: "none", minWidth: 0, color: "text.secondary" }}>pilnas</Button>
+              </Tooltip>
+            </>) : (
+              <Tooltip arrow title={<Typography sx={{ fontSize: 12.5 }}>Visi laukai vienoje lentelėje: būtini – kairėje, nebūtini – dešinėje. Užpildykite ir įkelkite atgal.</Typography>}>
+                <Button size="small" startIcon={<DownloadIcon />} onClick={() => download("full")} sx={{ textTransform: "none" }}>Excel šablonas</Button>
+              </Tooltip>)}
             <Button size="small" startIcon={<UploadFileIcon />} disabled={busy} onClick={() => fileRef.current?.click()} sx={{ textTransform: "none" }}>Įkelti Excel</Button>
             <input ref={fileRef} hidden type="file" accept=".xlsx" onChange={(e) => { onExcel(e.target.files?.[0]); e.target.value = ""; }} />
           </Box>
@@ -2392,7 +2425,9 @@ function PeopleStep({ data, locked, busy, onPerson, onAction, onExcel }) {
                   warn={salaryWarn(p, data)} mva={data.summary?.mva} sumAuto={data.summary?.summed_auto?.[p.person_code]}
                   sumHint={data.summary?.summed_hint?.[p.person_code]} vacAuto={data.summary?.vacation_auto?.[p.person_code]}
                   onGone={onGone} onVdu={onVdu} showUnpaid={showUnpaid} unpaidEst={!!calcPeople[p.person_code]?.estimated}
-                  showGpm={showGpm} gpmCalc={gpmCalcAll[p.person_code]} gpmFrom312={!!data.summary?.gpm312_check?.use} />
+                  unpaidCalcVal={calcPeople[p.person_code]?.unpaid}
+                  showGpm={showGpm} gpmCalc={gpmCalcAll[p.person_code]} gpmFrom312={!!data.summary?.gpm312_check?.use}
+                  gpmUntil={data.summary?.gpm313_until} gpmMissing={data.summary?.gpm313_missing} />
               ))}
             </TableBody>
           </Table>
@@ -2471,8 +2506,8 @@ function PeopleStep({ data, locked, busy, onPerson, onAction, onExcel }) {
         {vduP && <>
           <Typography sx={{ fontSize: 14.5, fontWeight: 700 }}>VDU – {vduP.first_name} {vduP.last_name}</Typography>
           <Typography sx={{ fontSize: 12.5, color: "text.secondary", mt: 0.25, mb: 1, lineHeight: 1.5 }}>
-            Apskaičiavome iš Sodros duomenų. Pažymėtus mėnesius palyginkite su ankstesne programa – jei sutampa, spauskite „Patikrinau, tinka“,
-            jei ne – įrašykite teisingą sumą.</Typography>
+            Apskaičiavome iš Sodros duomenų. Pažymėtus mėnesius palyginkite su ankstesnės programos VDU pažyma – jei sutampa, spauskite
+            „Patikrinau, tinka“, jei ne – įrašykite mėnesio bruto (be atostoginių ir ligos išmokų) ir faktiškai dirbtas {vduP.vdu_auto?.unit === "hour" ? "valandas" : "dienas"}.</Typography>
           <VduBlock p={vduP} locked={locked} set={(patch) => onPerson(vduP.id, patch)} />
         </>}
       </Popover>

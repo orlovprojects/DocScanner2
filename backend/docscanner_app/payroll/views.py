@@ -1793,9 +1793,12 @@ class PayrollMigrationExcelView(PayrollCompanyMixin, APIView):
     def get(self, request):
         from .migration import services as ms
         m = ms.get_or_create(self.get_company(), request.user)
-        resp = HttpResponse(ms.export_excel(m),
+        kind = request.query_params.get("kind") if request.query_params.get("kind") in ("short", "full") else None
+        kind = kind or ms.excel_kind(m)
+        resp = HttpResponse(ms.export_excel(m, kind),
                             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        resp["Content-Disposition"] = 'attachment; filename="du_perejimas_darbuotojai.xlsx"'
+        name = "du_perejimas_patikslinimai.xlsx" if kind == "short" else "du_perejimas_darbuotojai.xlsx"
+        resp["Content-Disposition"] = f'attachment; filename="{name}"'
         return resp
 
 
