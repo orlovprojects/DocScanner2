@@ -622,6 +622,17 @@ def _gpm312_check(r, m):
         return abs(a - b) <= max(Decimal("1"), abs(b) * Decimal("0.0005"))
 
     hit = next((c for c in cum if close(c[1], amount) and close(c[2], gpm)), None)
+    late_included = False
+    paid = _paid_month_fn(r)
+    if not hit and cum and (s.year, s.month) not in r.gpm313:
+        # sena programa perėjimo mėnesį jau išmokėjo praėjusio mėnesio DU (GPM313 už šį mėnesį dar nėra):
+        # GPM312 = GPM313 iki praėjusio mėnesio + tos išmokos (Sodros pajamos), GPM - ne daugiau 32 % jų
+        late_amt = sum((v for code, e in r.employees.items() for (y, mo), v in e.income.items()
+                        if paid(e, y, mo) == (s.year, s.month)), ZERO)
+        k, ca, cg = cum[-1]
+        if late_amt > 0 and k == _month_add(s.year, s.month, -1) and close(ca + late_amt, amount) \
+                and cg - Decimal("1") <= gpm <= cg + late_amt * Decimal("0.32"):
+            hit, late_included = ((s.year, s.month), ca + late_amt, gpm), True
     if not cum:
         status, best = "unverified", (_month_add(s.year, s.month, -1), None, None)
     elif hit:
@@ -630,7 +641,6 @@ def _gpm312_check(r, m):
         status, best = "mismatch", min(cum, key=lambda c: abs(c[1] - amount))
     until = tuple(best[0])
     # pagal darbuotojus: GPM312 DU (01) ir Sodros pajamos, išmokėtos iki tos pačios datos - skirtumai informacijai
-    paid = _paid_month_fn(r)
     sodra = defaultdict(lambda: ZERO)
     for code, e in r.employees.items():
         for (y, mo), v in e.income.items():
@@ -651,6 +661,7 @@ def _gpm312_check(r, m):
                            "sick": str(per[code][1])})
     people.sort(key=lambda x: -abs(Decimal(x["diff"])))
     return {"status": status, "until": f"{until[0]}-{until[1]:02d}", "amount": str(amount), "gpm": str(gpm),
+            "late_included": late_included,
             "persons": len({x["code"] for x in du}), "sick": str(sum((x["amount"] for x in du if x["income_code"] == "03"), ZERO)),
             "g313_amount": str(best[1]) if best[1] is not None else None, "g313_gpm": str(best[2]) if best[2] is not None else None,
             "months": [{"ym": f"{k[0]}-{k[1]:02d}", "amount": str(a), "gpm": str(g)} for k, a, g in cum],
@@ -671,7 +682,8 @@ def _gpm312_cover(r, m):
     if not check:
         return None, None
     choice = (((m.summary or {}).get("choices") or {}).get("gpm312_use"))
-    use = choice is True if check["status"] == "mismatch" else choice is not False
+    # klausiama tik kai nesutampa; sutampa - naudojama visada (ir jei anksčiau, kol nesutapo, buvo pasirinkta „ne“)
+    use = choice is True if check["status"] == "mismatch" else True if check["status"] == "ok" else choice is not False
     return check, ((int(check["until"][:4]), int(check["until"][5:7])) if use else None)
 
 
@@ -1479,8 +1491,12 @@ def _gpm_ytd_calc(r, s, npd_status, late=frozenset(), m=None):
     by_k, by_person = _sick_extra(r, m) if m is not None else ({}, {})
     alloc = _gpm_alloc(r, _paid_month_fn(r), lambda c: c in none, late, by_k)
     out = defaultdict(lambda: ZERO)
+    paid = _paid_month_fn(r)
     for (code, y, mo), g in alloc.items():
-        if y == s.year and (y, mo) < (s.year, s.month):    # kaip _apply_gpm_ytd - šių metų DU mėnesiai
+        if (code, y, mo) in late:
+            continue                                      # neišmokėta perėjimo dieną - GPM išskaičiuos DokSkenas
+        k = paid(r.employees.get(code), y, mo)
+        if k[0] == s.year and k < (s.year, s.month):    # kaip GPM312 / _apply_gpm_ytd - išmokėta nuo sausio iki perėjimo
             out[code] += g
     for (code, k), g in by_person.items():
         if k[0] == s.year:
@@ -2602,13 +2618,18 @@ def _apply_vdu_months(m, p, e):
 
 
 def _apply_gpm_ytd(m, p, e, late=frozenset()):
-    """GPM iš senos programos (šių metų mėnesiai iki perėjimo) - paskirstomas pagal pajamas vietoj GPM313 dalijimo."""
+    """
+    GPM iš senos programos (išmokėta nuo sausio 1 d. iki perėjimo, kaip GPM312) - paskirstomas pagal pajamas.
+    Pagal IŠMOKĖJIMO mėnesį: sausį išmokėtas praėjusių metų gruodžio DU įeina, gruodį išmokamas lapkričio - ne.
+    """
     from docscanner_app.models import PayrollHistoryMonth
     total = getattr(p, "gpm_ytd", None)
     if total is None:
         return
-    rows = list(PayrollHistoryMonth.objects.filter(employee=e, year=m.du_start.year, month__lt=m.du_start.month)
-                .order_by("month"))
+    s = m.du_start
+    rows = [h for h in PayrollHistoryMonth.objects.filter(employee=e).order_by("year", "month")
+            if (getattr(h, "paid_year", None) or h.year) == s.year
+            and ((getattr(h, "paid_year", None) or h.year), (getattr(h, "paid_month", None) or h.month)) < (s.year, s.month)]
     if _kind(m) == "resume":                          # po pertraukos - tik pertraukos mėnesiai
         g = set(resume_gap(m))
         rows = [h for h in rows if (h.year, h.month) in g]

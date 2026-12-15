@@ -118,6 +118,13 @@ function gpm312Row(s, files, year, du) {
   const extra = [Number(c.sick) > 0 && `Darbdavio ligos išmokos (03): ${money(c.sick)}.`,
     diffs && `Skiriasi nuo Sodros pajamų: ${diffs}${c.people.length > 5 ? "…" : ""} (premijos, ligos ar išmokėjimo laikas – informacijai).`]
     .filter(Boolean).join(" ");
+  if (c.status === "ok" && c.late_included) {
+    const prev = last.format("YYYY-MM");
+    return { ...base, state: "ok", text: `Sutampa su GPM313 (+ ${prev} DU)`,
+      issue: `${c.persons} gyv. · ${money(c.amount)} · GPM ${money(c.gpm)} – naudosime GPM312 metinei deklaracijai. `
+        + `GPM312 apima ir ${prev} DU, kurį ankstesnė programa jau išmokėjo ${c.until} (GPM313 už ${c.until} dar nepateikta) – `
+        + `Išmokėjimuose pažymėkite jį kaip išmokėtą, į ${c.until} GPM313 įtrauksime. ${extra}`.trim() };
+  }
   if (c.status === "ok") {
     return { ...base, state: "ok", text: `Sutampa su GPM313 (iki ${c.until})`,
       issue: `${c.persons} gyv. · ${money(c.amount)} · GPM ${money(c.gpm)} – naudosime GPM312 metinei deklaracijai. ${extra}`.trim() };
