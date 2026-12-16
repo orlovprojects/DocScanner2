@@ -1277,6 +1277,33 @@ function AdvanceChoice({ data, locked, onAction, confirmed, n }) {
   );
 }
 
+// Nepatvirtinto perėjimo pradžia pasenusi (M+1 jau baigėsi) - pradžios mėnesius tikriausiai skaičiavo ankstesnė programa
+function StaleBox({ stale, busy, onAction }) {
+  const start = String(stale.new_start).slice(0, 7);
+  const prev = dayjs(stale.new_start).subtract(1, "month").format("YYYY-MM");
+  const tip = <Typography sx={{ fontSize: 12.5, lineHeight: 1.6 }}>
+    Perkėlus pradžią į {start}:<br />• liks: darbuotojai, profesijos, algos, IBAN, VDU pataisymai;<br />
+    • reikės įkelti: S29 šiai dienai, S50 ir GPM313 iki {prev} (įkeltos lieka);<br />
+    • iš naujo: {monGen(prev)} DU sutikrinimas, GPM nuo sausio, atostogų likučiai {dayjs(stale.new_start).subtract(1, "day").format("YYYY-MM-DD")} dienai.</Typography>;
+  return (
+    <Box sx={{ mb: 2, p: 1.75, borderRadius: 2.5, border: "1px solid #FEC84B", bgcolor: "#FFFAEB", display: "flex", gap: 1.5, alignItems: "flex-start", flexWrap: "wrap" }}>
+      <Box sx={{ flex: 1, minWidth: 280 }}>
+        <Typography sx={{ fontSize: 14, fontWeight: 700, color: "#B54708", display: "flex", alignItems: "center", gap: 0.5 }}>
+          Perėjimo pradžia {stale.old} pasenusi
+          <Tooltip arrow title={tip}><HelpOutlineIcon sx={{ fontSize: 17, cursor: "help" }} /></Tooltip></Typography>
+        <Typography sx={{ fontSize: 12.5, color: "#344054", mt: 0.25 }}>
+          {stale.months.join(", ")} DU greičiausiai jau skaičiavote ankstesnėje programoje. Įvesti duomenys liks.</Typography>
+      </Box>
+      <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
+        <Button size="small" variant="contained" disableElevation disabled={busy} sx={{ textTransform: "none", fontWeight: 700 }}
+          onClick={() => onAction({ action: "stale_move" })}>Perkelti į {start}</Button>
+        <Button size="small" disabled={busy} sx={{ textTransform: "none" }} onClick={() => onAction({ action: "stale_keep" })}>
+          Ne, nuo {stale.old} skaičiuosiu DokSkene</Button>
+      </Box>
+    </Box>
+  );
+}
+
 // Pertrauka: DU DokSkene neskaičiuotas (tikėtina - skaičiuota kita programa) -> atnaujinti perėjimą
 function GapBox({ gap, busy, onAction }) {
   if (!gap) return null;
@@ -2631,6 +2658,8 @@ function Checklist({ data, locked, busy, onAction, onFilter, onUnpaid, onGone, o
   const salN = n((p) => salaryWarn(p, data));
   const vduN = n(vduCheck);
   const vacN = n((p) => data.summary?.vacation_auto?.[p.person_code] && !p.vacation_edited);
+  const moved = data.summary?.choices?.start_moved;
+  const dayBefore = (iso) => dayjs(iso).subtract(1, "day").format("YYYY-MM-DD");
   const vacBigN = n(vacTooBig);
   const ibanN = n((p) => !p.iban);
   const sp = sickItems(data);
@@ -2669,7 +2698,10 @@ function Checklist({ data, locked, busy, onAction, onFilter, onUnpaid, onGone, o
       act: !chk.unpaid && !locked ? ["Patikrinau", () => mark("unpaid")] : null },
     vacBigN > 0 && { done: false, title: `Atostogų likutis per didelis – ${vacBigN} darb.`,
       sub: "daugiau nei 4 metų atostogos – patikrinkite", go: () => onFilter("all") },
-    vacN > 0 && { done: !!chk.vacation, title: `Atostogų likučiai – ${vacN} apskaičiuoti`, sub: "palyginkite su ankstesne programa",
+    moved && !chk.vacation ? { done: false, title: "Atostogų likučiai – pradžia pakeista",
+      sub: `buvo įvesti ${dayBefore(moved.from)} – patikrinkite ${dayBefore(moved.to)} dienai`,
+      go: () => onFilter("all"), act: !locked ? ["Patikrinau", () => mark("vacation")] : null }
+      : vacN > 0 && { done: !!chk.vacation, title: `Atostogų likučiai – ${vacN} apskaičiuoti`, sub: "palyginkite su ankstesne programa",
       go: () => onFilter("all"), act: !chk.vacation && !locked ? ["Patikrinau", () => mark("vacation")] : null },
     sp.length > 0 && { done: !spOpen || !!chk.sickpay, title: spOpen ? `Paskirstyti permokas darbuotojams – ${spOpen} mėn.` : "Permokos paskirstytos",
       sub: "GPM313 išmokėta daugiau nei Sodroje – kam (dėl GPM312)", go: onSickPay,
@@ -3296,7 +3328,7 @@ export default function DuPerejimasTab({ onStatus }) {
   const onPerson = useCallback((id, patch) => personRef.current(id, patch), []);
   actionRef.current = (payload) => run(() => payrollApi.migrationAction(payload)).then((d) => {
     if (!d) return d;
-    if (["reopen", "reset", "resume", "gap_resolve"].includes(payload.action)) { setStep(0); setMaxStep(0); }
+    if (["reopen", "reset", "resume", "gap_resolve", "stale_move"].includes(payload.action)) { setStep(0); setMaxStep(0); }
     if (payload.action === "cancel_resume") { setStep(2); setMaxStep(2); }
     return d;
   });
@@ -3376,6 +3408,7 @@ export default function DuPerejimasTab({ onStatus }) {
         </Alert>
       )}
 
+      {data.stale && <StaleBox stale={data.stale} busy={busy} onAction={onAction} />}
       {step < 2 && !locked && <DuCanStrip />}
       <Box sx={{ mb: 2 }}>
         <Progress data={data} step={step} maxStep={Math.max(maxStep, data.people?.length ? 1 : 0, locked ? 2 : 0)} onGo={go} />

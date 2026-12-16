@@ -247,6 +247,13 @@ def _das(company, today, todo, deadlines):
                           key="das"))
 
 
+def _migration_review(company, todo):
+    """DU perėjimas: pasenusi pradžia, nebaigtas, pertrauka, „Perėjime reikia patikslinti“."""
+    from .migration.services import todo_items
+    for x in todo_items(company):
+        todo.append(_item(x["status"], "repair", x["title"], x["sub"], x["action"], "/perejimas?tab=du", key=x["key"]))
+
+
 def _preferences(company, today):
     from docscanner_app.models import ShiftPreference
     out, pos = [], {}
@@ -280,7 +287,8 @@ def overview(company):
     py, pm = dm.year, dm.month
     todo, deadlines = [], []
     parts = [lambda: _rosters(company, today, todo, deadlines), lambda: _requests(company, today, todo),
-             lambda: _das(company, today, todo, deadlines), lambda: _advances(company, today, todo, deadlines)]
+             lambda: _das(company, today, todo, deadlines), lambda: _advances(company, today, todo, deadlines),
+             lambda: _migration_review(company, todo)]
     if start is not None:                             # be darbuotojų - nei tabelio, nei DU, nei deklaracijų
         parts += [lambda: _timesheet(company, today, py, pm, todo),
                   lambda: _payroll(company, today, py, pm, todo, deadlines),

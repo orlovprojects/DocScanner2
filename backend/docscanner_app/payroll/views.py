@@ -1678,6 +1678,15 @@ def _gap_safe(m):
         return None
 
 
+def _stale_safe(m):
+    from .migration.services import draft_stale
+    try:
+        return draft_stale(m)
+    except Exception:                                     # noqa: BLE001 - puslapis turi atsidaryti
+        logger.warning("draft_stale nepavyko: migration=%s", m.id, exc_info=True)
+        return None
+
+
 def _safe_norm(fn, m, p):
     try:
         return fn(m, p)
@@ -1696,6 +1705,8 @@ def _migration_payload(m, only=None):
             ms_analyze_async(m)
         except Exception:                                 # noqa: BLE001 - puslapis turi atsidaryti
             logger.warning("Perėjimo analizė nepaleista: migration=%s", m.id, exc_info=True)
+    # pasenusi pradžia: dar nepradėta - perkeliama tyliai (todėl prieš skaitant du_start), kitaip - klausiama
+    stale = _stale_safe(m) if m.status != "confirmed" and only is None else None
     profs = all_professions()                             # indeksai vieną kartą (ne kiekvienam darbuotojui)
     prof_name = {x["code"]: x["name"] for x in profs}
     group_name = {x["group_code"]: x["group_name"] for x in profs}
@@ -1784,6 +1795,7 @@ def _migration_payload(m, only=None):
             "sodra_entries_all": sodra_entries(m, only_new=False) if m.status == "sdup_ready" else [],
             "summary": m.summary or {}, "people": people, "partial": only is not None,
             "gap": _gap_safe(m) if m.status == "confirmed" and only is None else None,
+            "stale": stale,
             "other_payments": list(m.other_payments.values("id", "person_code", "name", "year", "income_code",
                                                           "amount", "rate", "gpm"))}
 
@@ -1808,8 +1820,11 @@ class PayrollGapView(PayrollCompanyMixin, APIView):
     GET -> {"gap": null | {first, months, new_start, mode}};  POST {action: snooze} | {action: resolve, start?}
     """
     def get(self, request):
-        from .migration.services import gap_state
-        return Response({"gap": gap_state(self.get_company())})
+        from docscanner_app.models import PayrollMigration
+        from .migration.services import draft_stale, gap_state
+        company = self.get_company()
+        m = PayrollMigration.objects.filter(company=company).exclude(status="confirmed").first()
+        return Response({"gap": gap_state(company), "stale": draft_stale(m) if m else None})
 
     def post(self, request):
         from .migration import services as ms
@@ -1819,6 +1834,13 @@ class PayrollGapView(PayrollCompanyMixin, APIView):
             if a == "snooze":
                 ms.gap_snooze(company)
                 return Response({"gap": None})
+            if a in ("stale_move", "stale_keep"):
+                from docscanner_app.models import PayrollMigration
+                m = PayrollMigration.objects.filter(company=company).exclude(status="confirmed").first()
+                if m is None:
+                    raise ValueError("Nepatvirtinto perėjimo nėra")
+                (ms.stale_move if a == "stale_move" else ms.stale_keep)(m)
+                return Response({"stale": None})
             if a == "resolve":
                 start = request.data.get("start")
                 m = ms.gap_resolve(company, _date.fromisoformat(start) if start else None)
@@ -1884,6 +1906,10 @@ class PayrollMigrationView(PayrollCompanyMixin, APIView):
             a = request.data.get("action")
             if a == "start":
                 ms.set_start(m, _date.fromisoformat(request.data["du_start"]), request.data.get("gap_mode"))
+            elif a == "stale_move":                     # pasenusi pradžia - perkelti į einamąjį mėnesį
+                ms.stale_move(m)
+            elif a == "stale_keep":                     # „skaičiuosiu nuo pradžios DokSkene“
+                ms.stale_keep(m)
             elif a == "analyze":
                 ms.analyze_async(m)
             elif a == "add_person":

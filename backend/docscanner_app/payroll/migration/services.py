@@ -327,16 +327,130 @@ def set_start(m, d, gap_mode=None):
         # kitas laikotarpis (pvz. grįžo po kelių mėnesių) - sutikrinimai galiojo senam laikotarpiui
         s = dict(m.summary or {})
         ch = dict(s.get("choices") or {})
-        ch["checked"] = {k: v for k, v in (ch.get("checked") or {}).items() if k not in ("gpm", "unpaid")}
+        ch["checked"] = {k: v for k, v in (ch.get("checked") or {}).items() if k not in ("gpm", "unpaid", "vacation")}
         ch.pop("last_month", None)
+        ch.pop("seen", None)
+        ch.pop("stale_keep", None)
         s["choices"] = ch
+        if m.people.exists():                           # atostogų likučiai buvo įvesti senai datai
+            ch["start_moved"] = {"from": m.du_start.isoformat(), "to": d.replace(day=1).isoformat()}
         m.summary = s
         m.save(update_fields=["summary"])
+        # senam laikotarpiui įvestos sumos nebetinka: neišmokėta (kito mėnesio) ir GPM nuo sausio (kito laikotarpio)
+        for p in m.people.all():
+            ed = set(p.edited or [])
+            if not ed & {"unpaid_amount", "gpm_ytd"}:
+                continue
+            if "unpaid_amount" in ed:
+                p.unpaid_amount = None
+            if "gpm_ytd" in ed:
+                p.gpm_ytd = None
+            p.edited = sorted(ed - {"unpaid_amount", "gpm_ytd"})
+            p.save(update_fields=["unpaid_amount", "gpm_ytd", "edited"])
     m.du_start = d.replace(day=1)
     if gap_mode in ("auto", "manual"):
         m.gap_mode = gap_mode
     m.save(update_fields=["du_start", "gap_mode", "updated_at"])
     return analyze_async(m)
+
+
+def _ym(y, mo):
+    return f"{y}-{mo:02d}"
+
+
+def draft_stale(m, today=None):
+    """
+    Nepatvirtintas perėjimas, kurio pradžia pasenusi: pradžios mėnuo M, o jau baigėsi ir M+1 - M (ir vėlesnius) DU
+    greičiausiai suskaičiavo ankstesnė programa. -> None | {old, months, new_start, started}
+    Dar nieko neįkelta - pradžia perkeliama tyliai (klausti nėra ko).
+    """
+    if m is None or m.status == "confirmed" or m.mode != "full" or not m.du_start:
+        return None
+    today = today or timezone.localdate()
+    y, mo = m.du_start.year, m.du_start.month
+    if today < date(*_month_add(*_month_add(y, mo, 1), 1), 1):
+        return None                                     # M+1 dar nesibaigė - gal tik vėluoja
+    if (((m.summary or {}).get("choices") or {}).get("stale_keep")) == _ym(y, mo):
+        return None                                     # vartotojas: „skaičiuosiu nuo M DokSkene“
+    new = today.replace(day=1)
+    if _kind(m) == "resume":                            # po pertraukos - ne anksčiau nei po paskutinio DokSkeno mėnesio
+        dok = _dok_months(m.company)
+        if dok and (new.year, new.month) <= max(dok):
+            return None
+    if not m.files.exists():
+        set_start(m, new)                               # dar nepradėta - tiesiog perkeliam
+        return None
+    months, cy, cm = [], y, mo
+    while (cy, cm) < (new.year, new.month):
+        months.append(_ym(cy, cm))
+        cy, cm = _month_add(cy, cm, 1)
+    return {"old": _ym(y, mo), "months": months, "new_start": new.isoformat(), "started": True}
+
+
+def stale_move(m):
+    """„Perkelti pradžią“ - DU DokSkene nuo einamojo mėnesio; įvesti duomenys lieka, sutikrinimai - iš naujo."""
+    st = draft_stale(m)
+    if not st:
+        raise ValueError("Perėjimo pradžia nepasenusi")
+    set_start(m, date.fromisoformat(st["new_start"]))
+
+
+def stale_keep(m):
+    """„Ne, nuo M skaičiuosiu DokSkene“ - daugiau neklausiame (iki kitos pradžios)."""
+    s = dict(m.summary or {})
+    ch = dict(s.get("choices") or {})
+    ch["stale_keep"] = _ym(m.du_start.year, m.du_start.month)
+    s["choices"] = ch
+    m.summary = s
+    m.save(update_fields=["summary", "updated_at"])
+
+
+def todo_items(company, today=None):
+    """
+    DU Apžvalgai („Ką reikia padaryti“): ką daryti su perėjimu.
+    -> [{status: late|warn, title, sub, action, key}] (nuoroda - perėjimo puslapis)
+    """
+    from docscanner_app.models import PayrollMigration
+    out = []
+    m = PayrollMigration.objects.filter(company=company).order_by("-updated_at").first()
+    if m is None or m.mode != "full":
+        return out
+    if m.status != "confirmed":
+        st = draft_stale(m, today)
+        if st:
+            out.append({"status": "late", "key": "migration-stale", "action": "Atnaujinti",
+                        "title": f"Atnaujinti DU perėjimą – pradžia {st['old']} pasenusi",
+                        "sub": f"{', '.join(st['months'])} DU greičiausiai skaičiuotas ankstesnėje programoje – "
+                               f"perkelkite pradžią į {st['new_start'][:7]}"})
+        elif m.files.exists():
+            out.append({"status": "warn", "key": "migration-draft", "action": "Tęsti",
+                        "title": "Užbaigti DU perėjimą",
+                        "sub": f"DU DokSkene nuo {m.du_start:%Y-%m} · pradėta {m.created_at:%Y-%m-%d}"
+                        if getattr(m, "created_at", None) else f"DU DokSkene nuo {m.du_start:%Y-%m}"})
+        return out
+    gap = gap_state(company, today)
+    if gap:
+        out.append({"status": "late", "key": "migration-gap", "action": "Spręsti",
+                    "title": f"{', '.join(gap['months'])} DU DokSkene nepaskaičiuotas",
+                    "sub": f"Skaičiavote kita programa? Atnaujinkite perėjimą nuo {gap['new_start'][:7]}"
+                           + (" (patvirtinti mėnesiai nesikeis)" if gap["mode"] == "resume" else "")})
+    items = ((m.summary or {}).get("recomputed") or {}).get("review") or []
+    if items:
+        must = any(x.get("code") in ("gpm_check", "last_check", "sick_pay") for x in items)
+        ly, lm = _month_add(m.du_start.year, m.du_start.month, -1)
+        short = {"gpm_check": "GPM nuo sausio (be jo – nepateiksite GPM312)",
+                 "last_check": f"{MONTHS_NOM_LT[lm - 1]} DU (be jo – nepateiksite GPM313)",
+                 "sick_pay": "kam išmokėta daugiau nei Sodroje (GPM312)", "advance": "avansas", "lag": "kada mokamas DU",
+                 "estimated": "apytikslės sumos", "people": "darbuotojų sąrašas", "unassigned": "nepriskirtos sumos",
+                 "missing": "trūksta ataskaitų", "garnish": "išskaitos"}
+        out.append({"status": "late" if must else "warn", "key": "migration-review", "action": "Patikslinti",
+                    "title": f"Patikslinti DU perėjimą ({len(items)})",
+                    "sub": " · ".join(short.get(x.get("code"), "patikrinti") for x in items)})
+    return out
+
+
+MONTHS_NOM_LT = ["Sausio", "Vasario", "Kovo", "Balandžio", "Gegužės", "Birželio", "Liepos", "Rugpjūčio", "Rugsėjo",
+                 "Spalio", "Lapkričio", "Gruodžio"]
 
 
 # ============================================================
