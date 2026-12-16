@@ -3718,19 +3718,20 @@ def _last_month_rows(r, m, npd_status):
     s = m.du_start
     ly, lm = _month_add(s.year, s.month, -1)
     pv = _month_add(ly, lm, -1)
+    paid = _paid_month_fn(r)
     try:
-        alloc = _gpm_alloc(r, _paid_month_fn(r), lambda c: bool(r.employees[c].npd_none)
-                           or _npd_verdict(npd_status.get(c) or {})[0] == "none")
+        _, exact = _npd_detect(r)
     except Exception:                                   # noqa: BLE001
-        alloc = {}
+        exact = {}
     out = {}
     for code, e in r.employees.items():
         inc = e.income.get((ly, lm))
         if not inc or inc <= 0:
             continue
         none = bool(e.npd_none) or _npd_verdict(npd_status.get(code) or {})[0] == "none"
-        if e.income.get(pv) == inc and (code, *pv) in alloc:
-            gpm = alloc[(code, *pv)]
+        ex = exact.get(paid(e, *pv)) or {}
+        if e.income.get(pv) == inc and code in ex:     # ankstesnio mėn. GPM tiksliai žinomas (GPM313 išskaidytas)
+            gpm = ex[code]
         else:
             P = None if none else _params(date(ly, lm, 1))
             gpm = _gpm_std(inc, P) if P is not None else _q(inc * Decimal("0.20"))

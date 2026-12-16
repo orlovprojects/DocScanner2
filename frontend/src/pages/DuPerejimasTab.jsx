@@ -1754,7 +1754,7 @@ function UnpaidDialogBody({ data, locked, busy, onClose, onAction }) {
     if (sheet) people.forEach((p) => {
       const r = rows[p.id];
       if (!r || r.gross == null) return;
-      sheetItems[r.code] = { gross: Math.abs(r.gross - r.gross0) > 0.004 ? String(r.gross) : "", gpm: Math.abs(r.gpm - r.gpm0) > 0.004 ? String(r.gpm) : "" };
+      sheetItems[r.code] = { gross: String(r.gross), gpm: String(r.gpm) };     // kaip matė - tas pats ir patvirtinant
     });
     (sheet ? onAction({ action: "last_check_save", sheet: sheetItems, unpaid: items })
       : onAction({ action: "unpaid_set", items }).then((d) => d && onAction({ action: "set_checked", key: "unpaid", value: true })))
@@ -1855,6 +1855,9 @@ function UnpaidDialogBody({ data, locked, busy, onClose, onAction }) {
     </Dialog>
   );
 }
+
+// patvirtintame perėjime sutikrinti dar galima, kol punktas yra „Perėjime reikia patikslinti“
+const reviewHas = (data, code) => (data.summary?.recomputed?.review || []).some((x) => x.code === code);
 
 // „GPM nuo sausio“: kiekvienam (ir išėjusiems), kam šiais metais iki perėjimo išmokėta - GPM pagal išmokėjimo datą.
 // Reikia metinei GPM312. Sutikrinama su ankstesnės programos GPM / išmokų ataskaita (privaloma prieš patvirtinant).
@@ -2403,9 +2406,9 @@ function Checklist({ data, locked, busy, onAction, onFilter, onUnpaid, onGone, o
   ].filter(Boolean);
   // sutikrinti su ankstesne programa - privaloma (be to patvirtinti negalima)
   const verify = [
-    gc.needed && { done: !!gc.auto_ok || !!chk.gpm, title: gc.auto_ok ? "GPM nuo sausio – sutampa" : `GPM nuo sausio – ${gc.people.length} gyv. (ir išėję)`,
+    gc.needed && { done: !!gc.auto_ok || !!chk.gpm || (locked && !reviewHas(data, "gpm_check")), title: gc.auto_ok ? "GPM nuo sausio – sutampa" : `GPM nuo sausio – ${gc.people.length} gyv. (ir išėję)`,
       sub: `išmokos ${gc.from} – ${gc.to}`, go: onGpm },
-    lastN > 0 && { done: !!chk.unpaid, title: `${cap(monGen(last))} DU – ${lastN} darb.`, sub: "bruto, GPM, į rankas pagal žiniaraštį", go: onUnpaid },
+    lastN > 0 && { done: !!chk.unpaid || (locked && !reviewHas(data, "last_check")), title: `${cap(monGen(last))} DU – ${lastN} darb.`, sub: "bruto, GPM, į rankas pagal žiniaraštį", go: onUnpaid },
     vduHourN > 0 && { done: false, title: `VDU valandos – ${vduHourN} darb.`, sub: "valandinis / suminė: įrašykite dirbtas valandas arba pažymėkite „tinka“", go: () => onFilter("vdu") },
   ].filter(Boolean);
   const check = [
@@ -2674,7 +2677,7 @@ function PeopleStep({ data, locked, busy, onPerson, onAction, onExcel }) {
             {locked ? "peržiūrėti" : "peržiūrėti / keisti avansus"}</Button>
         </Box>
       )}
-      <UnpaidDialog open={unpaidOpen} data={data} locked={locked} busy={busy} onClose={() => setUnpaidOpen(false)} onAction={onAction} />
+      <UnpaidDialog open={unpaidOpen} data={data} locked={locked && !reviewHas(data, "last_check")} busy={busy} onClose={() => setUnpaidOpen(false)} onAction={onAction} />
       <SickPayDialog open={sickOpen} data={data} locked={locked} busy={busy} onClose={() => setSickOpen(false)} onAction={onAction} />
 
       {gone.length > 0 && (
@@ -2729,7 +2732,7 @@ function PeopleStep({ data, locked, busy, onPerson, onAction, onExcel }) {
         </>}
       </Popover>
       <StillWorkingDialog ask={askGone} onClose={() => setAskGone(null)} />
-      <GpmCheckDialog open={gpmOpen} data={data} locked={locked} busy={busy} onClose={() => setGpmOpen(false)} onAction={onAction} />
+      <GpmCheckDialog open={gpmOpen} data={data} locked={locked && !reviewHas(data, "gpm_check")} busy={busy} onClose={() => setGpmOpen(false)} onAction={onAction} />
       {openP && <PersonDialog p={openP} data={data} locked={locked} onPerson={onPerson} onClose={() => setOpenId(null)}
         onAskGone={setAskGone}
         onKids={() => setKids(openP)} onNext={active.length > 1 ? () => setOpenId(nextOf(openP.id)?.id || null) : null} />}
