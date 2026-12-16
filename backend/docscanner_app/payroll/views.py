@@ -1914,7 +1914,12 @@ class PayrollMigrationView(PayrollCompanyMixin, APIView):
             elif a == "manual_set":                     # trūkstamo mėnesio sumos ranka (nėra failo)
                 ms.set_manual(m, request.data.get("kind"), request.data.get("items") or {})
             elif a == "set_sick_pay":                   # kam priklauso darbdavio ligos išmoka (GPM313 > Sodra)
-                ms.set_sick_pay(m, request.data.get("ym"), request.data.get("split") or {}, request.data.get("kind") or "")
+                ms.set_sick_pay(m, request.data.get("ym"), request.data.get("split") or {}, request.data.get("kind") or "",
+                                user=request.user, rows=request.data.get("rows"))
+            elif a == "include_gpm312":                 # išėjęs, neįtrauktas, bet šiais metais gavo pajamų - į GPM312
+                ms.include_for_gpm312(m, request.data.get("id"), user=request.user)
+                if m.status != "confirmed":
+                    ms.analyze_async(m)
             elif a == "set_checked":                    # „Patikrinkite“ sąrašas - pažymėta patikrinta
                 ms.set_checked(m, request.data.get("key"), bool(request.data.get("value", True)))
             elif a == "bulk":                           # visiems iš karto: VDU tinka, suminė pagal normą, grupės profesija
