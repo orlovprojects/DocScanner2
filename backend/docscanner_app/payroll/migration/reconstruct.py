@@ -46,6 +46,7 @@ class EmpHistory:
     rates: dict = field(default_factory=dict)        # (y, m) -> tarifas
     contrib: dict = field(default_factory=dict)      # (y, m) -> įmokos
     extra: dict = field(default_factory=dict)        # (y, m) -> S50 PapilUzm (papildomos pajamos iki MMA)
+    emp_contrib: dict = field(default_factory=dict)  # (y, m) -> S50 darbuotojo įmokos (ApdrImk + PkfImk)
     absences: list = field(default_factory=list)     # (forma, pradžia, pabaiga, kodas)
     pension: bool = False
     fixed_term: bool = False
@@ -232,10 +233,13 @@ def build(parsed_list, force_lag=None, manual=None, known=None):
                     e._src["S50"][ym] = ZERO
                     e.contrib[ym] = ZERO
                     e.extra[ym] = ZERO
+                    e.emp_contrib.pop(ym, None)
                 file_s50.add(k)
                 e._src["S50"][ym] = e._src["S50"].get(ym, ZERO) + row["income"]
                 e.rates[ym], e.contrib[ym] = row["rate"], e.contrib.get(ym, ZERO) + row["contrib"]
                 e.extra[ym] = e.extra.get(ym, ZERO) + (row.get("extra") or ZERO)
+                if row.get("emp") is not None:
+                    e.emp_contrib[ym] = e.emp_contrib.get(ym, ZERO) + row["emp"]
                 if row.get("pran") == "2-SD":
                     e.sd2_months.add(ym)
             elif f in ("1-SD", "S2", "S29", "S31"):

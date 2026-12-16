@@ -344,9 +344,16 @@ SHORT = [
     ("Neišmokėta į rankas, €", "unpaid_amount", 13, "Kiek DU į rankas perėjimo dieną darbuotojui dar neišmokėta (iš senos "
                                                     "programos žiniaraščio, stulpelis „Išmokėti“). Jei jau išmokėjote – 0. "
                                                     "Oranžinė – apskaičiuota apytiksliai, patikrinkite."),
-    ("GPM nuo sausio iki perėjimo, €", "gpm_ytd", 14, "Išskaičiuotas GPM už šiuos metus iki perėjimo (iš senos programos "
-                                                      "išmokų / GPM ataskaitos). Tuščia – paliekame apskaičiuotą (žr. komentarą)."),
+    ("GPM nuo sausio iki perėjimo, €", "gpm_ytd", 14, "Išskaičiuotas GPM nuo išmokų, išmokėtų nuo sausio 1 d. iki perėjimo (pagal "
+                                                      "išmokėjimo datą, iš senos programos išmokų / GPM ataskaitos). DokSkenas jį "
+                                                      "naudos šių metų GPM312. Užpildyta apskaičiuota suma – patikrinkite."),
 ]
+LAST_PARTS = (("gross", "bruto, €", 12, "Priskaičiuota bruto (iš senos programos žiniaraščio). Užpildyta pagal Sodrą."),
+              ("gpm", "GPM, €", 10, "Išskaičiuotas GPM (žiniaraštis). Užpildyta apskaičiuota suma."),
+              ("sodra", "Sodra, €", 10, "Darbuotojo Sodros įmokos (19,5 % + 3 % kaupiantiems). Užpildyta iš Sodros (S50)."),
+              ("net", "į rankas, €", 11, "Suma į rankas (žiniaraštis, „Išmokėti“) – prieš avansą."))
+LAST_RE = re.compile(r"^(\d{4}-\d{2}): (bruto|GPM|Sodra|į rankas), €$")
+LAST_KEY = {"bruto": "gross", "GPM": "gpm", "Sodra": "sodra", "į rankas": "net"}
 VDU_PARTS = (("income", "bruto be atostoginių ir ligos, €", 14,
               "Mėnesio DU ant popieriaus (bruto) už dirbtą laiką: alga, priedai, viršvalandžiai. Neįtraukite atostoginių, "
               "mamadienių, ligos išmokos, ketvirtinių / metinių premijų, išeitinės ir kompensacijų – jie į VDU neįeina "
@@ -358,7 +365,7 @@ VDU_RE = re.compile(r"^(\d{4}-\d{2}): (bruto be atostoginių ir ligos, €|užda
 VDU_KEY = {"bruto be atostoginių ir ligos, €": "income", "uždarbis VDU, €": "income", "dirbta d.": "days", "dirbta val.": "hours"}
 
 
-def export_short(rows, du_start=None, with_gpm=True, vdu_yms=()):
+def export_short(rows, du_start=None, with_gpm=True, vdu_yms=(), last_ym=None):
     """
     rows: [{"p", "salary_hint", "unpaid_estimated", "gpm", "gpm_estimated",
             "vdu": {"unit": day|hour, "months": {ym: {income, days, hours, flag}}}}]. Tik dirbantys.
@@ -387,8 +394,18 @@ def export_short(rows, du_start=None, with_gpm=True, vdu_yms=()):
 
     for c, (title, field, width, tip) in enumerate(cols, start=1):
         head(c, f"Atostogų likutis {vac_day}, d." if field == "vacation_balance" and vac_day else title, width, tip, head_fill)
-    vcol = {}
+    vcol, lcol = {}, {}
     c = len(cols) + 1
+    if last_ym:                                         # paskutinis mėnuo (mokamas perėjimo mėnesį) - kaip žiniaraštyje
+        g = ws.cell(row=1, column=c, value=f"{last_ym} DU – žiniaraštis (pateks į pirmą GPM313)")
+        g.font = Font(bold=True, color="FFFFFF", size=10)
+        g.alignment = Alignment(horizontal="center")
+        for i, (key, label, width, tip) in enumerate(LAST_PARTS):
+            ws.cell(row=1, column=c + i).fill = PatternFill("solid", fgColor="2E75B6")
+            head(c + i, f"{last_ym}: {label}", width, tip, PatternFill("solid", fgColor="DDEBF7"))
+            lcol[key] = c + i
+        ws.merge_cells(start_row=1, start_column=c, end_row=1, end_column=c + len(LAST_PARTS) - 1)
+        c += len(LAST_PARTS)
     for ym in vdu_yms:
         g = ws.cell(row=1, column=c, value=f"{ym} – VDU skaičiavimui")
         g.font = Font(bold=True, color="FFFFFF", size=10)
@@ -408,7 +425,9 @@ def export_short(rows, du_start=None, with_gpm=True, vdu_yms=()):
     for r, x in enumerate(rows, start=3):
         p = x["p"]
         for c, (_, field, _, _) in enumerate(cols, start=1):
-            v = None if field == "gpm_ytd" and getattr(p, field, None) in (None, "") else _out(field, p, {})
+            v = _out(field, p, {})
+            if field == "gpm_ytd" and getattr(p, field, None) in (None, ""):
+                v = float(x["gpm"]) if x.get("gpm") not in (None, "") else None     # apskaičiuota - patikrinti
             cell = ws.cell(row=r, column=c, value=v)
             if field in MONEY:
                 cell.number_format = "0.00"
@@ -427,9 +446,13 @@ def export_short(rows, du_start=None, with_gpm=True, vdu_yms=()):
                                     "įrašykite sumą iš senos programos žiniaraščio.")
         if with_gpm and x.get("gpm") and getattr(p, "gpm_ytd", None) in (None, ""):
             cell = ws[f"{letters['gpm_ytd']}{r}"]
-            cell.comment = _comment(f"Apskaičiavome {str(x['gpm']).replace('.', ',')} € iš GPM313 (visos įmonės sumų) – "
-                                    "įrašykite tikslų iš senos programos.")
-            if x.get("gpm_estimated"):
+            cell.comment = _comment("Apskaičiavome iš GPM313 (visos įmonės sumų) – jei senoje programoje kitaip, pataisykite.")
+            cell.fill = orange
+        for key, col in lcol.items():
+            val = (x.get("last") or {}).get(key)
+            cell = ws.cell(row=r, column=col, value=float(val) if val not in (None, "") else None)
+            cell.number_format = "0.00"
+            if x.get("last") and x["last"].get("est") and key in ("gross", "gpm", "net"):
                 cell.fill = orange
         if getattr(p, "vacation_balance", None) in (None, ""):
             ws[f"{letters['vacation_balance']}{r}"].fill = red
@@ -548,10 +571,14 @@ def parse(file_obj):
             idx[f] = i
     label = {f: str(rows[head_i][i] or "") for f, i in idx.items()}
     vdu_idx = {}                                           # trumpas šablonas: {(mėnuo, income|days|hours): stulpelis}
+    last_idx = {}                                          # paskutinio mėn. žiniaraštis: {gross|gpm|sodra|net: stulpelis}
     for i, c in enumerate(rows[head_i]):
         mm = VDU_RE.match(str(c or "").strip())
         if mm:
             vdu_idx[(mm.group(1), VDU_KEY[mm.group(2)])] = i
+        ml = LAST_RE.match(str(c or "").strip())
+        if ml:
+            last_idx[LAST_KEY[ml.group(2)]] = i
     out, errors = [], []
     for n, row in enumerate(rows[head_i + 1:], start=head_i + 2):
         if not row or not any(c not in (None, "") for c in row):
@@ -655,6 +682,20 @@ def parse(file_obj):
                 problems.append(f"{n} eilutė, {ym} VDU: {e}")
         if vin:
             rec["vdu_in"] = vin
+        lin = {}
+        for key, i in last_idx.items():
+            v = row[i] if i < len(row) else None
+            if v in (None, ""):
+                continue
+            try:
+                d = _dec(v)
+                if d < 0:
+                    raise ValueError("negali būti neigiamas")
+                lin[key] = str(d)
+            except ValueError as e:
+                problems.append(f"{n} eilutė, paskutinio mėn. {key}: {e}")
+        if lin:
+            rec["last_in"] = lin
         # Apskaita -> režimo kodas: suminė - 02, standartinė - SDUP stulpelis arba 01
         if "work_regime" in rec:
             if rec["work_regime"] == "summed":

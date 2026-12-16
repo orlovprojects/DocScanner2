@@ -1818,7 +1818,7 @@ def analyze(m):
         "gpm_check": _safe(lambda: _gpm_check(r, m, npd_status, dict(gpm_calc_all, _src="gpm312" if _gpm312_cover(r, m)[1]
                                                                     else "calc"), _late_months(r, unpaid_calc)),
                            {"needed": False}),
-        "last_month": _safe(lambda: _last_month_rows(r, m, npd_status) if r.lag == 1 else {}, {}),
+        "last_month": _safe(lambda: _last_month_rows(r, m, npd_status, unpaid_calc) if r.lag == 1 else {}, {}),
         # GPM nuo sausio skaičiuojamas iš įkeltų GPM313: iki kurio mėnesio ir kurių šių metų dar trūksta
         "gpm313_until": (lambda ks: f"{ks[-1][0]}-{ks[-1][1]:02d}" if ks else None)(
             sorted(k for k in r.gpm313 if k[0] == s.year and k < (s.year, s.month))),
@@ -1883,6 +1883,7 @@ def analyze(m):
     fresh_job = _fresh_summary(m).get("job") or {}
     if fresh_job.get("rerun"):                          # analizės metu pakeista - fone bus paleista dar kartą
         summary["job"] = fresh_job
+    _recheck(summary)
     m.summary = summary
     m.save(update_fields=["summary", "updated_at"])
     return summary
@@ -3095,9 +3096,13 @@ def confirm(m, user, strict=True):
         if track_unpaid and x.get("estimated") and {"declare_gross", "declare_gpm"} <= pay_fields \
                 and not PayrollHistoryMonth.objects.filter(employee=e, unpaid_income__gt=0).exists():
             inc, net = Decimal(x.get("income") or 0), Decimal(x.get("net") or 0)
+            lmo = last_over.get(code) or {}                 # kaip ankstesnės programos žiniaraštyje
+            inc = Decimal(lmo["gross"]) if lmo.get("gross") else inc
+            net = Decimal(lmo["net"]) if lmo.get("net") else net
             if inc > 0 and net > 0:
                 P = None if p.npd_mode == "none" else _params(date(last_y, last_m, 1))
                 g_full = _gpm_std(inc, P) if P is not None else _q(inc * Decimal("0.20"))
+                g_full = Decimal(lmo["gpm"]) if lmo.get("gpm") else g_full
                 k = p.unpaid_amount / net
                 extra = {"declare_gross": _q(inc * k), "declare_gpm": _q(g_full * k)}
                 est_gpm += extra["declare_gpm"]
@@ -3319,7 +3324,20 @@ def export_excel(m, kind=None):
                                              and "unpaid_amount" not in (p.edited or []),
                          "vdu": vdu,
                          "gpm": gpm_calc.get(p.person_code), "gpm_estimated": bool(summ.get("gpm_split_estimated"))})
-        return export_short(rows, du_start=m.du_start, with_gpm=not use312 and bool(gpm_calc), vdu_yms=sorted(yms))
+        lm, lov = summ.get("last_month") or {}, (summ.get("choices") or {}).get("last_month") or {}
+        last_ym = None
+        if lm and summ.get("lag") == 1:
+            ly, lmo = _month_add(m.du_start.year, m.du_start.month, -1)
+            last_ym = f"{ly}-{lmo:02d}"
+            for x in rows:
+                code = x["p"].person_code
+                if code in lm:
+                    v = dict(lm[code], **{k: w for k, w in (lov.get(code) or {}).items() if w})
+                    g, gp, so = (Decimal(str(v.get(k) or 0)) for k in ("gross", "gpm", "sodra"))
+                    x["last"] = {"gross": v["gross"], "gpm": v["gpm"], "sodra": v["sodra"],
+                                 "net": v.get("net") or str(g - so - gp), "est": lm[code].get("gross_src") == "estimated"}
+        return export_short(rows, du_start=m.du_start, with_gpm=not use312 and bool(gpm_calc), vdu_yms=sorted(yms),
+                            last_ym=last_ym)
     return export(people, m.mode, du_start=m.du_start, salary_check=summ.get("salary_check") or {},
                   summed_start=summed_default_start(m) if m.mode != "sdup" else None)
 
@@ -3332,6 +3350,7 @@ def import_excel(m, file_obj):
     _editable(m)
     rows, errors = parse(file_obj)
     upd = new = 0
+    last_items = {}
     existing = {p.person_code: p for p in m.people.all()}
     for rec in rows:
         code = rec.pop("person_code")
@@ -3345,6 +3364,13 @@ def import_excel(m, file_obj):
             upd += 1
         edited = set(p.edited or [])
         vin = rec.pop("vdu_in", None)
+        lin = rec.pop("last_in", None)
+        if lin:
+            last_items[code] = lin
+        calc_g = ((m.summary or {}).get("gpm_ytd_calc") or {}).get(code)
+        if rec.get("gpm_ytd") is not None and calc_g not in (None, "") and "gpm_ytd" not in edited \
+                and abs(Decimal(str(rec["gpm_ytd"])) - Decimal(str(calc_g))) < Decimal("0.01"):
+            rec.pop("gpm_ytd")                          # palikta apskaičiuota - nežymime kaip įvestos
         if rec.get("lpk_code"):
             rec["lpk4"] = rec["lpk_code"][:4]
         for k, v in rec.items():
@@ -3358,6 +3384,18 @@ def import_excel(m, file_obj):
                 errors.append(f"{p.first_name} {p.last_name}: {e}")
         p.edited = sorted(edited)
         p.save()
+    if last_items and (m.summary or {}).get("last_month"):  # paskutinio mėn. žiniaraštis - sutikrinti dar reikės dialoge
+        lm = m.summary["last_month"]
+        items = {}
+        for c, x in last_items.items():
+            if c not in lm:
+                continue
+            v = dict(lm[c], **x)
+            g, gp, so = (Decimal(str(v.get(k) or 0)) for k in ("gross", "gpm", "sodra"))
+            if x.get("net") and abs(Decimal(x["net"]) - (g - so - gp)) < Decimal("0.01"):
+                x = {k: w for k, w in x.items() if k != "net"}     # į rankas = bruto - Sodra - GPM - nežymime ranka
+            items[c] = x
+        _set_last_month(m, items)
     return upd, new, errors
 
 
@@ -3718,7 +3756,7 @@ def _gpm_check(r, m, npd_status, gpm_calc, late):
             "g313_gpm": str(g313), "use312": use312}
 
 
-def _last_month_rows(r, m, npd_status):
+def _last_month_rows(r, m, npd_status, unpaid=None):
     """
     Paskutinio mėnesio prieš perėjimą DU, išmokamas perėjimo mėnesį (lag 1) - pateks į pirmą GPM313: bruto (Sodra),
     GPM (tos pačios pajamos kaip ankstesnį mėnesį - tas pats GPM kaip skaičiavo ankstesnė programa; kitaip - pagal NPD),
@@ -3745,7 +3783,24 @@ def _last_month_rows(r, m, npd_status):
             P = None if none else _params(date(ly, lm, 1))
             gpm = _gpm_std(inc, P) if P is not None else _q(inc * Decimal("0.20"))
         rate = EMPLOYEE_RATE + (PENSION_RATE if e.pension else ZERO)
-        out[code] = {"gross": str(inc), "gpm": str(gpm), "sodra": str(_q(inc * rate / 100)), "pension": bool(e.pension)}
+        emp = e.emp_contrib.get((ly, lm))
+        out[code] = {"gross": str(inc), "gpm": str(gpm), "pension": bool(e.pension),
+                     "sodra": str(_q(emp)) if emp is not None else str(_q(inc * rate / 100)),
+                     "sodra_src": "S50" if emp is not None else "calc", "gross_src": "S50"}
+    # Sodra šio mėnesio dar neturi - bruto apytiksliai (pagal algą / ankstesnius mėnesius), viskas pagal formulę
+    for code, x in ((unpaid or {}).get("people") or {}).items():
+        if code in out or not x.get("estimated") or code not in r.employees:
+            continue
+        e = r.employees[code]
+        inc = Decimal(str(x.get("income") or 0))
+        if inc <= 0:
+            continue
+        none = bool(e.npd_none) or _npd_verdict(npd_status.get(code) or {})[0] == "none"
+        P = None if none else _params(date(ly, lm, 1))
+        gpm = _gpm_std(inc, P) if P is not None else _q(inc * Decimal("0.20"))
+        rate = EMPLOYEE_RATE + (PENSION_RATE if e.pension else ZERO)
+        out[code] = {"gross": str(_q(inc)), "gpm": str(gpm), "pension": bool(e.pension), "sodra": str(_q(inc * rate / 100)),
+                     "sodra_src": "calc", "gross_src": "estimated"}
     return out
 
 
@@ -3770,6 +3825,36 @@ def _set_gpm_ytd(m, items):
     return out
 
 
+def _seen(summary, key):
+    """Ką vartotojas matė sutikrindamas (apskaičiuotos sumos) - jei vėliau pasikeičia, sutikrinti reikia iš naujo."""
+    if key == "unpaid":
+        return {c: [x.get("gross"), x.get("gpm"), x.get("sodra")] for c, x in (summary.get("last_month") or {}).items()}
+    return {x["code"]: [x.get("income"), x.get("calc")] for x in (summary.get("gpm_check") or {}).get("people") or []}
+
+
+def _remember_seen(m, key):
+    s = dict(m.summary or {})
+    ch = dict(s.get("choices") or {})
+    ch["seen"] = dict(ch.get("seen") or {}, **{key: _seen(s, key)})
+    s["choices"] = ch
+    m.summary = s
+    m.save(update_fields=["summary", "updated_at"])
+
+
+def _recheck(summary):
+    """Po analizės: sutikrintos sumos pasikeitė (kitos ataskaitos, NPD, darbuotojų sąrašas...) - sutikrinti iš naujo."""
+    ch = summary.get("choices") or {}
+    chk, seen = dict(ch.get("checked") or {}), ch.get("seen") or {}
+    again = []
+    for key in ("unpaid", "gpm"):
+        if chk.get(key) and key in seen and seen[key] != _seen(summary, key):
+            chk[key] = False
+            again.append(key)
+    if again:
+        summary["choices"] = dict(ch, checked=chk)
+        summary["recheck"] = again
+
+
 def save_gpm_check(m, items, user=None):
     """
     „GPM nuo sausio – sutikrinkite“: juodraštyje - į perėjimą; patvirtintame - iškart į istoriją iki perėjimo
@@ -3780,6 +3865,7 @@ def save_gpm_check(m, items, user=None):
         _editable(m)
         _set_gpm_ytd(m, items)
         set_checked(m, "gpm", True)
+        _remember_seen(m, "gpm")
         return
     changed = _set_gpm_ytd(m, items)
     s = dict(m.summary or {})                           # patvirtintame analizė nekartojama - suvestinė atnaujinama čia
@@ -3802,6 +3888,7 @@ def save_gpm_check(m, items, user=None):
         if p.gpm_ytd is not None:
             _apply_gpm_ytd(m, p, e, late)
     set_checked(m, "gpm", True)
+    _remember_seen(m, "gpm")
     recompute_review_done(m, "gpm_check")
     _regen_declaration(m.company, "GPM312", m.du_start.year, None)
 
@@ -3829,6 +3916,7 @@ def save_last_check(m, sheet, unpaid, user=None):
         _set_last_month(m, sheet)
         _set_unpaid(m, unpaid)
         set_checked(m, "unpaid", True)
+        _remember_seen(m, "unpaid")
         return
     bl = recompute_blockers(m)
     if bl:
@@ -3836,6 +3924,7 @@ def save_last_check(m, sheet, unpaid, user=None):
     _set_last_month(m, sheet)
     _set_unpaid(m, unpaid)
     set_checked(m, "unpaid", True)
+    _remember_seen(m, "unpaid")
     res = recompute_confirmed(m, apply=True, user=user)
     if res["status"] != "ok":
         raise ValueError(f"Nepavyko perskaičiuoti: {res.get('reason')}")
@@ -3878,7 +3967,7 @@ def _set_last_month(m, items):
     for code, v in (items or {}).items():
         v = v or {}
         rec = {}
-        for k in ("gross", "gpm"):
+        for k in ("gross", "gpm", "sodra", "net"):
             x = v.get(k)
             if x not in (None, ""):
                 d = _q(Decimal(str(x).replace(",", ".").replace(" ", "")))

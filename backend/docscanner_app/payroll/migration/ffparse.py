@@ -144,7 +144,8 @@ def _parse_report(xml, file_name):
                     continue                                    # „Viso“ eilutės
                 p.rows.append({"person": per, "year": year, "month": int(t["Menuo"]), "income": dec(t.get("Uzm")),
                                "rate": dec(t.get("Tarifas")), "contrib": dec(t.get("Imk")), "pran": t.get("Pran", ""),
-                               "extra": dec(t.get("PapilUzm"))})
+                               "extra": dec(t.get("PapilUzm")),
+                               "emp": (dec(t.get("ApdrImk")) or 0) + (dec(t.get("PkfImk")) or 0) if t.get("ApdrImk") else None})
     elif form == "S29":
         for block in re.findall(r"<Tarifas>(.*?)</Tarifas>", xml, re.S):
             rate = dec(_tags(block).get("TarifoReiksme"))
