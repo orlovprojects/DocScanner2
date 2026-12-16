@@ -3420,6 +3420,15 @@ def _recompute_snapshot(m):
     }
 
 
+def _last_check_open(m):
+    """Paskutinio mėn. DU sutikrinimas dar prasmingas: pirma GPM313 (perėjimo mėn.) nepateikta ir jos terminas nepraėjo
+    (praėjus terminui ji jau pateikta kitur - nebeklausiame ir neblokuojame)."""
+    y, mo = _month_add(m.du_start.year, m.du_start.month, 1)
+    if timezone.localdate() > date(y, mo, 15):
+        return False
+    return not _declared(m.company, "GPM313", m.du_start.year, m.du_start.month)
+
+
 def _declared(company, form, year, month):
     """Ar deklaracija jau pateikta DokSkene."""
     from docscanner_app.models import PayrollDeclaration
@@ -3520,7 +3529,7 @@ def recompute_confirmed(m, apply=False, user=None):
                 review.append({"code": "gpm_check", "from": gc_.get("from"), "to": gc_.get("to"), "count": len(gc_.get("people") or []),
                                "text": "Sutikrinkite GPM nuo sausio iki perėjimo su ankstesne programa (reikia GPM312)"})
             lm_ = (m.summary or {}).get("last_month") or {}
-            if lm_ and not chk_.get("unpaid") and not _declared(m.company, "GPM313", m.du_start.year, m.du_start.month):
+            if lm_ and not chk_.get("unpaid") and _last_check_open(m):
                 review.append({"code": "last_check", "count": len(lm_),
                                "text": "Sutikrinkite paskutinio mėnesio DU su ankstesnės programos žiniaraščiu (pateks į pirmą GPM313)"})
             # išskaitų klausimas atsirado vėliau - jau patvirtintuose perėjimuose neklausiama (DU jau skaičiuojamas,
@@ -3846,7 +3855,7 @@ def declaration_block(company, form, year, month=None):
     s = m.summary or {}
     chk = (s.get("choices") or {}).get("checked") or {}
     if form == "GPM313" and (year, month) == (m.du_start.year, m.du_start.month) and s.get("last_month") \
-            and not chk.get("unpaid"):
+            and not chk.get("unpaid") and _last_check_open(m):
         return ("Perėjimas: sutikrinkite paskutinio mėnesio prieš perėjimą DU (bruto, GPM, į rankas) su ankstesnės "
                 "programos žiniaraščiu – „Perėjimas iš kitos programos“ → „Perėjime reikia patikslinti“")
     gc = s.get("gpm_check") or {}
