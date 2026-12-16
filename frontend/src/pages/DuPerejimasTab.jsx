@@ -897,6 +897,18 @@ const vduCheck = (p) => !!p.vdu_auto?.check;
 // VDU pagal mėnesius: kiekvieno iš 3 mėn. uždarbis ir dirbtos dienos (valandos) - iš Sodros arba iš senos programos.
 // VDU = visų 3 mėn. uždarbis / visos dirbtos dienos (ne mėnesių VDU vidurkis), todėl prašome ir dirbto laiko.
 // Neaiškūs mėnesiai pažymimi - patikrinti rekomenduojama, bet perėjimo neblokuoja.
+const VDU_COLS = "96px minmax(0, 1fr) minmax(0, 0.8fr) 64px";
+const VDU_HELP = {
+  income: "Mėnesio uždarbis VDU skaičiavimui (bruto). Įeina: alga ar valandinis atlygis už dirbtą laiką, priedai, priemokos, "
+    + "viršvalandžiai, mėnesio premija. Neįeina: atostoginiai, ligos išmokos, mamadieniai, ketvirtinės / metinės premijos, išeitinė, "
+    + "kompensacijos, dienpinigiai. Rasite ankstesnės programos VDU pažymoje.",
+  days: "Faktiškai dirbtos darbo dienos tą mėnesį – be atostogų, ligos, mamadienių ir kitų nebuvimų. "
+    + "Pvz. mėnesyje 21 darbo diena, iš jų 5 d. atostogų – įrašykite 16.",
+  hours: "Faktiškai dirbtos valandos tą mėnesį (darbo laiko apskaitos žiniaraštis) – be atostogų, ligos ir nebuvimų, viršvalandžiai įeina.",
+  title: "VDU = 3 mėnesių uždarbis ÷ 3 mėnesių dirbtos dienos. Valandinis atlygis ar suminė apskaita – skaičiuojama €/val., "
+    + "kitais atvejais – €/d. Užpildėme iš Sodros ir kalendoriaus; pažymėtus mėnesius palyginkite su ankstesnės programos VDU pažyma.",
+};
+
 function VduBlock({ p, locked, set }) {
   const a = p.vdu_auto;
   if (!a) {
@@ -928,37 +940,55 @@ function VduBlock({ p, locked, set }) {
         </Alert>
       )}
       <Box sx={{ border: "1px solid #EAECF0", borderRadius: 2, overflow: "hidden" }}>
-        {a.rows.map((x, i) => {
+        <Box sx={{ display: "grid", gridTemplateColumns: VDU_COLS, gap: 1, px: 1.5, py: 0.75, bgcolor: "#F9FAFB", alignItems: "center" }}>
+          {[["Mėnuo"], ["Bruto VDU, €", VDU_HELP.income], [hourUnit ? "Dirbta val." : "Dirbta d.", hourUnit ? VDU_HELP.hours : VDU_HELP.days],
+            [empUnit]].map(([t, h]) => (
+            <Box key={t} sx={{ display: "flex", alignItems: "center", gap: 0.4 }}>
+              <Typography sx={{ fontSize: 12, fontWeight: 600, color: "text.secondary" }}>{t}</Typography>
+              {h && <Tooltip arrow title={<Typography sx={{ fontSize: 12.5, lineHeight: 1.5 }}>{h}</Typography>}>
+                <HelpOutlineIcon sx={{ fontSize: 15, color: "text.secondary", cursor: "help" }} /></Tooltip>}
+            </Box>
+          ))}
+        </Box>
+        {a.rows.map((x) => {
           const e = edits[x.ym] || {};
           const uKey = hourUnit ? "hours" : "days";
           const autoUnits = hourUnit ? x.auto_hours : x.auto_days;
+          const short = x.flag ? String(x.flag).split(/ – |\. /)[0] : "";
           return (
-            <Box key={x.ym} sx={{ px: 1.5, py: 1, borderTop: i ? "1px solid #EAECF0" : 0, ...(x.flag ? hl : {}) }}>
-              <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
-                <Typography sx={{ fontSize: 13, fontWeight: 600, width: 112 }}>{ymLabel(x.ym)}</Typography>
-                {locked ? <Typography sx={{ fontSize: 13 }}>{x.income ? `${toComma(x.income)} € / ${toComma(hourUnit ? x.hours : x.days)} ${hourUnit ? "val." : "d."}` : "–"}</Typography>
-                  : <>
-                    <Num value={e.income ?? ""} width={118} suffix="€" placeholder={x.sodra_income ? toComma(x.sodra_income) : "bruto"}
-                      onSave={(v) => saveMonth(x.ym, { income: v, rate: "" })} />
-                    <Typography sx={{ fontSize: 13, color: "text.secondary" }}>/</Typography>
-                    <Num value={e[uKey] ?? ""} width={84} suffix={hourUnit ? "val." : "d."} placeholder={toComma(autoUnits)}
-                      onSave={(v) => saveMonth(x.ym, { [uKey]: v, rate: "" })} />
-                  </>}
-                <Typography sx={{ fontSize: 12.5, fontWeight: 600, ml: 0.5 }}>{x.rate ? `= ${toComma(x.rate)} ${empUnit}` : ""}</Typography>
+            <Box key={x.ym} sx={{ px: 1.5, py: 1, borderTop: "1px solid #EAECF0", ...(x.flag ? hl : {}) }}>
+              <Box sx={{ display: "grid", gridTemplateColumns: VDU_COLS, gap: 1, alignItems: "center" }}>
+                <Typography sx={{ fontSize: 13, fontWeight: 600 }}>{ymLabel(x.ym)}</Typography>
+                {locked ? <>
+                  <Typography sx={{ fontSize: 13 }}>{x.income ? toComma(x.income) : "–"}</Typography>
+                  <Typography sx={{ fontSize: 13 }}>{toComma(hourUnit ? x.hours : x.days) || "–"}</Typography>
+                </> : <>
+                  <Num value={e.income ?? ""} width="100%" suffix="€" placeholder={x.sodra_income ? toComma(x.sodra_income) : "bruto"}
+                    onSave={(v) => saveMonth(x.ym, { income: v, rate: "" })} />
+                  <Num value={e[uKey] ?? ""} width="100%" suffix={hourUnit ? "val." : "d."} placeholder={toComma(autoUnits)}
+                    onSave={(v) => saveMonth(x.ym, { [uKey]: v, rate: "" })} />
+                </>}
+                <Typography sx={{ fontSize: 13, fontWeight: 700 }}>{x.rate ? toComma(x.rate) : "–"}</Typography>
               </Box>
-              <Typography sx={{ fontSize: 11.5, color: "text.secondary", mt: 0.25 }}>
-                {x.sodra_rate ? `Sodra: ${toComma(x.sodra_income)} € / ${toComma(autoUnits)} ${hourUnit ? "val." : "d."} pagal kalendorių` : "Sodroje nėra"}
-                {x.excluded > 0 && ` · be ${x.excluded} d. ligos / nebuvimo`}
-                {e.rate && !e.income && ` · anksčiau įvesta ${toComma(e.rate)} ${empUnit}`}
-              </Typography>
-              {x.flag && <Typography sx={{ fontSize: 12, color: "#B54708", mt: 0.5 }}>⚠ {x.flag}</Typography>}
-              {!locked && x.flag && (
-                <Box component="span" onClick={() => saveMonth(x.ym, { ok: true })}
-                  sx={{ fontSize: 12, color: "primary.main", cursor: "pointer", textDecoration: "underline" }}>Patikrinau, tinka</Box>
+              <Box sx={{ display: "flex", alignItems: "center", gap: 1, mt: 0.5, flexWrap: "wrap" }}>
+                <Typography sx={{ fontSize: 11.5, color: "text.secondary", flex: 1 }}>
+                  {x.sodra_rate ? `Sodra: ${toComma(x.sodra_income)} € · ${toComma(autoUnits)} ${hourUnit ? "val." : "d."} pagal kalendorių` : "Sodroje nėra"}
+                  {x.excluded > 0 && ` · be ${x.excluded} d. ligos / nebuvimo`}
+                  {e.rate && !e.income && ` · anksčiau įvesta ${toComma(e.rate)} ${empUnit}`}
+                </Typography>
+                {x.ok && !x.flag && !x.edited && <Typography sx={{ fontSize: 12, color: "#067647" }}>✓ Patikrinta
+                  {!locked && <Box component="span" onClick={() => saveMonth(x.ym, { ok: false })}
+                    sx={{ color: "primary.main", cursor: "pointer", ml: 1 }}>atšaukti</Box>}</Typography>}
+              </Box>
+              {x.flag && (
+                <Box sx={{ display: "flex", alignItems: "center", gap: 1, mt: 0.5 }}>
+                  <Typography sx={{ fontSize: 12, color: "#B54708", flex: 1 }}>⚠ {cap(short)}
+                    {short !== x.flag && <Tooltip arrow title={<Typography sx={{ fontSize: 12.5 }}>{x.flag}</Typography>}>
+                      <HelpOutlineIcon sx={{ fontSize: 14, ml: 0.5, verticalAlign: "-2px", cursor: "help" }} /></Tooltip>}</Typography>
+                  {!locked && <Button size="small" variant="outlined" onClick={() => saveMonth(x.ym, { ok: true })}
+                    sx={{ textTransform: "none", py: 0, minWidth: 0, fontSize: 12 }}>Tinka</Button>}
+                </Box>
               )}
-              {x.ok && !x.flag && !x.edited && <Typography sx={{ fontSize: 12, color: "#067647", mt: 0.25 }}>✓ Patikrinta
-                {!locked && <Box component="span" onClick={() => saveMonth(x.ym, { ok: false })}
-                  sx={{ color: "primary.main", cursor: "pointer", ml: 1 }}>atšaukti</Box>}</Typography>}
             </Box>
           );
         })}
@@ -2943,12 +2973,15 @@ function PeopleStep({ data, locked, busy, onPerson, onAction, onExcel, onReports
 
       <Popover open={!!vduP} anchorEl={vduAt?.el} onClose={() => setVduAt(null)} disableScrollLock
         anchorOrigin={{ vertical: "bottom", horizontal: "left" }} transformOrigin={{ vertical: "top", horizontal: "left" }}
-        PaperProps={{ sx: { p: 2, width: 480, maxWidth: "95vw", borderRadius: 2.5 } }}>
+        PaperProps={{ sx: { p: 2, width: 540, maxWidth: "95vw", borderRadius: 2.5 } }}>
         {vduP && <>
-          <Typography sx={{ fontSize: 14.5, fontWeight: 700 }}>VDU – {vduP.first_name} {vduP.last_name}</Typography>
-          <Typography sx={{ fontSize: 12.5, color: "text.secondary", mt: 0.25, mb: 1, lineHeight: 1.5 }}>
-            Apskaičiavome iš Sodros duomenų. Pažymėtus mėnesius palyginkite su ankstesnės programos VDU pažyma – jei sutampa, spauskite
-            „Patikrinau, tinka“, jei ne – įrašykite mėnesio bruto (be atostoginių ir ligos išmokų) ir faktiškai dirbtas {vduP.vdu_auto?.unit === "hour" ? "valandas" : "dienas"}.</Typography>
+          <Box sx={{ display: "flex", alignItems: "center", gap: 0.75 }}>
+            <Typography sx={{ fontSize: 14.5, fontWeight: 700 }}>VDU – {vduP.first_name} {vduP.last_name}</Typography>
+            <Tooltip arrow title={<Typography sx={{ fontSize: 12.5, lineHeight: 1.5 }}>{VDU_HELP.title}</Typography>}>
+              <HelpOutlineIcon sx={{ fontSize: 17, color: "text.secondary", cursor: "help" }} /></Tooltip>
+          </Box>
+          <Typography sx={{ fontSize: 12.5, color: "text.secondary", mt: 0.25, mb: 1 }}>
+            Pažymėtus mėnesius palyginkite su ankstesnės programos VDU pažyma.</Typography>
           <VduBlock p={vduP} locked={locked} set={(patch) => onPerson(vduP.id, patch)} />
         </>}
       </Popover>
