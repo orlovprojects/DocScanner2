@@ -48,6 +48,7 @@ const MBSkaiciuokle = lazy(() => import('./pages/MBSkaiciuokle'));
 const InvoiceGenerator = lazy(() => import('./pages/InvoiceGenerator'));
 const BuhalterinenApskaita = lazy(() => import('./pages/BuhalterineApskaita'));
 const SumaZodziais = lazy(() => import('./pages/SumaZodziais'));
+const TabelisPildymas = lazy(() => import('./pages/TabelisPildymas'));
 const AboutUs = lazy(() => import('./pages/ApieMus'));
 
 const AdminDashboard = lazy(() => import("./pages/AdminDashboard"));
@@ -332,6 +333,7 @@ function App() {
                 <Route path="/priminti-slaptazodi" element={<PasswordReset />} />
                 <Route path="/buhalterine-apskaita" element={<BuhalterinenApskaita />} />
                 <Route path="/suma-zodziais" element={<SumaZodziais />} />
+                <Route path="/darbo-laiko-apskaitos-ziniarastis" element={<TabelisPildymas />} />
                 <Route path="/privatumo-politika" element={<Privacy />} />
                 <Route path="/naudojimo-taisykles" element={<Terms />} />
                 <Route path="/saskaitu-israsymas" element={<InvoiceGenerator />} />

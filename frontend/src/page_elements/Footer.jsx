@@ -97,12 +97,11 @@ const css = `
 }
 
 body .dsf{margin:0;overflow:clip}
-body .dsf .df-description{font:normal 400 clamp(32px,3.05vw,56px)/1.16 "Bebas Neue",Georgia,serif;letter-spacing:-.046em}
-body .dsf .df-brand{font-size:clamp(23px,1.8vw,30px);gap:7px}
-body .dsf .df-brand svg{width:clamp(42px,3.3vw,54px)}
+body .dsf .df-description{font:normal 400 28px/1.16 "Bebas Neue",Georgia,serif;letter-spacing:-.046em}
+body .dsf .df-brand{font-size:20px;gap:6px}
+body .dsf .df-brand svg{width:36px}
 body .dsf .df-bottom{border-top-color:rgba(38,40,44,.13);padding-block:26px;color:#24262a}
 body .dsf{background:linear-gradient(to top,#f9e4e4,#f0f0f0 62%)}
-@media(max-width:760px){body .dsf .df-brand{font-size:20px;gap:5px}body .dsf .df-brand svg{width:36px}body .dsf .df-description{font-size:clamp(18px,6.45vw,36px)}}
 body .dsf .df-description{letter-spacing:0}
 @media(max-width:760px){body .dsf .df-description{display:none}
 body .dsf .df-identity{border:0;padding:30px 0 15px}
