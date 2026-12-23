@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import { Helmet } from 'react-helmet';
 import { publicApi } from "../api/endpoints"; // axios instance
-import "./AtlyginimoSkaiciuokle2027.css";
+import "../styles/AtlyginimoSkaiciuokle2027.css";
 
 /**
  * Atlyginimo skaičiuoklė 2027
