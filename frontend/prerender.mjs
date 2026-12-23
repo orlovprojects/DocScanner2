@@ -10,8 +10,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const routesToPrerender = [
-  '/',                      
-  '/2025',                      
+  '/',
+  '/2026',
+  '/2025',
+  // '/darbo-uzmokescio-apskaita',                    
   '/saskaitu-skaitmenizavimas-dokskenas',
   '/apie-mus',
   '/registruotis',
@@ -36,6 +38,7 @@ const routesToPrerender = [
   '/debetas',
   '/finvalda',
   '/individualios-veiklos-skaiciuokle',
+  '/mazosios-bendrijos-skaiciuokle',
 ];
 
 const distDir = path.resolve(__dirname, 'dist');
