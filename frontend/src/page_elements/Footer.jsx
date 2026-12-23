@@ -21,6 +21,7 @@ const groups = [
   ['Įrankiai', [
     ['DAS generatorius','/tinklarastis/darbo-apmokeimo-sistemos-das-dokumento-generatorius'],
     ['Atlyginimo skaičiuoklė','/'],
+    ['Darbo laiko žiniaraštis','/darbo-laiko-apskaitos-ziniarastis'],
     ['IV skaičiuoklė','/individualios-veiklos-skaiciuokle'],
     ['MB skaičiuoklė','/mazosios-bendrijos-skaiciuokle'],
     ['GPM skaičiuoklė','/gpm-skaiciuokle'],
