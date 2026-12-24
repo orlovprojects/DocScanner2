@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { useAuth } from "../contexts/useAuth";
-import { useNavigate, useLocation } from "react-router-dom";
+import { useNavigate, useLocation, Link as RouterLink } from "react-router-dom";
 import {
   AppBar,
   Toolbar,
@@ -33,8 +33,12 @@ import KeyboardArrowDownIcon from "@mui/icons-material/KeyboardArrowDown";
 import ExpandLess from "@mui/icons-material/ExpandLess";
 import ExpandMore from "@mui/icons-material/ExpandMore";
 import AdminPanelSettingsIcon from "@mui/icons-material/AdminPanelSettings";
+import DocumentScannerOutlinedIcon from "@mui/icons-material/DocumentScannerOutlined";
+import ReceiptLongOutlinedIcon from "@mui/icons-material/ReceiptLongOutlined";
+import PaymentsOutlinedIcon from "@mui/icons-material/PaymentsOutlined";
 
 import { api } from "../api/endpoints";
+import HeaderChristmas from "./HeaderChristmas"; // KALĖDOS - po švenčių ištrinti
 
 // ─── Mega-menu config ────────────────────────────────────────────
 const MEGA_MENUS = {
@@ -72,6 +76,174 @@ const MEGA_MENUS = {
       { text: "Nustatymai", path: "/israsymas/nustatymai" },
     ],
   },
+};
+
+// ─── Neprisijungusiems: DokSkeno galimybės ───────────────────────
+const GUEST_FEATURES = {
+  label: "DokSkeno galimybės",
+  items: [
+    {
+      text: "Sąskaitų skaitmenizavimas",
+      note: "Nuskaito sąskaitas ir perkelia į apskaitos programą",
+      path: "/saskaitu-skaitmenizavimas-dokskenas",
+      icon: DocumentScannerOutlinedIcon,
+      color: "#C4252B",
+      bg: "#FBE4E2",
+    },
+    {
+      text: "Sąskaitų išrašymas",
+      note: "Sąskaitos klientams, siuntimas ir mokėjimai",
+      path: "/saskaitu-israsymas",
+      icon: ReceiptLongOutlinedIcon,
+      color: "#1F5C94",
+      bg: "#E0ECF7",
+    },
+    {
+      text: "Darbo užmokesčio apskaita",
+      note: "Grafikai, tabeliai, atlyginimai ir deklaracijos",
+      path: "/darbo-uzmokescio-apskaita",
+      icon: PaymentsOutlinedIcon,
+      color: "#0F6B54",
+      bg: "#DFF3EC",
+    },
+  ],
+};
+
+const GuestMegaMenu = () => {
+  const [open, setOpen] = useState(false);
+  const anchorRef = useRef(null);
+  const timeoutRef = useRef(null);
+  const hoverRef = useRef(false);
+  const { pathname } = useLocation();
+
+  useEffect(() => () => clearTimeout(timeoutRef.current), []);
+
+  const handleEnter = (e) => {
+    if (e.pointerType !== "mouse") return;
+    clearTimeout(timeoutRef.current);
+    hoverRef.current = true;
+    setOpen(true);
+  };
+
+  const handleLeave = (e) => {
+    if (e.pointerType !== "mouse") return;
+    hoverRef.current = false;
+    timeoutRef.current = setTimeout(() => setOpen(false), 150);
+  };
+
+  return (
+    <ClickAwayListener onClickAway={() => setOpen(false)}>
+      <Box
+        onPointerEnter={handleEnter}
+        onPointerLeave={handleLeave}
+        onKeyDown={(e) => {
+          if (e.key !== "Escape") return;
+          setOpen(false);
+          anchorRef.current?.focus();
+        }}
+        onBlur={(e) => {
+          if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setOpen(false);
+        }}
+        sx={{ position: "relative", display: "inline-flex" }}
+      >
+        <Button
+          ref={anchorRef}
+          disableRipple
+          aria-expanded={open}
+          aria-controls="guest-features"
+          onClick={() => setOpen((prev) => hoverRef.current || !prev)}
+          sx={{
+            color: "black",
+            fontWeight: 700,
+            fontFamily: "Arial",
+            textTransform: "none",
+            fontSize: 16,
+            whiteSpace: "nowrap",
+            px: 1.5,
+            minHeight: 44,
+            "&:hover": { background: "#F5F5F5" },
+          }}
+          endIcon={
+            <KeyboardArrowDownIcon
+              sx={{
+                transition: "transform 0.2s",
+                transform: open ? "rotate(180deg)" : "rotate(0deg)",
+              }}
+            />
+          }
+        >
+          {GUEST_FEATURES.label}
+        </Button>
+
+        <Popper
+          id="guest-features"
+          open={open}
+          anchorEl={anchorRef.current}
+          placement="bottom"
+          transition
+          disablePortal
+          sx={{ zIndex: 1300 }}
+        >
+          {({ TransitionProps }) => (
+            <Grow {...TransitionProps} style={{ transformOrigin: "center top" }}>
+              <Paper
+                elevation={0}
+                sx={{
+                  mt: 0.5,
+                  p: 1,
+                  width: 400,
+                  maxWidth: "calc(100vw - 32px)",
+                  borderRadius: 3,
+                  border: "1px solid #E6E6E6",
+                  boxShadow: "0 16px 40px rgba(30, 30, 34, 0.14)",
+                }}
+              >
+                {GUEST_FEATURES.items.map(({ text, note, path, icon: Icon, color, bg }) => (
+                  <Box
+                    key={path}
+                    component={RouterLink}
+                    to={path}
+                    aria-current={pathname === path ? "page" : undefined}
+                    onClick={() => setOpen(false)}
+                    sx={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 1.75,
+                      p: 1.25,
+                      borderRadius: 2,
+                      color: "black",
+                      fontFamily: "Arial",
+                      textDecoration: "none",
+                      background: pathname === path ? "#F5F5F5" : "none",
+                      "&:hover, &:focus-visible": { background: "#F5F5F5", color: "black" },
+                    }}
+                  >
+                    <Box
+                      sx={{
+                        display: "grid",
+                        placeItems: "center",
+                        flexShrink: 0,
+                        width: 44,
+                        height: 44,
+                        borderRadius: 2,
+                        background: bg,
+                      }}
+                    >
+                      <Icon sx={{ fontSize: 24, color }} />
+                    </Box>
+                    <Box sx={{ minWidth: 0, textAlign: "left" }}>
+                      <Box sx={{ fontSize: 16, fontWeight: 700, lineHeight: 1.3 }}>{text}</Box>
+                      <Box sx={{ mt: 0.25, fontSize: 14, color: "#555A5F", lineHeight: 1.35 }}>{note}</Box>
+                    </Box>
+                  </Box>
+                ))}
+              </Paper>
+            </Grow>
+          )}
+        </Popper>
+      </Box>
+    </ClickAwayListener>
+  );
 };
 
 // ─── Desktop hover-dropdown ──────────────────────────────────────
@@ -323,6 +495,8 @@ const Header = () => {
   const [anchorEl, setAnchorEl] = useState(null);
   const isMobile = useMediaQuery("(max-width:600px)");
   const open = Boolean(anchorEl);
+  // svečio meniu platesnis, todėl planšetėje rodomas burgeris
+  const navFrom = isAuthenticated ? "sm" : "md";
 
   // Профиль для проверки is_superuser
   const [profile, setProfile] = useState(null);
@@ -387,10 +561,6 @@ const Header = () => {
     { text: "Papildyti", onClick: () => nav("/papildyti") },
   ];
 
-  const guestDesktopItems = [
-    { text: "DokSkenas", onClick: () => nav("/saskaitu-skaitmenizavimas-dokskenas") },
-  ];
-
   useEffect(() => {
     console.log("Header detected authentication state change:", isAuthenticated);
   }, [isAuthenticated]);
@@ -423,12 +593,13 @@ const Header = () => {
               alt={logoAlt}
               style={{ height: "40px", marginRight: 10 }}
             />
+            <HeaderChristmas /> {/* KALĖDOS - po švenčių ištrinti */}
           </Box>
 
           {/* ── Центр-меню (desktop) ─────────────────────────── */}
           <Box
             sx={{
-              display: { xs: "none", sm: "flex" },
+              display: { xs: "none", [navFrom]: "flex" },
               alignItems: "center",
               justifyContent: "center",
               flex: "1 1 0",
@@ -468,31 +639,14 @@ const Header = () => {
                 ))}
               </>
             ) : (
-              guestDesktopItems.map((item, index) => (
-                <Button
-                  key={index}
-                  onClick={item.onClick}
-                  sx={{
-                    mx: 2,
-                    color: "black",
-                    fontWeight: 700,
-                    fontFamily: "Arial",
-                    background: "none",
-                    textTransform: "none",
-                    fontSize: 16,
-                    "&:hover": { background: "#F5F5F5" },
-                  }}
-                >
-                  {item.text}
-                </Button>
-              ))
+              <GuestMegaMenu />
             )}
           </Box>
 
           {/* ── Правая часть (desktop) ───────────────────────── */}
           <Box
             sx={{
-              display: { xs: "none", sm: "flex" },
+              display: { xs: "none", [navFrom]: "flex" },
               alignItems: "center",
               justifyContent: "flex-end",
               flex: "1 1 0",
@@ -503,19 +657,18 @@ const Header = () => {
                 color="inherit"
                 sx={{
                   mr: 2,
-                  borderColor: "#F5BE0D",
+                  px: 2.75,
+                  minHeight: 44,
+                  borderRadius: "99px",
                   color: "white",
-                  background:
-                    "linear-gradient(90deg,rgb(162, 0, 255) 0%,rgb(90, 51, 189) 100%)",
+                  background: "#1B1C1E",
                   fontWeight: 600,
-                  fontFamily: "Arial",
+                  fontFamily: "Inter, Arial, sans-serif",
+                  fontSize: 15,
+                  letterSpacing: "normal",
                   textTransform: "none",
-                  paddingLeft: 2,
-                  paddingRight: 2,
-                  "&:hover": {
-                    background:
-                      "linear-gradient(90deg,rgb(90, 51, 189) 0%, rgb(162, 0, 255) 100%)",
-                  },
+                  whiteSpace: "nowrap",
+                  "&:hover": { background: "#3A3D41" },
                 }}
                 onClick={handleStartTrial}
               >
@@ -554,7 +707,7 @@ const Header = () => {
           {/* ── Бургер (mobile) ──────────────────────────────── */}
           <Box
             sx={{
-              display: { xs: "flex", sm: "none" },
+              display: { xs: "flex", [navFrom]: "none" },
               alignItems: "center",
               ml: 1,
             }}
@@ -636,7 +789,7 @@ const Header = () => {
         open={isDrawerOpen}
         onClose={() => setIsDrawerOpen(false)}
       >
-        <Box sx={{ width: 250, fontFamily: "Arial" }}>
+        <Box sx={{ width: 290, fontFamily: "Arial" }}>
           <Box sx={{ display: "flex", justifyContent: "flex-end", p: 1 }}>
             <IconButton onClick={() => setIsDrawerOpen(false)}>
               <CloseIcon />
@@ -646,15 +799,23 @@ const Header = () => {
             {/* ── Гость ─────────────────────────────────────── */}
             {!isAuthenticated && (
               <>
-                <ListItem
-                  button
-                  onClick={() => {
-                    setIsDrawerOpen(false);
-                    nav("/saskaitu-skaitmenizavimas-dokskenas");
-                  }}
-                >
-                  <ListItemText primary="DokSkenas" />
-                </ListItem>
+                <Box sx={{ px: 2, pb: 0.5, fontSize: 14, color: "#555A5F" }}>{GUEST_FEATURES.label}</Box>
+                {GUEST_FEATURES.items.map(({ text, path, icon: Icon, color }) => (
+                  <ListItem
+                    button
+                    key={path}
+                    onClick={() => {
+                      setIsDrawerOpen(false);
+                      nav(path);
+                    }}
+                  >
+                    <ListItemIcon sx={{ minWidth: 40 }}>
+                      <Icon sx={{ color }} />
+                    </ListItemIcon>
+                    <ListItemText primary={text} />
+                  </ListItem>
+                ))}
+                <Divider sx={{ my: 1 }} />
                 <ListItem
                   button
                   onClick={() => {
