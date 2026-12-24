@@ -42,7 +42,7 @@ const Privacy = lazy(() => import('./pages/Privacy'));
 const AtlyginimoSkaiciuokle2025 = lazy(() => import('./pages/AtlyginimoSkaiciuokle2025'));
 const AtlyginimoSkaiciuokle2026 = lazy(() => import('./pages/AtlyginimoSkaiciuokle2026'));
 const AtlyginimoSkaiciuokle2027 = lazy(() => import('./pages/AtlyginimoSkaiciuokle2027'));
-// const DarboUzmokescioApskaita = lazy(() => import('./pages/DarboUzmokescioApskaita'));
+const DarboUzmokescioApskaita = lazy(() => import('./pages/DarboUzmokescioApskaita'));
 const IndividualiosVeiklosSkaiciuokle2026 = lazy(() => import('./pages/IndividualiosVeiklosSkaiciuokle2026'));
 const MBSkaiciuokle = lazy(() => import('./pages/MBSkaiciuokle'));
 const InvoiceGenerator = lazy(() => import('./pages/InvoiceGenerator'));
@@ -262,7 +262,7 @@ function App() {
                 <Route path="/apie-mus" element={<AboutUs />} />
                 <Route path="/2025" element={<AtlyginimoSkaiciuokle2025 />} />
                 <Route path="/2026" element={<AtlyginimoSkaiciuokle2026 />} />
-                {/* <Route path="/darbo-uzmokescio-apskaita" element={<DarboUzmokescioApskaita />} /> */}
+                <Route path="/darbo-uzmokescio-apskaita" element={<DarboUzmokescioApskaita />} />
                 <Route path="/individualios-veiklos-skaiciuokle" element={<IndividualiosVeiklosSkaiciuokle2026 />} />
                 <Route path="/mazosios-bendrijos-skaiciuokle" element={<MBSkaiciuokle />} />
                 <Route path="/saskaitu-skaitmenizavimas-dokskenas" element={<Dokskenas />} />

@@ -1,0 +1,1093 @@
+@font-face {
+  font-family: Inter;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/fonts/inter-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-024F;
+}
+@font-face {
+  font-family: Inter;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/fonts/inter-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+2000-206F, U+20AC, U+2190-2199, U+2212;
+}
+@font-face {
+  font-family: "Schibsted Grotesk";
+  font-weight: 400 900;
+  font-display: swap;
+  src: url("/fonts/schibsted-grotesk-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-024F;
+}
+@font-face {
+  font-family: "Schibsted Grotesk";
+  font-weight: 400 900;
+  font-display: swap;
+  src: url("/fonts/schibsted-grotesk-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+2000-206F, U+20AC, U+2212;
+}
+
+.dul {
+  --ink: #1b1c1e;
+  --text: #43474b;
+  --muted: #4d5156;
+  --line: #dcdcdc;
+  --soft: #f4f3f2;
+  --green: #0f6b54;
+  --pad: clamp(20px, 5vw, 80px);
+  --gap: clamp(80px, 9vw, 136px);
+  --head: "Schibsted Grotesk", Inter, system-ui, sans-serif;
+  background: #fff;
+  color: var(--ink);
+  font: 400 17px/1.55 Inter, system-ui, sans-serif;
+  letter-spacing: normal;
+  text-align: left;
+  color-scheme: light;
+  overflow-x: clip;
+}
+.dul,
+.dul *,
+.dul *::before,
+.dul *::after {
+  box-sizing: border-box;
+}
+.dul h1,
+.dul h2,
+.dul h3,
+.dul p,
+.dul ul,
+.dul ol,
+.dul dl,
+.dul dd {
+  margin: 0;
+  padding: 0;
+}
+.dul ul,
+.dul ol {
+  list-style: none;
+}
+/* svetainės bendri stiliai kai kuriems elementams nustato kitą šriftą */
+.dul :where(p, span, a, li, label, small, i, em, b, summary, th, td, dt, dd) {
+  font-family: inherit;
+}
+.dul [hidden] {
+  display: none;
+}
+.dul button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.dul a:focus-visible,
+.dul button:focus-visible,
+.dul summary:focus-visible,
+.dul input:focus-visible {
+  outline: 3px solid #e3222a;
+  outline-offset: 3px;
+}
+.dul h1,
+.dul h2,
+.dul h3 {
+  color: inherit;
+  font-family: var(--head);
+  font-weight: 600;
+  letter-spacing: -0.032em;
+  text-transform: none;
+  text-wrap: balance;
+}
+.dul h1 {
+  font-size: clamp(36px, 4.3vw, 61px);
+  line-height: 1.06;
+}
+.dul h2 {
+  font-size: clamp(34px, 3.6vw, 50px);
+  line-height: 1.08;
+}
+.dul h2.is-center {
+  max-width: 20em;
+  margin: 0 auto;
+  text-align: center;
+}
+.dul h3 {
+  font-size: clamp(27px, 2.5vw, 34px);
+  line-height: 1.14;
+}
+.dul strong {
+  font-family: var(--head);
+  font-weight: 600;
+  letter-spacing: -0.032em;
+}
+.dul b {
+  font-weight: 600;
+}
+
+/* Išdėstymas */
+.dul-wrap {
+  width: 100%;
+  max-width: calc(1280px + 2 * var(--pad));
+  margin: 0 auto;
+  padding: 0 var(--pad);
+}
+.dul-wrap.is-narrow {
+  max-width: calc(1040px + 2 * var(--pad));
+}
+.dul-section {
+  padding-bottom: var(--gap);
+  scroll-margin-top: 100px;
+}
+.dul-section.is-after-dark {
+  padding-top: var(--gap);
+}
+.dul-split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(36px, 5vw, 76px);
+  align-items: center;
+}
+.dul-split.is-top {
+  align-items: start;
+}
+
+/* Mygtukai */
+.dul .dul-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 58px;
+  padding: 0 28px;
+  border: 1px solid transparent;
+  border-radius: 99px;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-align: center;
+  text-decoration: none;
+  transition: background-color 0.15s;
+}
+.dul .dul-btn-dark,
+.dul .dul-btn-dark:hover {
+  background: var(--ink);
+  color: #fff;
+}
+.dul .dul-btn-dark:hover {
+  background: #3a3d41;
+}
+.dul-videos {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  margin-top: 18px;
+}
+.dul .dul-video-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 17px;
+  font-weight: 600;
+  text-align: left;
+}
+.dul-video-link svg {
+  transition: transform 0.2s;
+}
+.dul-video-link:hover svg {
+  transform: scale(1.12);
+}
+.dul-video-link:hover span {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+/* Bendri elementai */
+.dul-check {
+  flex: none;
+}
+.dul-check circle {
+  fill: #bfe8da;
+}
+.dul-check path {
+  stroke: #0f4f3e;
+}
+.dul-pill {
+  padding: 4px 12px;
+  border-radius: 99px;
+  background: #dff3ec;
+  color: var(--green);
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.dul-pill.is-dark {
+  background: var(--ink);
+  color: #fff;
+}
+.dul-card {
+  min-width: 0;
+  padding: 24px;
+  border-radius: 18px;
+  background: #fff;
+  box-shadow: 0 14px 34px rgba(40, 40, 44, 0.09);
+}
+.dul-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.dul-card-head > span:not(.dul-pill) {
+  color: #54585d;
+  font-size: 15px;
+}
+
+/* Pirmas ekranas */
+.dul-hero {
+  padding: clamp(44px, 5.5vw, 84px) 0 clamp(56px, 6vw, 92px);
+  background:
+    radial-gradient(60% 75% at 100% 0%, #f8c9c6 0%, rgba(251, 226, 222, 0.75) 45%, rgba(255, 255, 255, 0) 100%),
+    radial-gradient(34% 55% at 0% 88%, #fbd5cf 0%, rgba(255, 255, 255, 0) 100%),
+    #fff;
+}
+.dul .dul-lead {
+  max-width: 32em;
+  margin-top: 24px;
+  color: #3c3f43;
+  font-size: clamp(18px, 1.45vw, 21px);
+  line-height: 1.5;
+}
+.dul-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 34px;
+}
+.dul .dul-note {
+  margin-top: 20px;
+  color: var(--muted);
+  font-size: 16px;
+}
+.dul-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 24px;
+  padding: clamp(24px, 4vw, 52px) clamp(18px, 4vw, 56px);
+  border-radius: 28px;
+  background: linear-gradient(150deg, #e8787a 0%, #f0a59b 52%, #f7cdb8 100%);
+  animation: dul-up 0.9s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.dul-stage .dul-card {
+  width: 100%;
+  box-shadow: 0 24px 50px rgba(110, 34, 34, 0.22);
+}
+.dul-card-label {
+  margin-top: 16px;
+  color: #54585d;
+  font-size: 15px;
+}
+.dul-card-sum {
+  font: 600 clamp(38px, 4vw, 54px) / 1.15 var(--head);
+  letter-spacing: -0.032em;
+}
+.dul .dul-stage ul {
+  margin-top: 14px;
+}
+.dul-stage li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 0;
+  border-top: 1px solid #ececec;
+  font-size: 16px;
+}
+.dul-stage li b {
+  flex: 1;
+}
+.dul-stage li span {
+  color: var(--muted);
+  font-size: 15px;
+  text-align: right;
+}
+/* Animacija: žingsniai pažymimi iš eilės, tada pasirodo suma.
+   Tik transform ir opacity, be JavaScript. Pradžia - 0.8 s, žingsnis - 1 s. */
+.dul-stage li {
+  position: relative;
+  --at: 0.8s;
+}
+.dul-stage li:nth-child(2) {
+  --at: 1.8s;
+}
+.dul-stage li:nth-child(3) {
+  --at: 2.8s;
+}
+.dul-stage li:nth-child(4) {
+  --at: 3.8s;
+}
+.dul-stage li > * {
+  animation: dul-show 0.5s calc(var(--at) + 0.7s) ease-out backwards;
+}
+.dul-stage li .dul-check {
+  animation: dul-check 0.6s calc(var(--at) + 0.7s) ease-out backwards;
+}
+.dul-stage li::before {
+  position: absolute;
+  top: 50%;
+  left: 2px;
+  width: 22px;
+  height: 22px;
+  margin-top: -11px;
+  border: 3px solid #d5d8da;
+  border-top-color: var(--green);
+  border-radius: 50%;
+  content: "";
+  opacity: 0;
+  animation: dul-spin 0.75s var(--at) linear;
+}
+.dul-status {
+  display: grid;
+  justify-items: end;
+}
+.dul-status > * {
+  grid-area: 1 / 1;
+}
+.dul-status .is-progress {
+  background: #fdeccb;
+  color: #7a4a00;
+  opacity: 0;
+  animation: dul-hide 5.4s linear;
+}
+.dul-status .is-done {
+  animation: dul-check-pill 0.6s 5.4s ease-out backwards;
+}
+.dul-card-sum {
+  white-space: nowrap;
+}
+.dul-card-sum > span {
+  display: inline-block;
+  height: 1.15em;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+  vertical-align: top;
+}
+.dul-card-sum i {
+  position: relative;
+  display: block;
+  font-style: normal;
+  animation: dul-roll 1.9s 3s cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
+}
+.dul-card-sum > span:nth-of-type(1) i {
+  --rows: -3;
+}
+.dul-card-sum > span:nth-of-type(n + 2) i {
+  --rows: -4;
+}
+.dul-card-sum > span:nth-of-type(2) i {
+  animation-duration: 2.05s;
+}
+.dul-card-sum > span:nth-of-type(n + 3) i {
+  animation-duration: 2.25s;
+}
+.dul-card-sum > span:nth-of-type(n + 5) i {
+  animation-duration: 2.5s;
+}
+.dul-card-sum i::after {
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  white-space: pre;
+  content: attr(data-roll);
+  transform: translateX(-50%);
+}
+@keyframes dul-up {
+  from {
+    transform: translateY(26px);
+  }
+}
+@keyframes dul-show {
+  from {
+    opacity: 0.4;
+  }
+}
+@keyframes dul-hide {
+  0%,
+  96% {
+    opacity: 1;
+  }
+}
+@keyframes dul-spin {
+  from {
+    opacity: 1;
+  }
+  99% {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+    transform: rotate(1turn);
+  }
+}
+@keyframes dul-check {
+  from {
+    opacity: 0;
+    transform: scale(0.3);
+  }
+  60% {
+    opacity: 1;
+    transform: scale(1.18);
+  }
+}
+@keyframes dul-check-pill {
+  from {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+  60% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+@keyframes dul-roll {
+  from {
+    transform: translateY(calc(var(--rows) * 1.15em));
+  }
+}
+
+/* Deklaracijų juosta */
+.dul-declarations {
+  display: flex;
+  align-items: center;
+  gap: 40px;
+  margin-bottom: clamp(64px, 7vw, 104px);
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.dul-declarations p {
+  flex: none;
+  max-width: 11em;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.dul-ticker {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  padding: 24px 0;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 48px, #000 calc(100% - 48px), transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 48px, #000 calc(100% - 48px), transparent);
+}
+.dul-ticker ul {
+  display: flex;
+  flex: none;
+  animation: dul-ticker 45s linear infinite;
+}
+.dul-ticker:hover ul {
+  animation-play-state: paused;
+}
+.dul-ticker li {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding-right: 48px;
+  color: var(--muted);
+  font-size: 16px;
+  white-space: nowrap;
+}
+.dul-ticker strong {
+  color: var(--ink);
+  font-size: 25px;
+  line-height: 1.4;
+}
+@keyframes dul-ticker {
+  to {
+    transform: translateX(-100%);
+  }
+}
+
+/* Kaip veikia */
+.dul .dul-sub {
+  max-width: 36em;
+  margin: 16px auto 34px;
+  color: var(--muted);
+  font-size: 18px;
+  text-align: center;
+}
+.dul-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-bottom: 28px;
+}
+.dul .dul-tabs button {
+  min-height: 48px;
+  padding: 0 24px;
+  border: 1px solid #c6c8ca;
+  border-radius: 99px;
+  background: #fff;
+  font-size: 16px;
+  font-weight: 600;
+}
+.dul .dul-tabs button:hover {
+  background: #f2f2f2;
+}
+.dul .dul-tabs button[aria-pressed="true"] {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: #fff;
+}
+.dul-panel {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(28px, 4vw, 60px);
+  align-items: center;
+  min-height: 560px;
+  padding: clamp(24px, 4.4vw, 64px);
+  border-radius: 28px;
+  background: var(--soft);
+}
+.dul .dul-panel > div:first-child p {
+  margin-top: 16px;
+  color: var(--text);
+}
+.dul .dul-panel > div:first-child b {
+  color: var(--ink);
+}
+.dul .dul-example {
+  margin-top: 16px;
+  color: #5d6166;
+  font-size: 14px;
+  text-align: center;
+}
+.dul-shifts {
+  display: grid;
+  grid-template-columns: 68px repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  align-items: center;
+  margin-top: 16px;
+  font-size: 15px;
+}
+.dul-shifts small,
+.dul-days small {
+  color: var(--muted);
+  font-size: 14px;
+}
+.dul-shifts small {
+  text-align: center;
+}
+.dul-shifts span[class] {
+  display: grid;
+  height: 40px;
+  place-items: center;
+  border-radius: 8px;
+  font-weight: 600;
+}
+.dul .is-R {
+  background: #f6c9c0;
+}
+.dul .is-V {
+  background: #c5dcf0;
+}
+.dul .is-P {
+  background: var(--soft);
+  color: #5d6166;
+}
+.dul-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 20px;
+  margin-top: 18px;
+  color: var(--muted);
+  font-size: 14px;
+}
+.dul-legend span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.dul-legend i {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+}
+.dul-days {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 18px;
+}
+.dul-days > div {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 8px 0;
+  border-radius: 12px;
+  background: var(--soft);
+  transition: background-color 0.2s;
+}
+.dul-days > div.is-changed {
+  background: #f9e0dc;
+}
+.dul .dul-days button {
+  width: 100%;
+  height: 42px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 22px;
+  line-height: 1;
+}
+.dul-days strong {
+  font-size: 27px;
+  line-height: 1;
+}
+.dul .dul-panel dl {
+  margin-top: 20px;
+  font-size: 16px;
+}
+.dul-panel dl > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-top: 1px solid #ececec;
+}
+.dul-panel dt {
+  color: var(--muted);
+}
+.dul-panel dd {
+  white-space: nowrap;
+}
+.dul-panel dl > .is-total {
+  padding: 12px 0 0;
+  border-top: 2px solid var(--ink);
+}
+.dul-panel .is-total dt {
+  color: var(--ink);
+  font-weight: 600;
+}
+.dul-panel .is-total dd {
+  color: var(--green);
+  font: 600 30px/1.2 var(--head);
+  letter-spacing: -0.032em;
+}
+.dul-table-scroll {
+  padding: 14px 20px;
+  overflow-x: auto;
+}
+.dul-salaries {
+  width: 100%;
+  min-width: 430px;
+  border-collapse: collapse;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.dul-salaries th,
+.dul-salaries td {
+  padding: 14px 8px;
+  border-bottom: 1px solid #e6e6e6;
+  font-weight: 400;
+  text-align: right;
+  white-space: nowrap;
+}
+.dul-salaries th:first-child {
+  padding-left: 0;
+  text-align: left;
+}
+.dul-salaries thead th {
+  color: #5d6166;
+  font-size: 14px;
+}
+.dul-salaries tfoot th,
+.dul-salaries tfoot td {
+  border-bottom: 0;
+  font-weight: 700;
+}
+.dul-submissions li {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 18px 0;
+  border-top: 1px solid #ececec;
+}
+.dul-submissions li:first-child {
+  border-top: 0;
+}
+.dul-submissions strong {
+  width: 88px;
+  font-size: 22px;
+}
+.dul-submissions span:nth-child(2) {
+  flex: 1;
+  color: var(--muted);
+  font-size: 15px;
+}
+.dul-submissions .dul-pill {
+  padding: 8px 16px;
+  font-size: 15px;
+}
+
+/* Automatizacija */
+.dul-automation {
+  width: 100%;
+  margin-top: 36px;
+  border-collapse: collapse;
+  font-size: clamp(16px, 1.35vw, 19px);
+  line-height: 1.4;
+}
+.dul-automation th,
+.dul-automation td {
+  padding: 20px 12px 20px 0;
+  border-bottom: 1px solid var(--line);
+  font-weight: 400;
+  text-align: left;
+  vertical-align: top;
+}
+.dul-automation th:first-child {
+  width: 66%;
+}
+.dul-automation thead th {
+  padding-bottom: 12px;
+  color: var(--muted);
+  font-size: 15px;
+  font-weight: 600;
+}
+.dul-automation tbody th {
+  font-weight: 500;
+}
+.dul-automation th div {
+  display: flex;
+  gap: 14px;
+}
+
+/* Perėjimas */
+.dul-migration {
+  padding: clamp(24px, 4vw, 52px);
+  border-radius: 28px;
+  background: linear-gradient(200deg, #cfe0ef 0%, #e6edf3 60%, #f3dcd6 100%);
+}
+.dul-migration ul {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.dul-migration li {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 16px 18px;
+  border-radius: 14px;
+  background: #fff;
+}
+.dul-migration li b {
+  margin-top: 8px;
+}
+.dul-migration li span {
+  color: var(--muted);
+  font-size: 14px;
+}
+.dul-found {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 12px;
+  padding: 18px 20px;
+  border-radius: 14px;
+  background: var(--ink);
+  color: #fff;
+}
+.dul-found .dul-check circle {
+  fill: #5fd0ac;
+}
+.dul .dul-text {
+  margin-top: 18px;
+  color: var(--text);
+  font-size: 18px;
+}
+.dul .dul-steps {
+  margin-top: 28px;
+  border-bottom: 1px solid var(--line);
+}
+.dul-steps li {
+  display: flex;
+  gap: 18px;
+  padding: 18px 0;
+  border-top: 1px solid var(--line);
+}
+.dul-steps strong {
+  flex: none;
+  width: 16px;
+  font-size: 24px;
+  line-height: 1.1;
+}
+
+/* DAS ir SDUP */
+.dul-dark {
+  margin: 0 clamp(12px, 1.6vw, 24px);
+  padding: clamp(48px, 7vw, 104px) 0;
+  border-radius: 32px;
+  background: var(--ink);
+  color: #fff;
+  scroll-margin-top: 100px;
+}
+.dul-dark .dul-wrap {
+  padding: 0 clamp(20px, 4.6vw, 80px);
+}
+.dul-dark h2 {
+  max-width: 15em;
+}
+.dul-dark-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+  margin-top: 44px;
+}
+.dul-dark-grid > div {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: clamp(26px, 3vw, 42px);
+  border-radius: 22px;
+  background: #303236;
+}
+.dul .dul-dark-grid p {
+  margin-top: 14px;
+  color: #d9dbdd;
+}
+.dul-dark-grid > .is-pink {
+  background: #f9e0dc;
+  color: var(--ink);
+}
+.dul .dul-dark-grid .is-pink p {
+  margin-bottom: 28px;
+  color: #3f3a3a;
+}
+.dul-dark-grid .dul-btn {
+  margin-top: auto;
+}
+
+/* Savitarna */
+.dul-savitarna {
+  padding: clamp(20px, 3.4vw, 48px) clamp(16px, 3.4vw, 48px) 0;
+  border-radius: 28px;
+  background: #e4ecdf;
+  overflow: hidden;
+}
+.dul-savitarna img {
+  display: block;
+  width: 100%;
+  max-width: 560px;
+  height: auto;
+  margin: 0 auto;
+  border: 8px solid var(--ink);
+  border-bottom: 0;
+  border-radius: 28px 28px 0 0;
+}
+
+/* Skaičiai */
+.dul .dul-numbers {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(24px, 4vw, 64px);
+  margin-top: clamp(36px, 4vw, 56px);
+}
+.dul-numbers li {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+.dul-numbers strong {
+  font-size: clamp(76px, 8vw, 116px);
+  line-height: 1;
+}
+.dul-numbers b {
+  margin-top: 12px;
+  font-size: 19px;
+  line-height: 1.35;
+}
+.dul-numbers span {
+  max-width: 19em;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 16px;
+  text-wrap: balance;
+}
+
+/* Kaina */
+.dul-price {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border: 1px solid #d4d4d4;
+  border-radius: 28px;
+}
+.dul-price > div {
+  padding: clamp(28px, 4.4vw, 64px);
+}
+.dul-price label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-top: 40px;
+  font-weight: 600;
+}
+.dul-price label strong {
+  font-size: 34px;
+}
+.dul-price input {
+  display: block;
+  width: 100%;
+  height: 32px;
+  margin: 0;
+  accent-color: var(--ink);
+  cursor: pointer;
+}
+.dul .dul-price p {
+  margin-top: 14px;
+  color: var(--muted);
+  font-size: 16px;
+}
+.dul-price .is-total {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  border-radius: 27px;
+  background: var(--soft);
+}
+.dul-price .is-total strong {
+  margin-right: 10px;
+  font-size: clamp(60px, 6.4vw, 92px);
+  line-height: 1;
+}
+.dul-price .is-total span {
+  color: var(--muted);
+  font-size: 18px;
+}
+.dul .dul-price .is-total p {
+  margin: 18px 0 28px;
+  color: var(--text);
+  font-size: 17px;
+}
+
+/* DUK */
+.dul-faq {
+  border-top: 1px solid #cfcfcf;
+}
+.dul-faq details {
+  border-bottom: 1px solid #cfcfcf;
+}
+.dul-faq summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  min-height: 68px;
+  padding: 10px 0;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.4;
+  list-style: none;
+  cursor: pointer;
+}
+.dul-faq summary::-webkit-details-marker {
+  display: none;
+}
+.dul-faq summary span {
+  font-size: 28px;
+  font-weight: 400;
+  line-height: 1;
+  transition: transform 0.2s;
+}
+.dul-faq details[open] summary span {
+  transform: rotate(45deg);
+}
+.dul .dul-faq p {
+  padding: 0 40px 24px 0;
+  color: var(--text);
+}
+
+/* Pabaiga */
+.dul-final {
+  margin: 0 clamp(12px, 1.6vw, 24px) 24px;
+  padding: clamp(56px, 7vw, 108px) clamp(24px, 5vw, 84px);
+  border-radius: 32px;
+  background: linear-gradient(120deg, #e8787a 0%, #f0a59b 50%, #f9d8c6 100%);
+}
+.dul .dul-final h2 {
+  max-width: 13em;
+  margin-bottom: 34px;
+  font-size: clamp(38px, 4.6vw, 64px);
+  line-height: 1.05;
+}
+
+@media (max-width: 900px) {
+  .dul-split,
+  .dul-panel,
+  .dul-dark-grid,
+  .dul-price {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .dul-panel {
+    align-items: start;
+    min-height: 0;
+  }
+  .dul .dul-numbers {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 40px;
+  }
+  .dul-declarations {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    padding-top: 22px;
+  }
+  .dul-declarations p {
+    max-width: none;
+  }
+  .dul-ticker {
+    padding: 12px 0 20px;
+  }
+  /* pirma antraštė, tada paveikslas */
+  #perejimas .dul-migration {
+    order: 2;
+  }
+}
+@media (max-width: 480px) {
+  .dul .dul-btn {
+    width: 100%;
+    padding: 0 16px;
+  }
+  .dul-panel {
+    padding: 24px 16px;
+  }
+  .dul-card {
+    padding: 20px 18px;
+  }
+  .dul-status {
+    justify-items: start;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dul-stage,
+  .dul-stage *,
+  .dul-stage *::before {
+    animation: none !important;
+  }
+  .dul-ticker {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+  .dul-ticker ul {
+    flex-wrap: wrap;
+    flex: 1;
+    animation: none;
+  }
+  .dul-ticker ul + ul {
+    display: none;
+  }
+}

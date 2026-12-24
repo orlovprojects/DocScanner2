@@ -40,9 +40,11 @@ const social = [
 const css = `
 @font-face{font-family:Inter;font-weight:100 900;font-display:swap;src:url("/fonts/inter-latin-ext.woff2") format("woff2");unicode-range:U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF}
 @font-face{font-family:Inter;font-weight:100 900;font-display:swap;src:url("/fonts/inter-latin.woff2") format("woff2");unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
-@font-face{font-family:"Bebas Neue";font-weight:400;font-display:swap;src:url("/fonts/bebas-neue.woff2") format("woff2")}
-.dsf{--ink:#212224;--muted:#45474a;--line:#d5d6d5;--red:#e3222a;background:#f3f3f1;color:var(--ink);font:400 15px/1.5 Inter,Arial,sans-serif;letter-spacing:-.014em;text-align:left;margin-top:48px}
+@font-face{font-family:"Schibsted Grotesk";font-weight:400 900;font-display:swap;src:url("/fonts/schibsted-grotesk-latin-ext.woff2") format("woff2");unicode-range:U+0100-024F}
+@font-face{font-family:"Schibsted Grotesk";font-weight:400 900;font-display:swap;src:url("/fonts/schibsted-grotesk-latin.woff2") format("woff2");unicode-range:U+0000-00FF,U+2000-206F,U+20AC,U+2212}
+.dsf{--ink:#212224;--muted:#45474a;--line:#d5d6d5;--red:#e3222a;background:#f3f3f1;color:var(--ink);font:400 16px/1.5 Inter,system-ui,sans-serif;letter-spacing:normal;text-align:left;margin-top:48px}
 .dsf *{box-sizing:border-box}
+.dsf :where(a,span,b,li,button){font-family:inherit}
 .dsf a{color:inherit;text-decoration:none}
 .dsf a:hover,.dsf .df-more:hover{color:var(--red)}
 .dsf :is(a,summary,button):focus-visible{outline:2px solid var(--red);outline-offset:3px}
@@ -57,18 +59,18 @@ const css = `
 .dsf .df-grid{display:grid;grid-template-columns:1fr max-content;gap:3vw;padding:clamp(40px,3.8vw,64px) 0 clamp(58px,5vw,86px)}
 .dsf .df-nav{display:grid;grid-template-columns:1.34fr 1fr .86fr 1.04fr;gap:2.4vw}
 .dsf details,.dsf ul,.dsf li,.dsf summary{padding:0;margin:0;list-style:none;border:none}
-.dsf summary{font-weight:590;letter-spacing:-.025em;font-size:16px;line-height:24px}
+.dsf summary{font:600 19px/26px "Schibsted Grotesk",Inter,sans-serif;letter-spacing:-.025em}
 .dsf summary::-webkit-details-marker{display:none}
 .dsf ul{margin-top:8px;color:var(--muted)}
 .dsf li a{display:inline-block;padding:6px 0}
-.dsf .df-more{cursor:pointer;background:none;padding:6px 0 0;font:inherit;letter-spacing:inherit;font-weight:500;gap:9px;border:none;color:var(--ink)}
+.dsf .df-more{cursor:pointer;background:none;padding:6px 0 0;font:inherit;letter-spacing:inherit;font-weight:600;gap:9px;border:none;color:var(--ink)}
 .dsf .df-more span{font-size:19px;font-weight:350;line-height:1}
 .dsf .df-side{display:flex;flex-direction:column;justify-content:space-between;align-items:flex-end}
 .dsf .df-social{margin:-7px -7px 0 0;gap:6px;color:#56585a}
 .dsf .df-social a{display:grid;place-items:center;width:44px;height:44px}
 .dsf .df-social svg{width:22px;height:22px}
-.dsf .df-contact{font-weight:515;gap:9px;border-bottom:1px solid #939598;padding:0 0 5px}
-.dsf .df-bottom{--line:#56342c30;justify-content:space-between;border-top:1px solid var(--line);font-size:13px;color:#504442;gap:16px;padding:24px 0 32px;flex-wrap:wrap}
+.dsf .df-contact{font-weight:600;gap:9px;border-bottom:1px solid #939598;padding:0 0 5px}
+.dsf .df-bottom{--line:#56342c30;justify-content:space-between;border-top:1px solid var(--line);font-size:14px;color:#504442;gap:16px;padding:24px 0 32px;flex-wrap:wrap}
 .dsf .df-bottom a{padding:6px 0}
 .dsf .df-legal{gap:26px}
 .dsf .df-year a{margin-left:7px;text-decoration:underline;text-underline-offset:3px}
@@ -84,26 +86,25 @@ const css = `
 .dsf .df-grid{padding:0 0 20px;gap:20px}
 .dsf .df-nav{display:block}
 .dsf details{border-bottom:1px solid var(--line)}
-.dsf summary{display:flex;align-items:center;justify-content:space-between;min-height:55px;cursor:pointer;font-size:15px}
+.dsf summary{display:flex;align-items:center;justify-content:space-between;min-height:55px;cursor:pointer;font-size:18px}
 .dsf summary:after{content:'';width:8px;height:8px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin:0 5px 4px 0}
 .dsf details[open] summary:after{transform:rotate(225deg);margin-top:9px}
 .dsf ul{margin:-4px 0 12px}
 .dsf li a,.dsf .df-more{padding:10px 0}
 .dsf .df-more{margin:-10px 0 12px}
 .dsf .df-social{gap:0}
-.dsf .df-contact{gap:7px;font-size:14px}
+.dsf .df-contact{gap:7px;font-size:16px}
 .dsf .df-bottom{flex-direction:column;align-items:flex-start;gap:9px;padding:22px 0 28px}
 .dsf .df-copy{order:3}
 .dsf .df-legal{gap:15px;flex-wrap:wrap}
 }
 
 body .dsf{margin:0;overflow:clip}
-body .dsf .df-description{font:normal 400 28px/1.16 "Bebas Neue",Georgia,serif;letter-spacing:-.046em}
+body .dsf .df-description{font:600 28px/1.14 "Schibsted Grotesk",Inter,sans-serif;letter-spacing:-.032em}
 body .dsf .df-brand{font-size:20px;gap:6px}
 body .dsf .df-brand svg{width:36px}
 body .dsf .df-bottom{border-top-color:rgba(38,40,44,.13);padding-block:26px;color:#24262a}
 body .dsf{background:linear-gradient(to top,#f9e4e4,#f0f0f0 62%)}
-body .dsf .df-description{letter-spacing:0}
 @media(max-width:760px){body .dsf .df-description{display:none}
 body .dsf .df-identity{border:0;padding:30px 0 15px}
 body .dsf .df-grid{gap:0;padding:0}
@@ -170,100 +171,3 @@ export default function Footer({show2026Archive = false}) {
     </div>
   </footer>;
 }
-
-/*
-Copyright © 2010 by Dharma Type.
-
-This Font Software is licensed under the SIL Open Font License, Version 1.1.
-This license is copied below, and is also available with a FAQ at:
-http://scripts.sil.org/OFL
-
-
------------------------------------------------------------
-SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
------------------------------------------------------------
-
-PREAMBLE
-The goals of the Open Font License (OFL) are to stimulate worldwide
-development of collaborative font projects, to support the font creation
-efforts of academic and linguistic communities, and to provide a free and
-open framework in which fonts may be shared and improved in partnership
-with others.
-
-The OFL allows the licensed fonts to be used, studied, modified and
-redistributed freely as long as they are not sold by themselves. The
-fonts, including any derivative works, can be bundled, embedded,
-redistributed and/or sold with any software provided that any reserved
-names are not used by derivative works. The fonts and derivatives,
-however, cannot be released under any other type of license. The
-requirement for fonts to remain under this license does not apply
-to any document created using the fonts or their derivatives.
-
-DEFINITIONS
-"Font Software" refers to the set of files released by the Copyright
-Holder(s) under this license and clearly marked as such. This may
-include source files, build scripts and documentation.
-
-"Reserved Font Name" refers to any names specified as such after the
-copyright statement(s).
-
-"Original Version" refers to the collection of Font Software components as
-distributed by the Copyright Holder(s).
-
-"Modified Version" refers to any derivative made by adding to, deleting,
-or substituting -- in part or in whole -- any of the components of the
-Original Version, by changing formats or by porting the Font Software to a
-new environment. 
-
-"Author" refers to any designer, engineer, programmer, technical
-writer or other person who contributed to the Font Software.
-
-PERMISSION & CONDITIONS
-Permission is hereby granted, free of charge, to any person obtaining
-a copy of the Font Software, to use, study, copy, merge, embed, modify,
-redistribute, and sell modified and unmodified copies of the Font
-Software, subject to the following conditions:
-
-1) Neither the Font Software nor any of its individual components,
-in Original or Modified Versions, may be sold by itself.
-
-2) Original or Modified Versions of the Font Software may be bundled,
-redistributed and/or sold with any software, provided that each copy
-contains the above copyright notice and this license. These can be
-included either as stand-alone text files, human-readable headers or
-in the appropriate machine-readable metadata fields within text or
-binary files as long as those fields can be easily viewed by the user.
-
-3) No Modified Version of the Font Software may use the Reserved Font
-Name(s) unless explicit written permission is granted by the corresponding
-Copyright Holder. This restriction only applies to the primary font name as
-presented to the users.
-
-4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
-Software shall not be used to promote, endorse or advertise any
-Modified Version, except to acknowledge the contribution(s) of the
-Copyright Holder(s) and the Author(s) or with their explicit written
-permission.
-
-5) The Font Software, modified or unmodified, in part or in whole,
-must be distributed entirely under this license, and must not be
-distributed under any other license. The requirement for fonts to
-remain under this license does not apply to any document created
-using the Font Software.
-
-TERMINATION
-This license becomes null and void if any of the above conditions are
-not met.
-
-DISCLAIMER
-THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
-OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
-COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
-INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
-DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
-OTHER DEALINGS IN THE FONT SOFTWARE.
-
-*/

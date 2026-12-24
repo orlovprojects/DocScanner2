@@ -13,7 +13,7 @@ const routesToPrerender = [
   '/',
   '/2026',
   '/2025',
-  // '/darbo-uzmokescio-apskaita',  
+  '/darbo-uzmokescio-apskaita',  
   '/darbo-laiko-apskaitos-ziniarastis',                  
   '/saskaitu-skaitmenizavimas-dokskenas',
   '/apie-mus',
