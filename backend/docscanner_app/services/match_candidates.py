@@ -4,7 +4,7 @@ services/match_candidates.py
 Kandidatų paieška rankiniam banko operacijos susiejimui su dokumentu.
 
 incoming -> Invoice (pardavimo SF)
-outgoing -> Purchase (pirkimo dokumentai)
+outgoing -> Purchase (pirkimo dokumentai) ir pardavimo kreditinės (pinigų grąžinimas pirkėjui)
 """
 
 import logging
@@ -187,6 +187,55 @@ def _build_doc_info(doc, is_invoice, txn=None):
     }
 
 
+def _load_docs(Model, txn, user, company_profile, q, date_from, date_to, status, same_currency):
+    from ..models import Invoice
+
+    is_invoice = Model is Invoice
+
+    qs = Model.objects.filter(user=user)
+    if company_profile:
+        qs = qs.filter(company_profile=company_profile)
+
+    if is_invoice:
+        qs = qs.exclude(status__in=["draft", "cancelled"])
+        # Įplauka dengia SF, išlaida - tik kreditinę
+        if txn.is_incoming:
+            qs = qs.exclude(invoice_type="kreditine")
+        else:
+            qs = qs.filter(invoice_type="kreditine")
+    else:
+        qs = qs.exclude(status__in=["cancelled", "annulled"])
+
+    if date_from:
+        qs = qs.filter(invoice_date__gte=date_from)
+    if date_to:
+        qs = qs.filter(invoice_date__lte=date_to)
+
+    # ── Valiuta ──
+    if same_currency:
+        qs = qs.filter(currency__iexact=(txn.currency or "EUR"))
+
+    # ── Paieška ──
+    if q:
+        party = "buyer" if is_invoice else "seller"
+        qs = qs.filter(
+            Q(**{f"{party}_name__icontains": q})
+            | Q(**{f"{party}_id__icontains": q})
+            | Q(document_number__icontains=q)
+            | Q(document_series__icontains=q)
+        )
+
+    qs = qs.select_related("scanned_document").annotate(_allocated=ALLOC_SUM)
+
+    # ── Statusas pagal likutį ──
+    if status == "unpaid":
+        qs = qs.filter(_allocated__lte=Decimal("0"))
+    elif status == "partial":
+        qs = qs.filter(_allocated__gt=Decimal("0"))
+
+    return list(qs.order_by("-invoice_date", "-id")[:400])
+
+
 def get_match_candidates(
     txn,
     direction,
@@ -203,61 +252,20 @@ def get_match_candidates(
 ):
     from ..models import Invoice, Purchase
 
-    is_invoice = direction == "incoming"
-    Model = Invoice if is_invoice else Purchase
-
-    qs = Model.objects.filter(user=user)
-    if company_profile:
-        qs = qs.filter(company_profile=company_profile)
-
-    if is_invoice:
-        qs = qs.exclude(status__in=["draft", "cancelled"])
-    else:
-        qs = qs.exclude(status__in=["cancelled", "annulled"])
-
     # ── Datos ──
     txn_date = txn.transaction_date
     if date_from is None and date_to is None and txn_date:
         date_from = txn_date - timedelta(days=DEFAULT_DAYS_BACK)
         date_to = txn_date + timedelta(days=DEFAULT_DAYS_FORWARD)
-    if date_from:
-        qs = qs.filter(invoice_date__gte=date_from)
-    if date_to:
-        qs = qs.filter(invoice_date__lte=date_to)
 
-    # ── Valiuta ──
-    if same_currency:
-        qs = qs.filter(currency__iexact=(txn.currency or "EUR"))
-
-    # ── Paieška ──
-    if q:
-        if is_invoice:
-            qs = qs.filter(
-                Q(buyer_name__icontains=q)
-                | Q(buyer_id__icontains=q)
-                | Q(document_number__icontains=q)
-                | Q(document_series__icontains=q)
-            )
-        else:
-            qs = qs.filter(
-                Q(seller_name__icontains=q)
-                | Q(seller_id__icontains=q)
-                | Q(document_number__icontains=q)
-                | Q(document_series__icontains=q)
-            )
-
-    qs = qs.select_related("scanned_document").annotate(_allocated=ALLOC_SUM)
-
-    # ── Statusas pagal likutį ──
-    if status == "unpaid":
-        qs = qs.filter(_allocated__lte=Decimal("0"))
-    elif status == "partial":
-        qs = qs.filter(_allocated__gt=Decimal("0"))
-    if status in ("unpaid", "partial", "open"):
-        # niekada nerodome pilnai apmokėtų
-        qs = qs.exclude(_allocated__gte=Decimal("999999999"))
-
-    docs = list(qs.order_by("-invoice_date", "-id")[:400])
+    models = [Invoice] if direction == "incoming" else [Purchase, Invoice]
+    docs = [
+        (doc, Model is Invoice)
+        for Model in models
+        for doc in _load_docs(
+            Model, txn, user, company_profile, q, date_from, date_to, status, same_currency,
+        )
+    ]
 
     txn_amount = _dec(txn.amount)
 
@@ -266,7 +274,7 @@ def get_match_candidates(
     setattr(signals, "_txn_date", txn.transaction_date)
 
     scored = []
-    for doc in docs:
+    for doc, is_invoice in docs:
         info = _build_doc_info(doc, is_invoice, txn)
 
         if status in ("unpaid", "partial", "open") and info["remaining_amount"] <= Decimal("0.01"):

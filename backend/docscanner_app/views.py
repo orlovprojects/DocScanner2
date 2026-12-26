@@ -7941,7 +7941,7 @@ class CreateCreditInvoiceView(APIView):
         # Даты: invoice_date = сегодня, operation_date = из оригинала
         from django.utils import timezone
         credit.invoice_date = timezone.localdate()
-        credit.operation_date = original.operation_date or original.invoice_date
+        credit.operation_date = credit.invoice_date
         credit.due_date = None  # у кредитной нет срока оплаты
 
         # Примечание со ссылкой на оригинал
@@ -11957,17 +11957,17 @@ class TransactionManualMatchView(APIView):
                 {"detail": "Įplauka negali būti susieta su pirkimo dokumentu."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        if not is_incoming and invoice_id:
-            return Response(
-                {"detail": "Išlaida negali būti susieta su pardavimo sąskaita."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
 
         # Get document
         invoice = None
         purchase = None
         if invoice_id:
             invoice = get_object_or_404(Invoice, pk=invoice_id, user=request.user)
+            if is_incoming == (invoice.invoice_type == "kreditine"):
+                return Response(
+                    {"detail": "Įplauką siekite su sąskaita, o grąžinimą pirkėjui - su kreditine."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
         if purchase_id:
             purchase = get_object_or_404(Purchase, pk=purchase_id, user=request.user)
 
@@ -11979,7 +11979,7 @@ class TransactionManualMatchView(APIView):
         if amount is None:
             # Numatytoji: dengiam kiek įmanoma, dokumento valiuta
             from .services.allocation_fx import doc_to_txn
-            doc_rem = (doc.amount_with_vat or Decimal("0")) - (
+            doc_rem = abs(doc.amount_with_vat or Decimal("0")) - abs(
                 getattr(doc, "paid_amount", None) or Decimal("0")
             )
             txn_rem_doc = _q_doc_from_txn(doc, txn, txn.unallocated_amount)
@@ -12009,6 +12009,12 @@ class TransactionManualMatchView(APIView):
                 invoice=invoice,
                 defaults=alloc_kwargs,
             )
+        elif invoice:
+            alloc, _ = PaymentAllocation.objects.update_or_create(
+                outgoing_transaction=txn,
+                invoice=invoice,
+                defaults=alloc_kwargs,
+            )
         else:
             alloc, _ = PaymentAllocation.objects.update_or_create(
                 outgoing_transaction=txn,
@@ -12024,7 +12030,11 @@ class TransactionManualMatchView(APIView):
             txn.matched_document_number = invoice.full_number
         elif purchase:
             txn.matched_document_number = f"{purchase.document_series or ''}{purchase.document_number or ''}".strip()
-        txn.transaction_category = "customer_receipt" if is_incoming else "supplier_payment"
+        txn.transaction_category = (
+            "customer_receipt" if is_incoming
+            else "payment_refund" if invoice
+            else "supplier_payment"
+        )
         txn.save(update_fields=[
             "allocated_amount", "match_status",
             "matched_document_number",
@@ -13634,7 +13644,7 @@ def get_inv_access(user, company_profile_id=None):
     if sub.status == "free":
         usage = inv_usage(user, company_profile_id)
         limits = {
-            "exports_max": 30,
+            "exports_max": 10,
             "exports_used": usage.exports_used,
             "emails_max": 10,
             "emails_used": usage.emails_used,
@@ -13687,9 +13697,9 @@ def check_inv_export_limit(user, invoice_id):
         return False, {
             "error": "limit_reached",
             "feature": "export",
-            "message": "Pasiektas mėnesio eksporto limitas (30 sąskaitų).",
+            "message": "Pasiektas mėnesio eksporto limitas (10 sąskaitų).",
             "exports_used": usage.exports_used,
-            "exports_max": 30,
+            "exports_max": 10,
         }
     return True, None
 

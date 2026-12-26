@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="lt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>DokSkenas</title>
+<!-- Įrašykite client_id iš Shopify Dev Dashboard (tas pats, kaip shopify.app.toml) -->
+<meta name="shopify-api-key" content="da92ed93ea083edc4a9a562be0c48dae">
+<script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:20px 16px;background:#f1f1f1;color:#303030;font:14px/1.5 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:620px;margin:0 auto}
+.card{background:#fff;border-radius:12px;padding:20px;box-shadow:0 1px 0 rgba(26,26,26,.07),0 0 0 1px rgba(26,26,26,.06)}
+h1{margin:0 0 6px;font-size:18px;line-height:1.35}
+p{margin:0 0 14px}
+ol{margin:0 0 18px;padding-left:20px}
+li{margin-bottom:4px}
+.muted{color:#616161}
+.btn{display:inline-block;padding:8px 14px;border:0;border-radius:8px;background:#303030;color:#fff;font:600 13px/1.4 inherit;font-family:inherit;text-decoration:none;cursor:pointer}
+.btn:hover{background:#1a1a1a}
+.btn:focus-visible{outline:2px solid #005bd3;outline-offset:2px}
+</style>
+</head>
+<body>
+<main><div class="card" id="card" aria-live="polite"></div></main>
+<script>
+(function () {
+  var TEXT = {
+    lt: {
+      loading: "Kraunama...",
+      title: "Susiekite parduotuvę su DokSkenu",
+      intro: "DokSkenas iš apmokėtų užsakymų sukuria sąskaitas, o iš grąžinimų - kreditines.",
+      steps: ["Paspauskite „Susieti su DokSkenu“", "Prisijunkite prie DokSkeno arba susikurkite paskyrą", "Pasirinkite įmonę, kurios vardu išrašomos sąskaitos"],
+      link: "Susieti su DokSkenu",
+      linked: "Parduotuvė susieta",
+      company: "Įmonė: ",
+      last: "Paskutinis sinchronizavimas: ",
+      never: "Užsakymai dar nesinchronizuoti",
+      hint: "Užsakymus sinchronizuokite ir nustatymus keiskite DokSkene.",
+      open: "Atidaryti DokSkeną",
+      error: "Nepavyko prisijungti prie DokSkeno. Bandykite dar kartą.",
+      retry: "Bandyti dar kartą"
+    },
+    en: {
+      loading: "Loading...",
+      title: "Connect your store to DokSkenas",
+      intro: "DokSkenas creates Lithuanian invoices from paid orders and credit notes from refunds.",
+      steps: ["Click \"Connect to DokSkenas\"", "Log in to DokSkenas or create an account", "Choose the company that issues the invoices"],
+      link: "Connect to DokSkenas",
+      linked: "Your store is connected",
+      company: "Company: ",
+      last: "Last sync: ",
+      never: "No orders synced yet",
+      hint: "Sync orders and change settings in DokSkenas.",
+      open: "Open DokSkenas",
+      error: "Could not reach DokSkenas. Please try again.",
+      retry: "Try again"
+    }
+  };
+  var locale = new URLSearchParams(location.search).get("locale") || "lt";
+  var lang = locale.slice(0, 2) === "lt" ? "lt" : "en";
+  var t = TEXT[lang];
+  var card = document.getElementById("card");
+  var shown = "";
+  document.documentElement.lang = lang;
+
+  function el(tag, text, attrs) {
+    var node = document.createElement(tag);
+    if (text) node.textContent = text;
+    Object.keys(attrs || {}).forEach(function (k) { node.setAttribute(k, attrs[k]); });
+    return node;
+  }
+  function button(text, url) {
+    return el("a", text, { "class": "btn", href: url, target: "_blank", rel: "noopener" });
+  }
+  function show(key, nodes) {
+    if (key === shown) return;
+    shown = key;
+    card.replaceChildren.apply(card, nodes);
+  }
+  function render(d) {
+    var nodes;
+    if (d.linked) {
+      nodes = [
+        el("h1", t.linked),
+        el("p", t.company + d.company_name),
+        el("p", d.last_sync_at ? t.last + new Date(d.last_sync_at).toLocaleString(locale) : t.never, { "class": "muted" }),
+        el("p", t.hint),
+        button(t.open, d.app_url)
+      ];
+    } else {
+      var list = el("ol");
+      t.steps.forEach(function (s) { list.appendChild(el("li", s)); });
+      nodes = [el("h1", t.title), el("p", t.intro), list, button(t.link, d.link_url)];
+    }
+    show(JSON.stringify(d), nodes);
+  }
+  function fail() {
+    var retry = el("button", t.retry, { "class": "btn", type: "button" });
+    retry.onclick = function () {
+      show("loading", [el("p", t.loading, { "class": "muted" })]);
+      load();
+    };
+    show("error", [el("p", t.error), retry]);
+  }
+  async function load() {
+    try {
+      var token = await shopify.idToken();
+      var r = await fetch("/api/shopify/app/session/", {
+        method: "POST", credentials: "omit", headers: { Authorization: "Bearer " + token }
+      });
+      if (!r.ok) throw new Error(r.status);
+      render(await r.json());
+    } catch (e) {
+      fail();
+    }
+  }
+
+  show("loading", [el("p", t.loading, { "class": "muted" })]);
+  load();
+  // Grįžus iš DokSkeno atnaujinama būsena ir susiejimo nuoroda (galioja 30 min.)
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible") load();
+  });
+  setInterval(load, 20 * 60 * 1000);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,340 @@
+"""
+Shopify užsakymas -> sąskaitos eilutės. Be duomenų bazės, tik skaičiavimai.
+
+Pagrindas visada yra suma su PVM, kurią sumokėjo pirkėjas: iš jos išskaičiuojamas PVM,
+todėl sąskaita iki cento sutampa su Shopify.
+"""
+from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal
+
+from ..validators.vat_klas import EU_COUNTRIES
+
+ZERO = Decimal("0")
+CENT = Decimal("0.01")
+PREKE, PASLAUGA = "1", "2"
+PAID_STATUSES = {"PAID", "PARTIALLY_REFUNDED", "REFUNDED"}
+
+LT_RATES = {Decimal("21"), Decimal("12"), Decimal("9"), Decimal("5")}
+
+# Standartiniai ES tarifai (2026 m.). Pasikeitus tarifui, keisti čia.
+EU_STANDARD_RATES = {
+    k: Decimal(v) for k, v in {
+        "AT": "20", "BE": "21", "BG": "20", "HR": "25", "CY": "19", "CZ": "21", "DK": "25",
+        "EE": "24", "FI": "25.5", "FR": "20", "DE": "19", "GR": "24", "HU": "27", "IE": "23",
+        "IT": "22", "LV": "21", "LT": "21", "LU": "17", "MT": "18", "NL": "21", "PL": "23",
+        "PT": "23", "RO": "21", "SK": "23", "SI": "22", "ES": "21", "SE": "25",
+    }.items()
+}
+
+
+class Review(Exception):
+    """Dokumento automatiškai kurti negalima, priežastis rodoma vartotojui."""
+
+
+@dataclass
+class VatContext:
+    is_payer: bool
+    country: str                      # šalis, pagal kurią taikomas PVM
+    oss: bool = False
+    buyer_vat_valid: bool = False     # patvirtinta VIES
+    default_rate: Decimal = Decimal("21")
+    product_rates: dict = field(default_factory=dict)   # sku -> tarifas iš katalogo
+    product_kinds: dict = field(default_factory=dict)   # sku -> "1" / "2"
+    order_has_tax: bool = False
+
+
+def money(bag):
+    """Suma pirkėjo mokėta valiuta."""
+    return Decimal(str(bag["presentmentMoney"]["amount"])) if bag else ZERO
+
+
+def cents(value):
+    return Decimal(value).quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def split_vat(gross, rate):
+    net = cents(gross / (1 + Decimal(rate) / 100))
+    return net, gross - net
+
+
+def allocate(total, weights):
+    """Paskirsto sumą proporcingai be centų paklaidos (didžiausių liekanų metodas)."""
+    base = sum(weights, ZERO)
+    if not weights or base == 0:
+        return [ZERO for _ in weights]
+    raw = [total * w / base for w in weights]
+    out = [r.quantize(CENT, rounding="ROUND_DOWN") for r in raw]
+    left = int((total - sum(out, ZERO)) / CENT)
+    order = sorted(range(len(raw)), key=lambda i: raw[i] - out[i], reverse=True)
+    for i in order[:left]:
+        out[i] += CENT
+    return out
+
+
+def _nodes(value):
+    return value["nodes"] if isinstance(value, dict) else (value or [])
+
+
+def _tax(lines):
+    """(PVM suma, tarifas procentais arba None)"""
+    amount = sum((money(t["priceSet"]) for t in lines or []), ZERO)
+    if amount == 0:
+        return ZERO, None
+    rate = sum((Decimal(str(t["rate"] or 0)) for t in lines), ZERO) * 100
+    return amount, rate.normalize()
+
+
+def _raw_line(item, tax_included, qty):
+    """Eilutė qty vienetų: suma su PVM po visų nuolaidų."""
+    ordered = item["quantity"]
+    share = Decimal(qty) / Decimal(ordered) if ordered else ZERO
+    tax, rate = _tax(item["taxLines"])
+    before = money(item["originalUnitPriceSet"]) * qty
+    discount = sum((money(a["allocatedAmountSet"]) for a in item["discountAllocations"]), ZERO) * share
+    gross = before - discount
+    if not tax_included:
+        gross += tax * share
+        discount *= 1 + (rate or ZERO) / 100
+    return {
+        "key": item["id"].rsplit("/", 1)[-1],
+        "sku": (item.get("sku") or "").strip(),
+        "title": item["name"],
+        "kind": PREKE if item["requiresShipping"] else PASLAUGA,
+        "shipping": False,
+        "gift_card": item["isGiftCard"],
+        "taxable": item["taxable"],
+        "qty": qty,
+        "gross": cents(gross),
+        "discount": cents(discount),
+        "order_rate": rate,
+    }
+
+
+def _shipping_line(ship, tax_included):
+    tax, rate = _tax(ship["taxLines"])
+    gross = money(ship["discountedPriceSet"])
+    discount = money(ship["originalPriceSet"]) - gross
+    if not tax_included:
+        gross += tax
+        discount *= 1 + (rate or ZERO) / 100
+    return {
+        "key": ship["id"].rsplit("/", 1)[-1],
+        "sku": "",
+        "title": f"Pristatymas: {ship['title']}" if ship.get("title") else "Pristatymas",
+        "kind": PASLAUGA,
+        "shipping": True,
+        "gift_card": False,
+        "taxable": True,
+        "qty": 1,
+        "gross": cents(gross),
+        "discount": cents(discount),
+        "order_rate": rate,
+    }
+
+
+def refund_money(refund):
+    """(grąžinta suma, ar dar laukiama)"""
+    done, pending = ZERO, False
+    for t in _nodes(refund["transactions"]):
+        if t["kind"] != "REFUND":
+            continue
+        if t["status"] == "SUCCESS":
+            done += money(t["amountSet"])
+        elif t["status"] in ("PENDING", "AWAITING_RESPONSE", "UNKNOWN"):
+            pending = True
+    return done, pending
+
+
+def order_lines(order):
+    """
+    Užsakymo eilutės su sumomis. Dovanų kuponai neįtraukiami: jų pardavimas dar nėra pajamos.
+    Jei suma nesutampa su Shopify, keliama Review.
+    """
+    items = _nodes(order["lineItems"])
+    tax_included = order["taxesIncluded"]
+    shipping = [_shipping_line(s, tax_included) for s in _nodes(order["shippingLines"])]
+    lines = [_raw_line(i, tax_included, i["quantity"]) for i in items] + shipping
+    total = money(order["totalPriceSet"])
+
+    if sum((l["gross"] for l in lines), ZERO) != total and order["edited"]:
+        # Redaguotas užsakymas: pašalintos prekės nėra pardavimas, o grąžintos už pinigus - yra
+        returned = {}
+        for r in order["refunds"]:
+            if refund_money(r)[0] > 0:
+                for rl in _nodes(r["refundLineItems"]):
+                    returned[rl["lineItem"]["id"]] = returned.get(rl["lineItem"]["id"], 0) + rl["quantity"]
+        lines = [
+            _raw_line(i, tax_included, i["currentQuantity"] + returned.get(i["id"], 0)) for i in items
+        ] + shipping
+        total = money(order["currentTotalPriceSet"]) + money(order["totalRefundedSet"])
+
+    diff = total - sum((l["gross"] for l in lines), ZERO)
+    if diff:
+        extra = []
+        if money(order["totalTipReceivedSet"]):
+            extra.append("arbatpinigiai")
+        if money(order["originalTotalDutiesSet"]):
+            extra.append("muitas")
+        raise Review(
+            f"Eilučių suma nesutampa su Shopify suma, skirtumas {diff:.2f}"
+            + (f" ({', '.join(extra)})" if extra else "")
+        )
+    return [l for l in lines if not l["gift_card"] and l["qty"] and (l["gross"] or l["discount"])]
+
+
+def vat_country(order, source):
+    """Šalis PVM: pagal nustatymą, o jei to adreso nėra - pagal kitą."""
+    ship, bill = order.get("shippingAddress") or {}, order.get("billingAddress") or {}
+    first, second = (ship, bill) if source == "shipping" else (bill, ship)
+    return (first.get("countryCodeV2") or second.get("countryCodeV2") or "").upper()
+
+
+def _line_rate(line, ctx):
+    rate, country = line["order_rate"], ctx.country
+    fallback = ctx.product_rates.get(line["sku"])
+    fallback = ctx.default_rate if fallback is None else fallback
+
+    if rate:
+        if country not in EU_COUNTRIES:
+            raise Review(f"Užsakyme į {country} pritaikytas {rate:f} % mokestis - patikrinkite Shopify mokesčius")
+        if country == "LT" or not ctx.oss:
+            if rate not in LT_RATES:
+                raise Review(
+                    f"Užsakyme į {country} pritaikytas {rate:f} % PVM, o OSS neįjungta"
+                    if country != "LT" else f"Nežinomas Lietuvos PVM tarifas {rate:f} %"
+                )
+        elif rate in LT_RATES and rate != EU_STANDARD_RATES[country] and rate == ctx.default_rate:
+            raise Review(f"OSS įjungta, bet užsakyme į {country} pritaikytas lietuviškas {rate:f} % PVM")
+        return rate
+
+    # Kitos eilutės su PVM, o ši Shopify pažymėta kaip neapmokestinama
+    if ctx.order_has_tax and not line["taxable"]:
+        return ZERO
+    if country not in EU_COUNTRIES:
+        return ZERO
+    if country == "LT":
+        return fallback
+    if ctx.buyer_vat_valid:
+        return ZERO
+    if ctx.oss:
+        return EU_STANDARD_RATES[country]
+    return fallback
+
+
+def price_lines(lines, ctx):
+    """Prideda tarifą, sumą be PVM, PVM ir vieneto kainą."""
+    if ctx.is_payer and not ctx.country:
+        raise Review("Užsakyme nėra pirkėjo šalies, todėl neaišku, kokį PVM taikyti")
+    ctx.order_has_tax = any(l["order_rate"] for l in lines)
+
+    out = []
+    for l in lines:
+        l = dict(l)
+        l["kind"] = ctx.product_kinds.get(l["sku"], l["kind"]) if l["sku"] else l["kind"]
+        l["rate"] = _line_rate(l, ctx) if ctx.is_payer and not l["shipping"] else ZERO
+        out.append(l)
+
+    if ctx.is_payer:
+        # Pristatymo PVM: iš užsakymo, o jei nenurodytas - toks kaip didžiausios prekės eilutės
+        goods = [l for l in out if not l["shipping"]]
+        main = max(goods, key=lambda l: l["gross"], default=None)
+        for l in out:
+            if l["shipping"]:
+                l["rate"] = _line_rate(l, ctx) if l["order_rate"] or main is None else main["rate"]
+
+    for l in out:
+        finish_line(l)
+    return out
+
+
+def finish_line(l):
+    l["net"], l["vat"] = split_vat(l["gross"], l["rate"])
+    l["discount_net"] = split_vat(l["discount"], l["rate"])[0]
+    return l
+
+
+def refund_lines(refund, sold, credited):
+    """
+    Kreditinės eilutės. Suma visada lygi realiai grąžintiems pinigams:
+      - grąžinta mažiau nei prekių vertė (pvz. išskaičiuotas mokestis) - eilutės mažinamos proporcingai
+      - grąžinta daugiau - likutis eina pristatymui arba į „Kainos korekcija“
+
+    sold     - pradinės SF eilutės
+    credited - ankstesnių kreditinių eilutės
+    """
+    amount, _pending = refund_money(refund)
+    by_key = {l["key"]: l for l in sold}
+
+    done_qty, done_gross = {}, {}
+    for l in credited:
+        done_qty[l["key"]] = done_qty.get(l["key"], 0) + l["qty"]
+        done_gross[l["key"]] = done_gross.get(l["key"], ZERO) + l["gross"]
+
+    def left_gross(l):
+        return max(l["gross"] - done_gross.get(l["key"], ZERO), ZERO)
+
+    sold_total = sum((l["gross"] for l in sold), ZERO)
+    credited_total = sum((l["gross"] for l in credited), ZERO)
+
+    lines = []
+    for rl in _nodes(refund["refundLineItems"]):
+        item = rl["lineItem"]
+        if item["isGiftCard"]:
+            amount -= money(rl["subtotalSet"])
+            continue
+        src = by_key.get(item["id"].rsplit("/", 1)[-1])
+        if src is None or not rl["quantity"]:
+            continue
+        left_qty = src["qty"] - done_qty.get(src["key"], 0)
+        qty = rl["quantity"]
+        if qty > left_qty:
+            raise Review("Grąžinta daugiau vienetų, nei yra sąskaitoje")
+        lines.append({**src, "qty": qty, "gross": cents(left_gross(src) * qty / left_qty)})
+
+    if amount <= 0:
+        return []
+    if amount > sold_total - credited_total:
+        raise Review("Grąžinta suma didesnė už likusią sąskaitos sumą")
+
+    items_total = sum((l["gross"] for l in lines), ZERO)
+    rest = amount - items_total
+    if rest < 0:
+        for l, part in zip(lines, allocate(amount, [l["gross"] for l in lines])):
+            l["gross"] = part
+    elif rest > 0:
+        if _nodes(refund["refundShippingLines"]):
+            for src in sold:
+                part = min(rest, left_gross(src)) if src["shipping"] else ZERO
+                if part > 0:
+                    lines.append({**src, "gross": part})
+                    rest -= part
+        if rest > 0:
+            # Grąžinimas be prekės: dalijama pagal sąskaitos PVM tarifus
+            groups = {}
+            for src in sold:
+                groups.setdefault(src["rate"], []).append(src)
+            weights = [sum((s["gross"] for s in g), ZERO) for g in groups.values()]
+            for (rate, group), part in zip(groups.items(), allocate(rest, weights)):
+                if part > 0:
+                    main = max(group, key=lambda s: s["gross"])
+                    lines.append({
+                        "key": f"correction-{rate:f}", "sku": "", "title": "Kainos korekcija",
+                        "kind": main["kind"], "shipping": main["shipping"], "qty": 1,
+                        "gross": part, "rate": rate,
+                    })
+
+    lines = [l for l in lines if l["gross"] > 0]
+    for l in lines:
+        l["discount"] = ZERO
+        finish_line(l)
+    return lines
+
+
+def dump_lines(lines):
+    """Eilutės saugojimui JSON lauke."""
+    keys = ("key", "sku", "title", "kind", "shipping", "qty", "gross", "rate")
+    return [{k: str(l[k]) if isinstance(l[k], Decimal) else l[k] for k in keys} for l in lines]
+
+
+def load_lines(data):
+    return [{**l, "gross": Decimal(l["gross"]), "rate": Decimal(l["rate"])} for l in data]

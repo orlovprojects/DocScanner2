@@ -1,0 +1,22 @@
+# Sukūrus programėlę Shopify Dev Dashboard, įrašykite jos client_id
+client_id = ""
+name = "DokSkenas"
+application_url = "https://atlyginimoskaiciuokle.com/shopify-app"
+embedded = true
+
+[access_scopes]
+scopes = "read_orders"
+
+[auth]
+redirect_urls = ["https://atlyginimoskaiciuokle.com/shopify-app"]
+
+[webhooks]
+api_version = "2026-10"
+
+  [[webhooks.subscriptions]]
+  topics = ["app/uninstalled"]
+  uri = "https://atlyginimoskaiciuokle.com/api/shopify/webhooks/"
+
+  [[webhooks.subscriptions]]
+  compliance_topics = ["customers/data_request", "customers/redact", "shop/redact"]
+  uri = "https://atlyginimoskaiciuokle.com/api/shopify/webhooks/"

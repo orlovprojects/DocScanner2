@@ -1,0 +1,111 @@
+"""
+GraphQL užklausos. Prašome tik to, ko reikia sąskaitai: el. pašto ir telefono neimame.
+Puslapiai maži, nes viena užklausa Shopify negali kainuoti daugiau nei 1000 taškų.
+"""
+from .client import ShopifyError, graphql
+
+_MONEY = "{ presentmentMoney { amount currencyCode } }"
+
+_LIGHT = f"""
+  id name createdAt processedAt test displayFinancialStatus
+  transactions(first: 5) {{ kind status processedAt }}
+  refunds(first: 10) {{ id createdAt totalRefundedSet {_MONEY} }}
+"""
+
+ORDERS_LIGHT = f"""
+query Orders($query: String!, $after: String) {{
+  orders(first: 20, after: $after, query: $query, sortKey: UPDATED_AT) {{
+    pageInfo {{ hasNextPage endCursor }}
+    nodes {{ {_LIGHT} }}
+  }}
+}}"""
+
+ORDERS_BY_ID = f"""
+query OrdersById($ids: [ID!]!) {{
+  nodes(ids: $ids) {{ ... on Order {{ {_LIGHT} }} }}
+}}"""
+
+_ADDRESS = "{ name company address1 address2 city provinceCode zip country countryCodeV2 }"
+_TAX = f"{{ rate priceSet {_MONEY} }}"
+_ITEMS = f"""
+  lineItems(first: 40, after: $after) {{
+    pageInfo {{ hasNextPage endCursor }}
+    nodes {{
+      id name sku quantity currentQuantity requiresShipping isGiftCard taxable
+      originalUnitPriceSet {_MONEY}
+      discountAllocations {{ allocatedAmountSet {_MONEY} }}
+      taxLines {_TAX}
+    }}
+  }}
+"""
+
+ORDER_FULL = f"""
+query Order($id: ID!, $after: String) {{
+  order(id: $id) {{
+    id name createdAt processedAt test edited taxesIncluded displayFinancialStatus
+    presentmentCurrencyCode
+    totalPriceSet {_MONEY}
+    currentTotalPriceSet {_MONEY}
+    totalRefundedSet {_MONEY}
+    totalTipReceivedSet {_MONEY}
+    originalTotalDutiesSet {_MONEY}
+    customAttributes {{ key value }}
+    billingAddress {_ADDRESS}
+    shippingAddress {_ADDRESS}
+    transactions(first: 5) {{ kind status processedAt }}
+    refunds(first: 50) {{ id }}
+    shippingLines(first: 10) {{
+      nodes {{
+        id title
+        originalPriceSet {_MONEY}
+        discountedPriceSet {_MONEY}
+        taxLines {_TAX}
+      }}
+    }}
+    {_ITEMS}
+  }}
+}}"""
+
+ORDER_ITEMS = f"""
+query OrderItems($id: ID!, $after: String) {{
+  order(id: $id) {{ {_ITEMS} }}
+}}"""
+
+REFUND_FULL = f"""
+query Refund($id: ID!, $after: String) {{
+  refund(id: $id) {{
+    id createdAt
+    transactions(first: 20) {{ nodes {{ kind status amountSet {_MONEY} }} }}
+    refundShippingLines(first: 5) {{ nodes {{ id }} }}
+    refundLineItems(first: 50, after: $after) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{ quantity subtotalSet {_MONEY} lineItem {{ id isGiftCard }} }}
+    }}
+  }}
+}}"""
+
+
+def _load_rest(store, query, gid, root, conn):
+    """Prideda likusius puslapius prie jau gauto pirmojo."""
+    page = conn["pageInfo"]
+    while page["hasNextPage"]:
+        data = graphql(store, query, {"id": gid, "after": page["endCursor"]})[root[0]][root[1]]
+        conn["nodes"] += data["nodes"]
+        page = data["pageInfo"]
+
+
+def fetch_order(store, order_id):
+    """Pilnas užsakymas su visomis eilutėmis ir grąžinimais."""
+    gid = f"gid://shopify/Order/{order_id}"
+    order = graphql(store, ORDER_FULL, {"id": gid})["order"]
+    if not order:
+        raise ShopifyError("Užsakymas Shopify nerastas arba senesnis nei 60 dienų")
+    _load_rest(store, ORDER_ITEMS, gid, ("order", "lineItems"), order["lineItems"])
+
+    refunds = []
+    for ref in order["refunds"]:
+        refund = graphql(store, REFUND_FULL, {"id": ref["id"]})["refund"]
+        _load_rest(store, REFUND_FULL, ref["id"], ("refund", "refundLineItems"), refund["refundLineItems"])
+        refunds.append(refund)
+    order["refunds"] = refunds
+    return order

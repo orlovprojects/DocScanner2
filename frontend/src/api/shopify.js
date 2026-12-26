@@ -1,0 +1,23 @@
+import { api } from "./endpoints";
+
+const store = (id) => `/shopify/stores/${id}/`;
+const data = (promise) => promise.then((r) => r.data);
+
+export const shopifyApi = {
+  linkInfo: (token) => data(api.get("/shopify/link/", { params: { token } })),
+  link: (body) => data(api.post("/shopify/link/", body)),
+  stores: () => data(api.get("/shopify/stores/")),
+  update: (id, body) => data(api.patch(store(id), body)),
+  unlink: (id) => data(api.delete(store(id))),
+  preview: (id, params, signal) => data(api.get(`${store(id)}preview/`, { params, signal })),
+  sync: (id, body) => data(api.post(`${store(id)}sync/`, body)),
+  syncStatus: (id, syncId) => data(api.get(`${store(id)}sync/${syncId}/`)),
+  documents: (id, params) => data(api.get(`${store(id)}documents/`, { params })),
+  skip: (id, docId) => data(api.post(`${store(id)}documents/${docId}/skip/`)),
+  series: () => data(api.get("/invoicing/series/")),
+};
+
+export const shopifyError = (e, fallback = "Nepavyko. Bandykite dar kartą") => {
+  const d = e?.response?.data?.detail;
+  return typeof d === "string" ? d : fallback;
+};

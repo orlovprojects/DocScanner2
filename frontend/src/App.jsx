@@ -28,6 +28,7 @@ import AddCompanyProfileDialog from "./components/AddCompanyProfileDialog";
 import CompanyManageDialog from "./components/CompanyManageDialog";
 import ViewAsBanner from "./admin/ViewAsBanner";
 import DuPlanBanner from "./pages/payroll/DuPlanBanner";
+import ShopifyLinkReturn from "./components/ShopifyLinkReturn";
 
 // ─── Lazy: все страницы ───
 const InvLayout = lazy(() => import('./components/InvLayout'));
@@ -120,6 +121,7 @@ const KomandiruotesPage = lazy(() => import("./pages/payroll/KomandiruotesPage")
 const PerejimasPage = lazy(() => import("./pages/PerejimasPage"));
 const DarboUzmokestisPage = lazy(() => import("./pages/payroll/DarboUzmokestisPage"));
 const GrafikaiTabeliaiPage = lazy(() => import("./pages/payroll/GrafikaiTabeliaiPage"));
+const ShopifyPage = lazy(() => import("./pages/ShopifyPage"));
 
 
 // ─── Sidebar - Toolbar ───
@@ -252,6 +254,7 @@ function App() {
     <AuthProvider>
       <CompanyProfileProvider>
         <ScrollToTop />
+        <ShopifyLinkReturn />
         <Header />
         <Box sx={{ display: "flex", minHeight: "calc(100vh - 64px)" }}>
           <SidebarRailWrapper />
@@ -316,6 +319,7 @@ function App() {
                 <Route path="/pirkimai" element={<PrivateRoute><PurchasesPage /></PrivateRoute>} />
                 <Route path="/apskaitos-centras" element={<PrivateRoute><ApskaitosCentrasPage /></PrivateRoute>} />
                 <Route path="/profiliai" element={<PrivateRoute><OnboardingCompanyProfiles /></PrivateRoute>} />
+                <Route path="/integracijos/shopify" element={<PrivateRoute><ShopifyPage /></PrivateRoute>} />
                 <Route path="/perejimas" element={<PrivateRoute><PerejimasPage /></PrivateRoute>} />
                 <Route path="/ilgalaikis-turtas" element={<PrivateRoute><IlgalaikisTurtasPage /></PrivateRoute>} />
 

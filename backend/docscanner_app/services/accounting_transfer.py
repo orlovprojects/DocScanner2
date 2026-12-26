@@ -211,7 +211,10 @@ def create_je_for_allocation(allocation):
             ).strip()
             desc = f"Mokėjimas tiekėjui už {doc_number}"
 
-        elif direction == "manual" and allocation.invoice:
+        elif allocation.invoice and (
+            direction == "manual"
+            or (direction == "outgoing" and allocation.invoice.is_credit_invoice is True)
+        ):
             # Kreditinė — pinigus grąžinam MES, tad kojos apverstos.
             if allocation.invoice.is_credit_invoice is True:
                 debit_code = "2410"
@@ -311,7 +314,7 @@ def create_je_for_allocation(allocation):
         # Kreditinė rankiniu būdu — kojos apverstos (skola debete, bankas kredite),
         # tad sumos ir kurso skirtumas skaičiuojami kaip išeinančiam mokėjimui.
         _credit_manual = (
-            direction == "manual"
+            direction in ("manual", "outgoing")
             and allocation.invoice_id is not None
             and debit_code == "2410"
         )
@@ -466,11 +469,11 @@ def create_je_for_classified_transaction(txn, company_profile):
     # Банковский счёт
     bank_account = "2711"
     if hasattr(txn, "bank_statement") and txn.bank_statement:
-        iban = txn.bank_statement.account_iban
-        if iban:
-            bank_account = company_profile.get_bank_chart_account(
-                iban, txn.bank_statement.bank_name,
-            )
+        _bs = txn.bank_statement
+        _info = company_profile.get_bank_chart_account(
+            _bs.account_iban or "", _bs.bank_name, currency=(txn.currency or "EUR"),
+        )
+        bank_account = _info.get("account") or "2711"
 
     is_incoming = isinstance(txn, IncomingTransaction)
     payment_date = txn.transaction_date

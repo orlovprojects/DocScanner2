@@ -388,6 +388,9 @@ class BankImportService:
                     payout_result,
                 )
 
+                # Grąžinimai pirkėjams → kreditinės
+                from .refund_matching import match_refunds
+                match_refunds(self.user, self.company_profile, stmt)
 
                 # Перечитать после direct processing:
                 # обработанные операции получили match_status=classified / journal_entry.
@@ -547,6 +550,8 @@ class BankImportService:
             for alloc in PaymentAllocation.objects.filter(
                 outgoing_transaction__bank_statement=stmt,
             ).select_related("purchase"):
+                if alloc.invoice_id:
+                    affected_invoice_ids.add(alloc.invoice_id)
                 if alloc.purchase_id:
                     affected_purchase_ids.add(alloc.purchase_id)
                 if alloc.journal_entry_id:
@@ -649,6 +654,9 @@ class BankImportService:
                 payout_result,
             )
 
+            # ── 6b. Grąžinimai pirkėjams → kreditinės ──────────────
+            from .refund_matching import match_refunds
+            match_refunds(self.user, self.company_profile, stmt)
 
             # ── 7. Route remaining transactions ────────────────────
             from ..utils.bank_transaction_policy import should_try_document_match

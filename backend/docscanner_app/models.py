@@ -3153,7 +3153,11 @@ class Invoice(models.Model):
                 pirkimas_pardavimas="pardavimas",
                 buyer_country_iso=buyer_country_iso,
                 seller_country_iso=seller_country_iso,
-                preke_paslauga=li.preke_paslauga or None,
+                preke_paslauga=(
+                    # Shopify pristatymas - prekių pardavimo dalis, todėl PVM kodas kaip prekės
+                    "1" if (li.line_id or "").startswith("shopify-shipping-")
+                    else li.preke_paslauga or None
+                ),
                 vat_percent=(
                     float(li.vat_percent)
                     if li.vat_percent is not None
@@ -5174,10 +5178,10 @@ class InvMonthlyUsage(models.Model):
         return obj
 
     def can_export(self, invoice_id):
-        """Можно ли экспортировать эту фактуру (лимит 30 уникальных)."""
+        """Можно ли экспортировать эту фактуру (лимит 10 уникальных)."""
         if invoice_id in self.exported_invoice_ids:
             return True  # повторный экспорт — всегда ок
-        return len(self.exported_invoice_ids) < 30
+        return len(self.exported_invoice_ids) < 10
 
     def record_export(self, invoice_id):
         """Записать экспорт фактуры."""
@@ -8688,3 +8692,16 @@ class PayrollSubscription(models.Model):
  
     def __str__(self):
         return f"{self.company} – {self.get_status_display()}"
+
+
+# ============================================================
+# Shopify integration
+# ============================================================
+
+from .shopify_integration.models import (  # noqa
+    ShopifyDocument, ShopifyPrivacyRequest, ShopifyStore, ShopifySync,
+)
+
+# ============================================================
+# END - Shopify integration
+# ============================================================

@@ -16,6 +16,8 @@ def _normalize_supply_kind(preke_paslauga) -> str | None:
     v = preke_paslauga
     if isinstance(v, str):
         v = v.strip()
+        if v.lower() in ("preke", "paslauga"):
+            return v.lower()
         if not v.isdigit():
             return None
         v = int(v)

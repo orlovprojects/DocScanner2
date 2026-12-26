@@ -1,0 +1,170 @@
+"""
+Shopify integracijos modeliai.
+Importuojami docscanner_app/models.py pabaigoje, todėl priklauso docscanner_app.
+"""
+from decimal import Decimal
+
+from django.conf import settings
+from django.db import models
+
+
+class ShopifyStore(models.Model):
+    """Shopify parduotuvė, kurioje įdiegta programėlė. Susiejama su viena įmone."""
+
+    VAT_COUNTRY_CHOICES = [
+        ("shipping", "Pristatymo šalis"),
+        ("billing", "Mokėtojo šalis"),
+    ]
+    VAT_PAYER_CHOICES = [
+        ("auto", "Pagal įmonės PVM kodą"),
+        ("payer", "PVM mokėtojas"),
+        ("non_payer", "Ne PVM mokėtojas"),
+    ]
+
+    shop_domain = models.CharField(max_length=255, unique=True)
+
+    # Raktai saugomi šifruoti (services.encryption)
+    access_token_encrypted = models.TextField(blank=True, default="")
+    refresh_token_encrypted = models.TextField(blank=True, default="")
+    token_expires_at = models.DateTimeField(null=True, blank=True)
+    is_installed = models.BooleanField(default=True)
+    uninstalled_at = models.DateTimeField(null=True, blank=True)
+
+    # Susiejimas su DokSkenu
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True, blank=True,
+        related_name="shopify_stores",
+    )
+    company_profile = models.ForeignKey(
+        "docscanner_app.CompanyProfile",
+        on_delete=models.SET_NULL,
+        null=True, blank=True,
+        related_name="shopify_stores",
+    )
+    linked_at = models.DateTimeField(null=True, blank=True)
+
+    # Nustatymai
+    import_from = models.DateField("Importuoti užsakymus nuo", null=True, blank=True)
+    sf_series = models.CharField("SF serija", max_length=20, blank=True, default="")
+    credit_series = models.CharField("Kreditinių serija", max_length=20, blank=True, default="")
+    vat_payer_mode = models.CharField(max_length=10, choices=VAT_PAYER_CHOICES, default="auto")
+    vat_payer_until = models.DateField(
+        "PVM mokėtojas iki (imtinai)", null=True, blank=True,
+        help_text="Jei įmonė išregistruota iš PVM mokėtojų",
+    )
+    former_vat_code = models.CharField(
+        "Buvęs PVM kodas", max_length=50, blank=True, default="",
+        help_text="Rodomas sąskaitose, kurių data ne vėlesnė nei vat_payer_until",
+    )
+    vat_country_source = models.CharField(max_length=10, choices=VAT_COUNTRY_CHOICES, default="shipping")
+    oss_enabled = models.BooleanField("Taikau OSS", default=False)
+    buyer_vat_attribute = models.CharField(
+        "Užsakymo laukas su pirkėjo PVM kodu", max_length=100, blank=True, default="",
+    )
+
+    # Nuo kada tikrinti pasikeitusius užsakymus
+    scan_from = models.DateTimeField(null=True, blank=True)
+    last_sync_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "docscanner_app"
+
+    def __str__(self):
+        return self.shop_domain
+
+
+class ShopifyDocument(models.Model):
+    """Shopify užsakymas arba grąžinimas ir iš jo sukurtas dokumentas. Saugo nuo dublių."""
+
+    KIND_CHOICES = [("order", "Užsakymas"), ("refund", "Grąžinimas")]
+    STATUS_CHOICES = [
+        ("created", "Sukurta"),
+        ("review", "Reikia patikrinti"),
+        ("waiting", "Laukiama pinigų grąžinimo"),
+        ("skipped", "Praleista"),
+    ]
+
+    store = models.ForeignKey(ShopifyStore, on_delete=models.CASCADE, related_name="documents")
+    company_profile = models.ForeignKey(
+        "docscanner_app.CompanyProfile", on_delete=models.CASCADE, related_name="shopify_documents",
+    )
+    kind = models.CharField(max_length=10, choices=KIND_CHOICES)
+    shopify_id = models.CharField(max_length=32)
+    order_id = models.CharField(max_length=32, db_index=True)
+    order_name = models.CharField(max_length=64, blank=True, default="")
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES)
+    reason = models.CharField(max_length=500, blank=True, default="")
+    warnings = models.JSONField(default=list, blank=True)
+    invoice = models.ForeignKey(
+        "docscanner_app.Invoice", on_delete=models.SET_NULL,
+        null=True, blank=True, related_name="shopify_documents",
+    )
+    # Eilutės su PVM: pagal jas skaičiuojami vėlesni daliniai grąžinimai
+    lines = models.JSONField(default=list, blank=True)
+    credits_used = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal("0"))
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "docscanner_app"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["store", "company_profile", "kind", "shopify_id"],
+                name="uq_shopify_document",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["store", "status"], name="idx_shopify_doc_status"),
+        ]
+
+    def __str__(self):
+        return f"{self.order_name} {self.kind} {self.status}"
+
+
+class ShopifySync(models.Model):
+    """Vienas vartotojo paleistas sinchronizavimas."""
+
+    STATUS_CHOICES = [
+        ("queued", "Eilėje"),
+        ("processing", "Vykdoma"),
+        ("done", "Baigta"),
+        ("no_credits", "Pritrūko kreditų"),
+        ("failed", "Klaida"),
+    ]
+
+    store = models.ForeignKey(ShopifyStore, on_delete=models.CASCADE, related_name="syncs")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="+")
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default="queued")
+    date_from = models.DateField(null=True, blank=True)
+    date_to = models.DateField(null=True, blank=True)
+    max_documents = models.PositiveIntegerField(null=True, blank=True)
+    total = models.PositiveIntegerField(default=0)
+    processed = models.PositiveIntegerField(default=0)
+    created_count = models.PositiveIntegerField(default=0)
+    review_count = models.PositiveIntegerField(default=0)
+    credits_used = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0"))
+    error = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        app_label = "docscanner_app"
+        ordering = ["-id"]
+
+
+class ShopifyPrivacyRequest(models.Model):
+    """GDPR užklausos iš Shopify. Įvykdyti per 30 dienų."""
+
+    topic = models.CharField(max_length=50)
+    shop_domain = models.CharField(max_length=255)
+    payload = models.JSONField(default=dict)
+    handled_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        app_label = "docscanner_app"

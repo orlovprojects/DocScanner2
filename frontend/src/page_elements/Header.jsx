@@ -71,6 +71,7 @@ const MEGA_MENUS = {
       { text: "Prekės / paslaugos", path: "/israsymas/prekes-paslaugos" },
       { text: "Serijos ir numeracijos", path: "/israsymas/serijos-numeracijos" },
       { text: "Matavimo vienetai", path: "/israsymas/matavimo-vienetai" },
+      { text: "Shopify", path: "/integracijos/shopify" },
       { text: "Nustatymai", path: "/israsymas/nustatymai" },
     ],
   },

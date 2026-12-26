@@ -325,6 +325,8 @@ router.register(r"payroll/recurring-items", RecurringPayItemViewSet, basename="p
 
 urlpatterns = [
 
+    path("shopify/", include("docscanner_app.shopify_integration.urls")),
+
     path('scan/', process_image, name='process_image'),
 
     path('documents/', get_user_documents, name='get_user_documents'),

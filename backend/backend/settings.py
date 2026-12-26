@@ -75,6 +75,11 @@ if RARFILE_UNRAR_TOOL:
     import rarfile
     rarfile.UNRAR_TOOL = RARFILE_UNRAR_TOOL
 
+SHOPIFY_API_KEY = os.environ.get("SHOPIFY_API_KEY", "")
+SHOPIFY_API_SECRET = os.environ.get("SHOPIFY_API_SECRET", "")
+SHOPIFY_API_VERSION = "2026-10"
+SHOPIFY_FRONTEND_URL = "https://atlyginimoskaiciuokle.com"
+
 # Приложения
 INSTALLED_APPS = [
     "django.contrib.admin",
