@@ -17,6 +17,7 @@ from ..models import (
 from . import mapper
 from .client import ShopifyAuthError, ShopifyError, graphql
 from .mapper import Review
+from .payments import create_payments
 from .models import ShopifyDocument, ShopifyStore, ShopifySync
 from .queries import ORDERS_BY_ID, ORDERS_LIGHT, fetch_order
 
@@ -156,16 +157,38 @@ def available_credits(user):
 # PVM ir pirkėjas
 # ────────────────────────────────────────────────────────────
 
+def settings_error(store):
+    """(laukas, priežastis), jei su tokiais nustatymais sąskaitų išrašyti nepavyks."""
+    from ..serializers import _seller_from_profile
+
+    seller = _seller_from_profile(store.company_profile)
+    if not seller["seller_name"] or not seller["seller_id"]:
+        return "", "Įmonės profilyje nėra pavadinimo arba kodo"
+
+    if store.vat_payer_mode == "non_payer" or invoice_vat_code(store):
+        return None
+    if store.vat_payer_until:
+        if store.import_from and store.import_from > store.vat_payer_until:
+            return None
+        return "former_vat_code", "Įrašykite PVM kodą"
+    if store.vat_payer_mode == "payer":
+        return "former_vat_code", "Įrašykite PVM kodą"
+    return None
+
+
+def invoice_vat_code(store):
+    return store.former_vat_code.strip() or (store.company_profile.vat_code or "").strip()
+
+
 def payer_status(store, on_date):
     """(ar PVM mokėtojas tą dieną, PVM kodas sąskaitai)"""
-    current = (store.company_profile.vat_code or "").strip()
-    code = current or store.former_vat_code.strip()
+    code = invoice_vat_code(store)
     if store.vat_payer_mode == "non_payer":
         payer = False
     elif store.vat_payer_until:
         payer = on_date <= store.vat_payer_until
     else:
-        payer = store.vat_payer_mode == "payer" or bool(current)
+        payer = store.vat_payer_mode == "payer" or bool((store.company_profile.vat_code or "").strip())
     if payer and not code:
         raise Review("Nenurodytas įmonės PVM kodas")
     return payer, code if payer else ""
@@ -268,7 +291,7 @@ def vat_context(store, order, lines, is_payer, vat_code):
 # Sąskaitos kūrimas
 # ────────────────────────────────────────────────────────────
 
-def _allocate_number(store, invoice_type, prefix):
+def pick_series(store, invoice_type, prefix):
     InvoiceSeries.create_defaults_for_user(store.user, store.company_profile_id)
     qs = InvoiceSeries.objects.select_for_update().filter(
         user=store.user, company_profile_id=store.company_profile_id,
@@ -278,7 +301,11 @@ def _allocate_number(store, invoice_type, prefix):
     series = series or qs.filter(is_default=True).first() or qs.first()
     if series is None:
         raise Review("Nerasta aktyvi serija šiam dokumento tipui")
+    return series
 
+
+def _allocate_number(store, invoice_type, prefix):
+    series = pick_series(store, invoice_type, prefix)
     while True:
         used_prefix, number, _n = series.allocate_number()
         taken = Invoice.objects.filter(
@@ -316,7 +343,7 @@ def _create_lines(invoice, lines, sign):
         )
 
 
-def _finish(store, invoice, expected):
+def _finish(store, invoice, expected, strict=False):
     """Tie patys veiksmai kaip išrašant ranka (invoice_issue) ir galutinis sumos patikrinimas."""
     from ..services.accounting_transfer import create_je_for_invoice
     from ..services.counterparties import ensure_party_counterparty
@@ -336,6 +363,8 @@ def _finish(store, invoice, expected):
         with transaction.atomic():
             create_je_for_invoice(invoice)
     except Exception as e:
+        if strict:
+            raise
         logger.warning("[Shopify] JE failed for invoice %s: %s", invoice.id, e)
 
 
@@ -369,16 +398,12 @@ def _vat_note(lines, ctx):
     return ""
 
 
-def create_invoice(store, order):
-    """(Invoice, eilutės, įspėjimai) arba (None, [], []), kai sąskaitos nereikia."""
-    from ..serializers import _seller_from_profile
-
+def compute_sale(store, order, date):
+    """Sąskaitos eilutės, PVM ir tipas pagal dabartinius nustatymus. None, jei sąskaitos nereikia."""
     lines = mapper.order_lines(order)
-    total = sum((l["gross"] for l in lines), Decimal("0"))
-    if total == 0:
-        return None, [], []
+    if sum((l["gross"] for l in lines), Decimal("0")) == 0:
+        return None
 
-    date = local_date(paid_at(order))
     is_payer, seller_vat = payer_status(store, date)
     vat_code = buyer_vat_code(order, store.buyer_vat_attribute)
     ctx, vat_status = vat_context(store, order, lines, is_payer, vat_code)
@@ -390,17 +415,38 @@ def create_invoice(store, order):
     if vat_status in ("invalid", "invalid_format"):
         warnings.append(f"Pirkėjo PVM kodas {vat_code} negalioja, pritaikytas įprastas tarifas")
 
+    note = [f"Shopify užsakymas {order['name']}", _vat_note(lines, ctx)]
+    return {
+        "lines": lines,
+        "warnings": warnings,
+        "invoice_type": "pvm_saskaita" if is_payer else "saskaita",
+        "pvm_tipas": "taikoma" if is_payer else "netaikoma",
+        "seller_vat_code": seller_vat,
+        "vat_code": vat_code,
+        "vat_status": vat_status,
+        "note": "\n".join(n for n in note if n),
+    }
+
+
+def create_invoice(store, order):
+    """(Invoice, eilutės, įspėjimai) arba (None, [], []), kai sąskaitos nereikia."""
+    from ..serializers import _seller_from_profile
+
+    date = local_date(paid_at(order))
+    sale = compute_sale(store, order, date)
+    if sale is None:
+        return None, [], []
+    lines = sale["lines"]
+
     profile = store.company_profile
-    seller = {**_seller_from_profile(profile), "seller_vat_code": seller_vat}
+    seller = {**_seller_from_profile(profile), "seller_vat_code": sale["seller_vat_code"]}
     if not seller["seller_name"] or not seller["seller_id"]:
         raise Review("Užpildykite įmonės pavadinimą ir kodą nustatymuose")
 
-    invoice_type = "pvm_saskaita" if is_payer else "saskaita"
-    prefix, number = _allocate_number(store, invoice_type, store.sf_series)
-    fields = buyer_fields(order, vat_code, vat_status)
-    note = [f"Shopify užsakymas {order['name']}", _vat_note(lines, ctx)]
+    prefix, number = _allocate_number(store, sale["invoice_type"], store.sf_series)
+    fields = buyer_fields(order, sale["vat_code"], sale["vat_status"])
     invoice = Invoice.objects.create(
-        **_header(store, invoice_type, date, lines, 1),
+        **_header(store, sale["invoice_type"], date, lines, 1),
         **seller,
         **fields,
         document_series=prefix,
@@ -410,17 +456,17 @@ def create_invoice(store, order):
         order_number=order["name"][:100],
         currency=order["presentmentCurrencyCode"],
         language="lt" if fields["buyer_country_iso"] in ("LT", "") else "en",
-        pvm_tipas="taikoma" if is_payer else "netaikoma",
+        pvm_tipas=sale["pvm_tipas"],
         seller_name_normalized=seller["seller_name"].strip().upper(),
         seller_country="Lietuva",
         seller_country_iso=profile.country_iso or "LT",
         seller_is_person=profile.entity_type == "iv",
         buyer_counterparty=_person_counterparty(store, fields) if fields["buyer_is_person"] else None,
-        note="\n".join(n for n in note if n),
+        note=sale["note"],
     )
     _create_lines(invoice, lines, 1)
-    _finish(store, invoice, total)
-    return invoice, lines, warnings
+    _finish(store, invoice, sum(l["gross"] for l in lines))
+    return invoice, lines, sale["warnings"]
 
 
 def create_credit(store, order, refund):
@@ -455,7 +501,8 @@ def create_credit(store, order, refund):
         source_invoice=original,
         document_series=prefix,
         document_number=number,
-        operation_date=original.operation_date or original.invoice_date,
+        # DK įrašo data imama iš operation_date: grąžinimas turi patekti į savo mėnesį
+        operation_date=date,
         order_number=original.order_number,
         currency=original.currency,
         language=original.language,
@@ -513,6 +560,20 @@ def import_event(store, event, order):
                 )
                 return doc
 
+            paid = False
+            try:
+                with transaction.atomic():
+                    if event["kind"] == "order":
+                        paid = create_payments(store, invoice, order["transactions"], ("SALE", "CAPTURE"), VILNIUS)
+                    else:
+                        paid = create_payments(
+                            store, invoice, refund["transactions"]["nodes"], ("REFUND",), VILNIUS,
+                        )
+            except Exception as e:
+                logger.exception("[Shopify] payment JE failed for invoice %s: %s", invoice.id, e)
+                invoice.refresh_from_db()
+                warnings.append("Nepavyko sukurti mokėjimo DK įrašo - pažymėkite apmokėjimą rankiniu būdu")
+
             _charge(store.user_id, event["order_name"], invoice)
             doc, _ = ShopifyDocument.objects.update_or_create(**key, defaults={
                 **base, "status": "created", "reason": "", "warnings": warnings, "invoice": invoice,
@@ -524,12 +585,16 @@ def import_event(store, event, order):
         )
         return doc
 
-    if event["kind"] == "order":
+    if not paid:
         # Jei mokėjimas jau yra banko ar PayPal išraše - susiejam
         try:
             with transaction.atomic():
-                from ..utils.payment_invoice_matching import match_invoice_on_transfer
-                match_invoice_on_transfer(invoice)
+                if event["kind"] == "order":
+                    from ..utils.payment_invoice_matching import match_invoice_on_transfer
+                    match_invoice_on_transfer(invoice)
+                else:
+                    from ..services.refund_matching import match_credit_invoice
+                    match_credit_invoice(invoice)
         except Exception as e:
             logger.warning("[Shopify] payment match failed for invoice %s: %s", invoice.id, e)
     return doc
@@ -543,6 +608,12 @@ def run_sync(sync_id):
     started = timezone.now()
     sync.status = "processing"
     sync.save(update_fields=["status", "updated_at"])
+
+    if sync.mode == "recalc":
+        from .recalc import run_recalc
+
+        run_recalc(sync)
+        return
 
     try:
         if store.user_id is None or store.company_profile_id is None:

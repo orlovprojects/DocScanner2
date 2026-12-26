@@ -4,6 +4,10 @@ Puslapiai maži, nes viena užklausa Shopify negali kainuoti daugiau nei 1000 ta
 """
 from .client import ShopifyError, graphql
 
+
+class OrderNotFound(ShopifyError):
+    pass
+
 _MONEY = "{ presentmentMoney { amount currencyCode } }"
 
 _LIGHT = f"""
@@ -52,7 +56,7 @@ query Order($id: ID!, $after: String) {{
     customAttributes {{ key value }}
     billingAddress {_ADDRESS}
     shippingAddress {_ADDRESS}
-    transactions(first: 5) {{ kind status processedAt }}
+    transactions(first: 10) {{ kind status processedAt gateway amountSet {_MONEY} }}
     refunds(first: 50) {{ id }}
     shippingLines(first: 10) {{
       nodes {{
@@ -75,7 +79,7 @@ REFUND_FULL = f"""
 query Refund($id: ID!, $after: String) {{
   refund(id: $id) {{
     id createdAt
-    transactions(first: 20) {{ nodes {{ kind status amountSet {_MONEY} }} }}
+    transactions(first: 20) {{ nodes {{ kind status processedAt gateway amountSet {_MONEY} }} }}
     refundShippingLines(first: 5) {{ nodes {{ id }} }}
     refundLineItems(first: 50, after: $after) {{
       pageInfo {{ hasNextPage endCursor }}
@@ -99,7 +103,7 @@ def fetch_order(store, order_id):
     gid = f"gid://shopify/Order/{order_id}"
     order = graphql(store, ORDER_FULL, {"id": gid})["order"]
     if not order:
-        raise ShopifyError("Užsakymas Shopify nerastas arba senesnis nei 60 dienų")
+        raise OrderNotFound("Užsakymas Shopify nerastas arba senesnis nei 60 dienų")
     _load_rest(store, ORDER_ITEMS, gid, ("order", "lineItems"), order["lineItems"])
 
     refunds = []

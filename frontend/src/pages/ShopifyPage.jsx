@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { Navigate, Link as RouterLink } from "react-router-dom";
 import {
-  Alert, Box, Button, Chip, CircularProgress, Collapse, FormControlLabel, Grid2, MenuItem, Paper,
-  Stack, Switch, TextField, Typography,
+  Alert, Box, Button, Chip, CircularProgress, FormControlLabel, Grid2, MenuItem, Paper,
+  Stack, Switch, TextField, ToggleButton, ToggleButtonGroup, Typography,
 } from "@mui/material";
 import SyncIcon from "@mui/icons-material/Sync";
 import LtDatePicker from "../components/LtDatePicker";
@@ -146,11 +146,29 @@ const FIELDS = [
   "import_from", "sf_series", "credit_series", "vat_payer_mode", "vat_payer_until", "former_vat_code",
   "vat_country_source", "oss_enabled", "buyer_vat_attribute",
 ];
-const toForm = (store) => Object.fromEntries(FIELDS.map((k) => [k, store[k] ?? ""]));
+const toForm = (store) => ({
+  ...Object.fromEntries(FIELDS.map((k) => [k, store[k] ?? ""])),
+  former_vat_code: store.former_vat_code || store.company_vat_code || "",
+});
+// Kas keičia pačias sąskaitas
+const INVOICE_FIELDS = FIELDS.filter((k) => k !== "import_from");
 
-function StoreSettings({ store, onSaved }) {
+// Kol vartotojas nepasirinko pats, sprendžiame pagal įmonės profilį
+const payerStatus = (store) => {
+  if (store.vat_payer_mode === "non_payer") return "no";
+  if (store.vat_payer_until) return "former";
+  return store.vat_payer_mode === "payer" || store.company_vat_code ? "yes" : "no";
+};
+const PAYER_HINT = {
+  yes: "PVM išskaičiuojamas iš sumos, kurią sumokėjo pirkėjas, net jei Shopify jo nerodo",
+  no: "Sąskaitos išrašomos be PVM",
+  former: "Iki nurodytos datos sąskaitos su PVM, vėliau - be PVM",
+};
+const SERIES_TYPES = { yes: ["pvm_saskaita"], no: ["saskaita"], former: ["pvm_saskaita", "saskaita"] };
+
+function StoreSettings({ store, onSaved, onRecalc }) {
   const [form, setForm] = useState(() => toForm(store));
-  const [wasPayer, setWasPayer] = useState(Boolean(store.vat_payer_until));
+  const [payer, setPayer] = useState(() => payerStatus(store));
   const [series, setSeries] = useState([]);
   const [errors, setErrors] = useState({});
   const [message, setMessage] = useState(null);
@@ -177,9 +195,9 @@ function StoreSettings({ store, onSaved }) {
   });
   const seriesField = (key, label, types) => {
     const options = series.filter((s) => types.includes(s.invoice_type)).map((s) => s.prefix);
-    if (form[key] && !options.includes(form[key])) options.unshift(form[key]);
+    if (form[key] && !series.some((x) => x.prefix === form[key])) options.unshift(form[key]);
     return (
-      <TextField select label={label} slotProps={{ select: { ...SELECT_PROPS, displayEmpty: true }, inputLabel: { shrink: true } }} {...field(key)}>
+      <TextField select label={label} slotProps={{ select: { ...SELECT_PROPS, displayEmpty: true }, inputLabel: { shrink: true } }} {...field(key)} value={options.includes(form[key]) ? form[key] : ""}>
         <MenuItem value="">Numatytoji serija</MenuItem>
         {options.map((p) => <MenuItem key={p} value={p}>{p}</MenuItem>)}
       </TextField>
@@ -187,22 +205,36 @@ function StoreSettings({ store, onSaved }) {
   };
 
   const save = async () => {
-    if (wasPayer && !form.vat_payer_until) {
-      setErrors({ vat_payer_until: ["Nurodykite datą"] });
-      return;
-    }
-    setSaving(true);
-    setErrors({});
+    const vat = payer !== "no";
+    const missing = {};
+    if (vat && !form.former_vat_code.trim()) missing.former_vat_code = ["Įrašykite PVM kodą"];
+    if (payer === "former" && !form.vat_payer_until) missing.vat_payer_until = ["Nurodykite datą"];
+    setErrors(missing);
     setMessage(null);
+    if (Object.keys(missing).length) return;
+
+    const chosen = series.find((x) => x.prefix === form.sf_series);
+    setSaving(true);
     try {
       const saved = await shopifyApi.update(store.id, {
         ...form,
         import_from: form.import_from || null,
-        vat_payer_until: wasPayer ? form.vat_payer_until : null,
-        former_vat_code: wasPayer ? form.former_vat_code : "",
+        sf_series: !chosen || SERIES_TYPES[payer].includes(chosen.invoice_type) ? form.sf_series : "",
+        vat_payer_mode: vat ? "payer" : "non_payer",
+        vat_payer_until: payer === "former" ? form.vat_payer_until : null,
+        former_vat_code: vat ? form.former_vat_code : "",
+        oss_enabled: vat && Boolean(form.oss_enabled),
       });
+      const recalc = saved.created_count > 0 && INVOICE_FIELDS.some((k) => (saved[k] ?? "") !== (store[k] ?? ""));
       setForm(toForm(saved));
-      setMessage({ severity: "success", text: "Nustatymai išsaugoti" });
+      setPayer(payerStatus(saved));
+      setMessage({
+        severity: "success",
+        recalc,
+        text: recalc
+          ? "Nustatymai išsaugoti ir bus taikomi naujiems užsakymams. Jau sukurtas sąskaitas galite perskaičiuoti nemokamai"
+          : "Nustatymai išsaugoti",
+      });
       onSaved();
     } catch (e) {
       const d = e?.response?.data;
@@ -227,7 +259,7 @@ function StoreSettings({ store, onSaved }) {
 
       {title("Sąskaitos")}
       <Grid2 container spacing={2}>
-        <Grid2 size={{ xs: 12, sm: 4 }}>{seriesField("sf_series", "Sąskaitų serija", ["pvm_saskaita", "saskaita"])}</Grid2>
+        <Grid2 size={{ xs: 12, sm: 4 }}>{seriesField("sf_series", "Sąskaitų serija", SERIES_TYPES[payer])}</Grid2>
         <Grid2 size={{ xs: 12, sm: 4 }}>{seriesField("credit_series", "Kreditinių serija", ["kreditine"])}</Grid2>
         <Grid2 size={{ xs: 12, sm: 4 }}>
           <LtDatePicker
@@ -240,64 +272,78 @@ function StoreSettings({ store, onSaved }) {
         </Grid2>
       </Grid2>
 
-      {title("PVM")}
-      <Grid2 container spacing={2}>
-        <Grid2 size={{ xs: 12, sm: 6 }}>
-          <TextField select label="PVM mokėtojas" slotProps={{ select: SELECT_PROPS }} {...field("vat_payer_mode")}>
-            <MenuItem value="auto">Pagal įmonės PVM kodą</MenuItem>
-            <MenuItem value="payer">Taip</MenuItem>
-            <MenuItem value="non_payer">Ne</MenuItem>
-          </TextField>
-        </Grid2>
-        <Grid2 size={{ xs: 12, sm: 6 }}>
-          <TextField select label="PVM tarifas pagal" slotProps={{ select: SELECT_PROPS }} {...field("vat_country_source")}>
-            <MenuItem value="shipping">Pristatymo šalį</MenuItem>
-            <MenuItem value="billing">Mokėtojo šalį</MenuItem>
-          </TextField>
-        </Grid2>
-      </Grid2>
-      <Box sx={{ mt: 1.5 }}>
-        <FormControlLabel
-          control={<Switch checked={Boolean(form.oss_enabled)} onChange={(e) => set("oss_enabled")(e.target.checked)} />}
-          label="Taikau OSS (parduodu ES gyventojams jų šalies PVM tarifu)"
-        />
-      </Box>
-      <Box>
-        <FormControlLabel
-          control={<Switch checked={wasPayer} onChange={(e) => { setWasPayer(e.target.checked); setMessage(null); }} />}
-          label="Įmonė buvo PVM mokėtoja, bet išsiregistravo"
-        />
-      </Box>
-      <Collapse in={wasPayer} unmountOnExit>
-        <Grid2 container spacing={2} sx={{ pt: 1.5 }}>
-          <Grid2 size={{ xs: 12, sm: 6 }}>
-            <LtDatePicker
-              label="PVM mokėtoja iki (imtinai)"
-              value={form.vat_payer_until}
-              onChange={(v) => set("vat_payer_until")(v || "")}
-              error={Boolean(errors.vat_payer_until)}
-              helperText={errors.vat_payer_until?.[0]}
-            />
-          </Grid2>
-          <Grid2 size={{ xs: 12, sm: 6 }}>
-            <TextField label="Buvęs PVM kodas" placeholder="LT..." {...field("former_vat_code")} />
-          </Grid2>
-        </Grid2>
-      </Collapse>
+      {title("Ar įmonė PVM mokėtoja?")}
+      <ToggleButtonGroup
+        exclusive
+        size="small"
+        color="primary"
+        value={payer}
+        onChange={(_, v) => {
+          if (!v) return;
+          setPayer(v);
+          setErrors({});
+          setMessage(null);
+        }}
+        sx={{ "& .MuiToggleButton-root": { textTransform: "none", px: 2 } }}
+      >
+        <ToggleButton value="yes">Taip</ToggleButton>
+        <ToggleButton value="no">Ne</ToggleButton>
+        <ToggleButton value="former">Buvo, bet išsiregistravo</ToggleButton>
+      </ToggleButtonGroup>
+      <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>{PAYER_HINT[payer]}</Typography>
 
-      {title("Pirkėjai įmonės")}
-      <Grid2 container spacing={2}>
-        <Grid2 size={{ xs: 12, sm: 6 }}>
-          <TextField
-            label="Užsakymo laukas su PVM kodu"
-            placeholder="pvz. VAT number"
-            {...field("buyer_vat_attribute")}
-            helperText={errors.buyer_vat_attribute?.[0] || "Jei pirkėjas PVM kodą įveda užsakymo metu. Kitu atveju palikite tuščią"}
+      {payer !== "no" && (
+        <>
+          <Grid2 container spacing={2} sx={{ mt: 2 }}>
+            <Grid2 size={{ xs: 12, sm: 4 }}>
+              <TextField label="PVM kodas" placeholder="LT..." {...field("former_vat_code")} />
+            </Grid2>
+            {payer === "former" && (
+              <Grid2 size={{ xs: 12, sm: 4 }}>
+                <LtDatePicker
+                  label="PVM mokėtoja iki (imtinai)"
+                  value={form.vat_payer_until}
+                  onChange={(v) => set("vat_payer_until")(v || "")}
+                  error={Boolean(errors.vat_payer_until)}
+                  helperText={errors.vat_payer_until?.[0]}
+                />
+              </Grid2>
+            )}
+            <Grid2 size={{ xs: 12, sm: 4 }}>
+              <TextField select label="PVM tarifas pagal" slotProps={{ select: SELECT_PROPS }} {...field("vat_country_source")}>
+                <MenuItem value="shipping">Pristatymo šalį</MenuItem>
+                <MenuItem value="billing">Mokėtojo šalį</MenuItem>
+              </TextField>
+            </Grid2>
+          </Grid2>
+          <FormControlLabel
+            sx={{ mt: 1.5 }}
+            control={<Switch checked={Boolean(form.oss_enabled)} onChange={(e) => set("oss_enabled")(e.target.checked)} />}
+            label="Taikau OSS (parduodu ES gyventojams jų šalies PVM tarifu)"
           />
-        </Grid2>
-      </Grid2>
+          {title("Pirkėjai įmonės")}
+          <Grid2 container spacing={2}>
+            <Grid2 size={{ xs: 12, sm: 6 }}>
+              <TextField
+                label="Užsakymo laukas su PVM kodu"
+                placeholder="pvz. VAT number"
+                {...field("buyer_vat_attribute")}
+                helperText={errors.buyer_vat_attribute?.[0] || "Jei pirkėjas PVM kodą įveda užsakymo metu. Kitu atveju palikite tuščią"}
+              />
+            </Grid2>
+          </Grid2>
+        </>
+      )}
 
-      {message && <Alert severity={message.severity} sx={{ mt: 2.5 }}>{message.text}</Alert>}
+      {message && (
+        <Alert
+          severity={message.severity}
+          sx={{ mt: 2.5 }}
+          action={message.recalc && <Button color="inherit" size="small" onClick={onRecalc}>Perskaičiuoti</Button>}
+        >
+          {message.text}
+        </Alert>
+      )}
       <Button variant="contained" onClick={save} disabled={saving} sx={{ mt: 2.5 }}>
         {saving ? "Saugoma..." : "Išsaugoti"}
       </Button>
@@ -306,7 +352,7 @@ function StoreSettings({ store, onSaved }) {
 }
 
 // ──── Parduotuvė ────
-function StoreCard({ store, onSync, onUnlinked }) {
+function StoreCard({ store, onSync, onRecalc, onUnlinked }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -337,8 +383,11 @@ function StoreCard({ store, onSync, onUnlinked }) {
             {store.last_sync_at ? `Sinchronizuota ${dateTime(store.last_sync_at)}` : "Dar nesinchronizuota"}
           </Typography>
         </Box>
-        <Stack direction="row" spacing={1}>
+        <Stack direction="row" sx={{ flexWrap: "wrap", gap: 1 }}>
           <Button color="error" onClick={unlink} disabled={busy}>Atsieti</Button>
+          {store.created_count > 0 && (
+            <Button onClick={onRecalc} disabled={!store.is_installed || busy}>Perskaičiuoti</Button>
+          )}
           <Button variant="contained" startIcon={<SyncIcon />} onClick={onSync} disabled={!store.is_installed || busy}>
             Sinchronizuoti
           </Button>
@@ -360,7 +409,7 @@ export default function ShopifyPage() {
   const [token, setToken] = useState(getShopifyToken);
   const [stores, setStores] = useState(null);
   const [error, setError] = useState("");
-  const [syncStore, setSyncStore] = useState(null);
+  const [dialog, setDialog] = useState(null);
   const [refreshKey, setRefreshKey] = useState(0);
 
   const load = useCallback(async () => {
@@ -377,7 +426,7 @@ export default function ShopifyPage() {
   useEffect(() => {
     if (!isAuthenticated || !initialized) return;
     setStores(null);
-    setSyncStore(null);
+    setDialog(null);
     load();
   }, [isAuthenticated, initialized, activeId, load]);
 
@@ -431,15 +480,15 @@ export default function ShopifyPage() {
           )}
           {stores?.map((store) => (
             <Box key={store.id}>
-              <StoreCard store={store} onSync={() => setSyncStore(store)} onUnlinked={load} />
+              <StoreCard store={store} onSync={() => setDialog({ store, mode: "import" })} onRecalc={() => setDialog({ store, mode: "recalc" })} onUnlinked={load} />
               <ReviewList store={store} refreshKey={refreshKey} />
-              <StoreSettings store={store} onSaved={load} />
+              <StoreSettings store={store} onSaved={load} onRecalc={() => setDialog({ store, mode: "recalc" })} />
             </Box>
           ))}
         </>
       )}
 
-      {syncStore && <ShopifySyncDialog store={syncStore} onClose={() => setSyncStore(null)} onDone={load} />}
+      {dialog && <ShopifySyncDialog {...dialog} onClose={() => setDialog(null)} onDone={load} />}
     </Box>
   );
 }

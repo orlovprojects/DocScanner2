@@ -10,6 +10,7 @@ export const shopifyApi = {
   update: (id, body) => data(api.patch(store(id), body)),
   unlink: (id) => data(api.delete(store(id))),
   preview: (id, params, signal) => data(api.get(`${store(id)}preview/`, { params, signal })),
+  recalcPreview: (id, params, signal) => data(api.get(`${store(id)}recalc-preview/`, { params, signal })),
   sync: (id, body) => data(api.post(`${store(id)}sync/`, body)),
   syncStatus: (id, syncId) => data(api.get(`${store(id)}sync/${syncId}/`)),
   documents: (id, params) => data(api.get(`${store(id)}documents/`, { params })),

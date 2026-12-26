@@ -55,8 +55,8 @@ class ShopifyStore(models.Model):
         help_text="Jei įmonė išregistruota iš PVM mokėtojų",
     )
     former_vat_code = models.CharField(
-        "Buvęs PVM kodas", max_length=50, blank=True, default="",
-        help_text="Rodomas sąskaitose, kurių data ne vėlesnė nei vat_payer_until",
+        "PVM kodas", max_length=50, blank=True, default="",
+        help_text="Rodomas PVM sąskaitose. Jei tuščias, imamas iš įmonės profilio",
     )
     vat_country_source = models.CharField(max_length=10, choices=VAT_COUNTRY_CHOICES, default="shipping")
     oss_enabled = models.BooleanField("Taikau OSS", default=False)
@@ -126,7 +126,9 @@ class ShopifyDocument(models.Model):
 
 
 class ShopifySync(models.Model):
-    """Vienas vartotojo paleistas sinchronizavimas."""
+    """Vienas vartotojo paleistas sinchronizavimas arba sukurtų sąskaitų perskaičiavimas."""
+
+    MODE_CHOICES = [("import", "Naujų užsakymų importas"), ("recalc", "Perskaičiavimas")]
 
     STATUS_CHOICES = [
         ("queued", "Eilėje"),
@@ -139,6 +141,9 @@ class ShopifySync(models.Model):
     store = models.ForeignKey(ShopifyStore, on_delete=models.CASCADE, related_name="syncs")
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="+")
     status = models.CharField(max_length=12, choices=STATUS_CHOICES, default="queued")
+    mode = models.CharField(max_length=10, choices=MODE_CHOICES, default="import")
+    include_exported = models.BooleanField(default=False)
+    details = models.JSONField(default=list, blank=True)
     date_from = models.DateField(null=True, blank=True)
     date_to = models.DateField(null=True, blank=True)
     max_documents = models.PositiveIntegerField(null=True, blank=True)

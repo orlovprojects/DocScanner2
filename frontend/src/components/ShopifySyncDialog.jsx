@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link as RouterLink } from "react-router-dom";
 import {
   Alert, Box, Button, Chip, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle,
-  LinearProgress, Stack, Typography,
+  FormControlLabel, LinearProgress, Stack, Switch, Typography,
 } from "@mui/material";
 import LtDatePicker from "./LtDatePicker";
 import { shopifyApi, shopifyError } from "../api/shopify";
@@ -17,7 +17,7 @@ const month = (shift) => {
   };
 };
 const PERIODS = [
-  { key: "new", label: "Visi nauji", range: () => ({ from: "", to: "" }) },
+  { key: "all", range: () => ({ from: "", to: "" }) },
   { key: "this", label: "Šis mėnuo", range: () => month(0) },
   { key: "last", label: "Praėjęs mėnuo", range: () => month(-1) },
 ];
@@ -35,8 +35,26 @@ function Row({ label, value, strong, color }) {
   );
 }
 
-export default function ShopifySyncDialog({ store, onClose, onDone }) {
-  const [period, setPeriod] = useState("new");
+const TEXT = {
+  import: {
+    title: "Sinchronizuoti užsakymus", all: "Visi nauji", action: "Sinchronizuoti",
+    loading: "Ieškome naujų užsakymų...", empty: "Šiuo laikotarpiu naujų užsakymų nėra",
+    failed: "Nepavyko gauti užsakymų iš Shopify", progress: "Kuriamos sąskaitos",
+    done: "Sinchronizavimas baigtas",
+  },
+  recalc: {
+    title: "Perskaičiuoti sąskaitas", all: "Visos", action: "Perskaičiuoti",
+    loading: "Tikriname sąskaitas...", empty: "Šiuo laikotarpiu nėra ką perskaičiuoti",
+    failed: "Nepavyko patikrinti sąskaitų", progress: "Perskaičiuojama",
+    done: "Perskaičiavimas baigtas",
+  },
+};
+
+export default function ShopifySyncDialog({ store, mode = "import", onClose, onDone }) {
+  const recalc = mode === "recalc";
+  const text = TEXT[mode];
+  const [includeExported, setIncludeExported] = useState(false);
+  const [period, setPeriod] = useState("all");
   const [range, setRange] = useState({ from: "", to: "" });
   const [preview, setPreview] = useState(null);
   const [error, setError] = useState("");
@@ -59,17 +77,18 @@ export default function ShopifySyncDialog({ store, onClose, onDone }) {
         const params = {};
         if (range.from) params.date_from = range.from;
         if (range.to) params.date_to = range.to;
-        const result = await shopifyApi.preview(store.id, params, ctrl.signal);
+        const load = recalc ? shopifyApi.recalcPreview : shopifyApi.preview;
+        const result = await load(store.id, params, ctrl.signal);
         if (!ctrl.signal.aborted) setPreview(result);
       } catch (e) {
-        if (!ctrl.signal.aborted) setError(shopifyError(e, "Nepavyko gauti užsakymų iš Shopify"));
+        if (!ctrl.signal.aborted) setError(shopifyError(e, text.failed));
       }
     }, 400);
     return () => {
       clearTimeout(timer);
       ctrl.abort();
     };
-  }, [store.id, range.from, range.to, started]);
+  }, [store.id, range.from, range.to, started, recalc, text]);
 
   // ─── Eiga ───
   const syncId = sync?.id;
@@ -96,7 +115,11 @@ export default function ShopifySyncDialog({ store, onClose, onDone }) {
     };
   }, [store.id, syncId, running]);
 
-  const total = preview ? preview.orders + preview.refunds : 0;
+  const exported = preview?.exported || 0;
+  const recalcTotal = preview ? (preview.documents || 0) + (includeExported ? exported : 0) : 0;
+  const total = !preview ? 0 : recalc ? recalcTotal : preview.orders + preview.refunds;
+  const short = !recalc && Boolean(preview) && total > 0 && !preview.enough;
+  const nothing = recalc ? total === 0 && !exported && !preview?.skipped?.length : total === 0;
 
   const start = async () => {
     setStarting(true);
@@ -105,10 +128,11 @@ export default function ShopifySyncDialog({ store, onClose, onDone }) {
       const body = {};
       if (range.from) body.date_from = range.from;
       if (range.to) body.date_to = range.to;
-      if (!preview.enough) body.max_documents = preview.affordable;
+      if (recalc) Object.assign(body, { mode, include_exported: includeExported });
+      if (short) body.max_documents = preview.affordable;
       setSync(await shopifyApi.sync(store.id, body));
     } catch (e) {
-      setError(shopifyError(e, "Nepavyko pradėti sinchronizavimo"));
+      setError(shopifyError(e, "Nepavyko pradėti"));
     } finally {
       setStarting(false);
     }
@@ -121,7 +145,7 @@ export default function ShopifySyncDialog({ store, onClose, onDone }) {
 
   return (
     <Dialog open onClose={onClose} maxWidth="xs" fullWidth disableScrollLock>
-      <DialogTitle>Sinchronizuoti užsakymus</DialogTitle>
+      <DialogTitle>{text.title}</DialogTitle>
       <DialogContent>
         {!started && (
           <>
@@ -129,7 +153,7 @@ export default function ShopifySyncDialog({ store, onClose, onDone }) {
               {PERIODS.map((p) => (
                 <Chip
                   key={p.key}
-                  label={p.label}
+                  label={p.label || text.all}
                   color={period === p.key ? "primary" : "default"}
                   variant={period === p.key ? "filled" : "outlined"}
                   onClick={() => {
@@ -151,15 +175,25 @@ export default function ShopifySyncDialog({ store, onClose, onDone }) {
               {!preview && !error && (
                 <Box sx={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 1.5, minHeight: 132 }}>
                   <CircularProgress size={20} />
-                  <Typography variant="body2" color="text.secondary">Ieškome naujų užsakymų...</Typography>
+                  <Typography variant="body2" color="text.secondary">{text.loading}</Typography>
                 </Box>
               )}
-              {preview && total === 0 && (
+              {preview && nothing && (
                 <Box sx={{ display: "flex", alignItems: "center", justifyContent: "center", minHeight: 132 }}>
-                  <Typography variant="body2" color="text.secondary">Šiuo laikotarpiu naujų užsakymų nėra</Typography>
+                  <Typography variant="body2" color="text.secondary">{text.empty}</Typography>
                 </Box>
               )}
-              {preview && total > 0 && (
+              {preview && recalc && !nothing && (
+                <>
+                  <Row label="Bus perskaičiuota" value={total} strong />
+                  {exported > 0 && !includeExported && <Row label="Neliečiama: eksportuota" value={exported} />}
+                  {preview.skipped.map((s) => (
+                    <Row key={s.reason} label={`Neliečiama: ${s.reason}`} value={s.count} />
+                  ))}
+                  <Row label="Kaina" value="Nemokamai" color="success.dark" strong />
+                </>
+              )}
+              {preview && !recalc && total > 0 && (
                 <>
                   <Row label="Nauji užsakymai" value={preview.orders} />
                   <Row label="Grąžinimai" value={preview.refunds} />
@@ -175,7 +209,24 @@ export default function ShopifySyncDialog({ store, onClose, onDone }) {
               {error && <Alert severity="error" sx={{ my: 1 }}>{error}</Alert>}
             </Box>
 
-            {preview && total > 0 && !preview.enough && (
+            {recalc && exported > 0 && (
+              <FormControlLabel
+                sx={{ mt: 1.5 }}
+                control={<Switch checked={includeExported} onChange={(e) => setIncludeExported(e.target.checked)} />}
+                label="Perskaičiuoti ir eksportuotas"
+              />
+            )}
+            {recalc && includeExported && (
+              <Alert severity="warning" sx={{ mt: 1 }}>
+                Ištrinkite senas šių sąskaitų versijas apskaitos programoje ir eksportuokite iš naujo
+              </Alert>
+            )}
+            {recalc && preview && !nothing && (
+              <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1.5 }}>
+                Suma, data ir apmokėjimai nesikeičia, o numeris keičiasi tik tada, kai tinka kita serija. Neperskaičiuokite laikotarpio, kurio PVM jau deklaruotas
+              </Typography>
+            )}
+            {short && (
               <Alert severity="warning" sx={{ mt: 2 }}>
                 {preview.affordable > 0
                   ? `Kreditų užteks ${preview.affordable} iš ${total} dokumentų. Likusius galėsite sinchronizuoti papildę kreditus`
@@ -187,7 +238,7 @@ export default function ShopifySyncDialog({ store, onClose, onDone }) {
                 Shopify leidžia gauti tik paskutinių 60 dienų užsakymus. Senesni čia nerodomi
               </Alert>
             )}
-            {preview && total > 0 && (
+            {!recalc && preview && total > 0 && (
               <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1.5 }}>
                 Kreditai nuskaičiuojami tik už sukurtas sąskaitas
               </Typography>
@@ -203,44 +254,50 @@ export default function ShopifySyncDialog({ store, onClose, onDone }) {
               sx={{ height: 8, borderRadius: 4, mb: 1.5 }}
             />
             <Typography variant="body2" sx={{ fontWeight: 600 }}>
-              {sync.total ? `Kuriamos sąskaitos: ${sync.processed} iš ${sync.total}` : "Gauname užsakymus iš Shopify..."}
+              {sync.total ? `${text.progress}: ${sync.processed} iš ${sync.total}` : "Ruošiamasi..."}
             </Typography>
             <Typography variant="caption" color="text.secondary">
-              Langą galite uždaryti, sinchronizavimas tęsis
+              Langą galite uždaryti, darbas tęsis
             </Typography>
           </Box>
         )}
 
         {started && !running && (
           <>
-            {sync.status === "done" && <Alert severity="success" sx={{ mb: 1.5 }}>Sinchronizavimas baigtas</Alert>}
+            {sync.status === "done" && <Alert severity="success" sx={{ mb: 1.5 }}>{text.done}</Alert>}
             {sync.status === "no_credits" && (
               <Alert severity="warning" sx={{ mb: 1.5 }}>Pritrūko kreditų. Papildykite ir sinchronizuokite dar kartą</Alert>
             )}
             {sync.status === "failed" && (
-              <Alert severity="error" sx={{ mb: 1.5 }}>{sync.error || "Sinchronizavimas nutrūko. Bandykite dar kartą"}</Alert>
+              <Alert severity="error" sx={{ mb: 1.5 }}>{sync.error || "Darbas nutrūko. Bandykite dar kartą"}</Alert>
             )}
-            <Row label="Sukurta sąskaitų" value={sync.created_count} strong />
+            <Row label={recalc ? "Pakeista sąskaitų" : "Sukurta sąskaitų"} value={sync.created_count} strong />
+            {recalc && sync.status === "done" && (
+              <Row label="Jau atitiko nustatymus" value={sync.processed - sync.created_count - sync.review_count} />
+            )}
             {sync.review_count > 0 && (
-              <Row label="Reikia patikrinti" value={sync.review_count} strong color="warning.dark" />
+              <Row label={recalc ? "Nepakeista" : "Reikia patikrinti"} value={sync.review_count} strong color="warning.dark" />
             )}
-            <Row label="Panaudota kreditų" value={credits(sync.credits_used)} />
+            {!recalc && <Row label="Panaudota kreditų" value={credits(sync.credits_used)} />}
+            {sync.details?.map((item) => (
+              <Typography key={`${item.order_name}${item.reason}`} variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+                {item.order_name && <b>{item.order_name} </b>}{item.reason}
+              </Typography>
+            ))}
           </>
         )}
       </DialogContent>
 
       <DialogActions sx={{ px: 3, pb: 2, flexWrap: "wrap", rowGap: 1, "& .MuiButton-root": { px: 2, whiteSpace: "nowrap" } }}>
         <Button onClick={onClose}>{started ? "Uždaryti" : "Atšaukti"}</Button>
-        {!started && preview && total > 0 && !preview.enough && (
+        {!started && short && (
           <Button component={RouterLink} to="/papildyti" variant={preview.affordable > 0 ? "outlined" : "contained"}>
             Papildyti
           </Button>
         )}
-        {!started && !(preview && total > 0 && preview.affordable === 0) && (
+        {!started && !(short && preview.affordable === 0) && (
           <Button variant="contained" onClick={start} disabled={starting || !preview || total === 0}>
-            {starting ? "Pradedama..." : preview && total > 0 && !preview.enough
-              ? `Sinchronizuoti ${preview.affordable}`
-              : "Sinchronizuoti"}
+            {starting ? "Pradedama..." : short ? `${text.action} ${preview.affordable}` : text.action}
           </Button>
         )}
         {started && !running && sync.created_count > 0 && (

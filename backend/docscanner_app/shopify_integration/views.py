@@ -1,4 +1,5 @@
 import json
+import re
 import logging
 from datetime import timedelta
 from decimal import Decimal
@@ -18,7 +19,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from ..models import CompanyProfile, InvoiceSeries
-from . import importer
+from . import importer, recalc
 from .client import SHOP_RE, ShopifyAuthError, ShopifyError, install_store, verify_session_token, verify_webhook
 from .models import ShopifyDocument, ShopifyPrivacyRequest, ShopifyStore, ShopifySync
 from .tasks import shopify_sync_task
@@ -31,7 +32,9 @@ LINK_MAX_AGE = 30 * 60
 
 class ShopifyStoreSerializer(serializers.ModelSerializer):
     company_name = serializers.CharField(source="company_profile.name", read_only=True, default="")
+    company_vat_code = serializers.CharField(source="company_profile.vat_code", read_only=True, default="")
     review_count = serializers.SerializerMethodField()
+    created_count = serializers.SerializerMethodField()
 
     class Meta:
         model = ShopifyStore
@@ -39,12 +42,25 @@ class ShopifyStoreSerializer(serializers.ModelSerializer):
             "id", "shop_domain", "is_installed", "company_profile", "company_name", "linked_at",
             "import_from", "sf_series", "credit_series", "vat_payer_mode", "vat_payer_until",
             "former_vat_code", "vat_country_source", "oss_enabled", "buyer_vat_attribute",
-            "last_sync_at", "review_count",
+            "last_sync_at", "review_count", "company_vat_code", "created_count",
         ]
         read_only_fields = ["id", "shop_domain", "is_installed", "company_profile", "linked_at", "last_sync_at"]
 
     def get_review_count(self, obj):
         return obj.documents.filter(company_profile_id=obj.company_profile_id, status="review").count()
+
+    def get_created_count(self, obj):
+        return obj.documents.filter(company_profile_id=obj.company_profile_id, status="created").count()
+
+    def validate_former_vat_code(self, value):
+        code = re.sub(r"[\s.-]", "", value).upper()
+        if not code:
+            return ""
+        if re.fullmatch(r"\d{9}|\d{12}", code):
+            code = f"LT{code}"
+        if not re.fullmatch(r"LT(\d{9}|\d{12})|(?!LT)[A-Z]{2}[0-9A-Z]{2,13}", code):
+            raise serializers.ValidationError("Neteisingas PVM kodas. Turi būti LT ir 9 arba 12 skaitmenų")
+        return code
 
     def _check_series(self, value, types):
         if value and not InvoiceSeries.objects.filter(
@@ -60,6 +76,15 @@ class ShopifyStoreSerializer(serializers.ModelSerializer):
     def validate_credit_series(self, value):
         return self._check_series(value, ["kreditine"])
 
+    def validate(self, attrs):
+        for name, value in attrs.items():
+            setattr(self.instance, name, value)
+        problem = importer.settings_error(self.instance)
+        self.instance.refresh_from_db()
+        if problem and problem[0]:
+            raise serializers.ValidationError({problem[0]: [problem[1]]})
+        return attrs
+
     def update(self, instance, validated_data):
         # Paankstinus datą reikia iš naujo peržiūrėti ir senesnius užsakymus
         if "import_from" in validated_data and validated_data["import_from"] != instance.import_from:
@@ -71,7 +96,7 @@ class ShopifySyncSerializer(serializers.ModelSerializer):
     class Meta:
         model = ShopifySync
         fields = [
-            "id", "status", "date_from", "date_to", "total", "processed", "created_count", "review_count",
+            "id", "mode", "status", "details", "date_from", "date_to", "total", "processed", "created_count", "review_count",
             "credits_used", "error", "created_at", "finished_at",
         ]
 
@@ -109,6 +134,15 @@ def _period(data):
     if out[0] and out[1] and out[0] > out[1]:
         return None, None, "Laikotarpio pradžia vėlesnė už pabaigą"
     return out[0], out[1], ""
+
+
+def _settings_problem(store):
+    problem = importer.settings_error(store)
+    if problem:
+        return Response(
+            {"detail": f"Pataisykite Shopify nustatymus. {problem[1]}"}, status=status.HTTP_400_BAD_REQUEST,
+        )
+    return None
 
 
 def _shopify_error(e):
@@ -221,6 +255,8 @@ def sync_preview(request, pk):
     date_from, date_to, error = _period(request.query_params)
     if error:
         return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
+    if problem := _settings_problem(store):
+        return problem
     try:
         events = importer.discover(store, date_from, date_to)
     except ShopifyError as e:
@@ -247,13 +283,29 @@ def sync_preview(request, pk):
     })
 
 
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def recalc_preview(request, pk):
+    """?date_from=&date_to= - kiek sukurtų sąskaitų bus perskaičiuota pagal naujus nustatymus."""
+    store = _user_store(request, pk)
+    date_from, date_to, error = _period(request.query_params)
+    if error:
+        return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
+    if problem := _settings_problem(store):
+        return problem
+    return Response(recalc.preview(store, date_from, date_to))
+
+
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def sync_start(request, pk):
     """POST {date_from?, date_to?, max_documents?} - paleidžia importą."""
+    if problem := _settings_problem(_user_store(request, pk)):
+        return problem
     date_from, date_to, error = _period(request.data)
     if error:
         return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
+    mode = "recalc" if request.data.get("mode") == "recalc" else "import"
     raw = request.data.get("max_documents")
     try:
         max_documents = int(raw) if raw not in (None, "") else None
@@ -268,7 +320,7 @@ def sync_start(request, pk):
             pk=pk, user=request.user, company_profile__isnull=False,
         )
         request.user.refresh_from_db(fields=["credits", "credits_reserved"])
-        if importer.available_credits(request.user) < importer.CREDIT_COST:
+        if mode == "import" and importer.available_credits(request.user) < importer.CREDIT_COST:
             return Response(
                 {"error": "no_credits", "detail": "Nepakanka kreditų"},
                 status=status.HTTP_402_PAYMENT_REQUIRED,
@@ -280,7 +332,8 @@ def sync_start(request, pk):
             )
         sync = ShopifySync.objects.create(
             store=store, user=request.user, date_from=date_from, date_to=date_to,
-            max_documents=max_documents,
+            max_documents=max_documents, mode=mode,
+            include_exported=request.data.get("include_exported") is True,
         )
         transaction.on_commit(lambda: shopify_sync_task.delay(sync.id))
     return Response(ShopifySyncSerializer(sync).data, status=status.HTTP_202_ACCEPTED)
