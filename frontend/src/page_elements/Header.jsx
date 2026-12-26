@@ -1,6 +1,6 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import { useAuth } from "../contexts/useAuth";
-import { useNavigate, useLocation, Link as RouterLink } from "react-router-dom";
+import { useNavigate, useLocation } from "react-router-dom";
 import {
   AppBar,
   Toolbar,
@@ -17,11 +17,6 @@ import {
   MenuItem,
   Tooltip,
   Divider,
-  Paper,
-  Popper,
-  Grow,
-  ClickAwayListener,
-  MenuList,
   Collapse,
 } from "@mui/material";
 import MenuIcon from "@mui/icons-material/Menu";
@@ -29,15 +24,18 @@ import CloseIcon from "@mui/icons-material/Close";
 import LoginIcon from "@mui/icons-material/Login";
 import LogoutIcon from "@mui/icons-material/Logout";
 import AccountCircleIcon from "@mui/icons-material/AccountCircle";
-import KeyboardArrowDownIcon from "@mui/icons-material/KeyboardArrowDown";
 import ExpandLess from "@mui/icons-material/ExpandLess";
 import ExpandMore from "@mui/icons-material/ExpandMore";
 import AdminPanelSettingsIcon from "@mui/icons-material/AdminPanelSettings";
-import DocumentScannerOutlinedIcon from "@mui/icons-material/DocumentScannerOutlined";
-import ReceiptLongOutlinedIcon from "@mui/icons-material/ReceiptLongOutlined";
-import PaymentsOutlinedIcon from "@mui/icons-material/PaymentsOutlined";
+import SettingsOutlinedIcon from "@mui/icons-material/SettingsOutlined";
+import MenuBookOutlinedIcon from "@mui/icons-material/MenuBookOutlined";
+import PublicOutlinedIcon from "@mui/icons-material/PublicOutlined";
+import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
+import CreditCardOutlinedIcon from "@mui/icons-material/CreditCardOutlined";
 
 import { api } from "../api/endpoints";
+import { GuestMegaMenu, GuestMobileMenu } from "./GuestMenu";
+import HeaderDropdown, { headerButtonSx } from "./HeaderDropdown";
 import HeaderChristmas from "./HeaderChristmas"; // KALĖDOS - po švenčių ištrinti
 
 // ─── Mega-menu config ────────────────────────────────────────────
@@ -78,318 +76,27 @@ const MEGA_MENUS = {
   },
 };
 
-// ─── Neprisijungusiems: DokSkeno galimybės ───────────────────────
-const GUEST_FEATURES = {
-  label: "DokSkeno galimybės",
-  items: [
-    {
-      text: "Sąskaitų skaitmenizavimas",
-      note: "Nuskaito sąskaitas ir perkelia į apskaitos programą",
-      path: "/saskaitu-skaitmenizavimas-dokskenas",
-      icon: DocumentScannerOutlinedIcon,
-      color: "#C4252B",
-      bg: "#FBE4E2",
-    },
-    {
-      text: "Sąskaitų išrašymas",
-      note: "Sąskaitos klientams, siuntimas ir mokėjimai",
-      path: "/saskaitu-israsymas",
-      icon: ReceiptLongOutlinedIcon,
-      color: "#1F5C94",
-      bg: "#E0ECF7",
-    },
-    {
-      text: "Darbo užmokesčio apskaita",
-      note: "Grafikai, tabeliai, atlyginimai ir deklaracijos",
-      path: "/darbo-uzmokescio-apskaita",
-      icon: PaymentsOutlinedIcon,
-      color: "#0F6B54",
-      bg: "#DFF3EC",
-    },
-  ],
-};
+// ─── Paskyros meniu ──────────────────────────────────────────────
+const ACCOUNT_ITEMS = [
+  { text: "Nustatymai", path: "/nustatymai", icon: SettingsOutlinedIcon },
+  { text: "Ind. veiklos žurnalas", path: "/veiklos-zurnalas", icon: MenuBookOutlinedIcon },
+  { text: "OSS žurnalas", path: "/oss-zurnalas", icon: PublicOutlinedIcon },
+  { text: "SVS žurnalas", path: "/svs-deklaravimas", icon: DescriptionOutlinedIcon },
+  { text: "Mokėjimų istorija", path: "/mokejimu-istorija", icon: CreditCardOutlinedIcon, divider: true },
+];
 
-const GuestMegaMenu = () => {
-  const [open, setOpen] = useState(false);
-  const anchorRef = useRef(null);
-  const timeoutRef = useRef(null);
-  const hoverRef = useRef(false);
-  const { pathname } = useLocation();
-
-  useEffect(() => () => clearTimeout(timeoutRef.current), []);
-
-  const handleEnter = (e) => {
-    if (e.pointerType !== "mouse") return;
-    clearTimeout(timeoutRef.current);
-    hoverRef.current = true;
-    setOpen(true);
-  };
-
-  const handleLeave = (e) => {
-    if (e.pointerType !== "mouse") return;
-    hoverRef.current = false;
-    timeoutRef.current = setTimeout(() => setOpen(false), 150);
-  };
-
-  return (
-    <ClickAwayListener onClickAway={() => setOpen(false)}>
-      <Box
-        onPointerEnter={handleEnter}
-        onPointerLeave={handleLeave}
-        onKeyDown={(e) => {
-          if (e.key !== "Escape") return;
-          setOpen(false);
-          anchorRef.current?.focus();
-        }}
-        onBlur={(e) => {
-          if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setOpen(false);
-        }}
-        sx={{ position: "relative", display: "inline-flex" }}
-      >
-        <Button
-          ref={anchorRef}
-          disableRipple
-          aria-expanded={open}
-          aria-controls="guest-features"
-          onClick={() => setOpen((prev) => hoverRef.current || !prev)}
-          sx={{
-            color: "black",
-            fontWeight: 700,
-            fontFamily: "Arial",
-            textTransform: "none",
-            fontSize: 16,
-            whiteSpace: "nowrap",
-            px: 1.5,
-            minHeight: 44,
-            "&:hover": { background: "#F5F5F5" },
-          }}
-          endIcon={
-            <KeyboardArrowDownIcon
-              sx={{
-                transition: "transform 0.2s",
-                transform: open ? "rotate(180deg)" : "rotate(0deg)",
-              }}
-            />
-          }
-        >
-          {GUEST_FEATURES.label}
-        </Button>
-
-        <Popper
-          id="guest-features"
-          open={open}
-          anchorEl={anchorRef.current}
-          placement="bottom"
-          transition
-          disablePortal
-          sx={{ zIndex: 1300 }}
-        >
-          {({ TransitionProps }) => (
-            <Grow {...TransitionProps} style={{ transformOrigin: "center top" }}>
-              <Paper
-                elevation={0}
-                sx={{
-                  mt: 0.5,
-                  p: 1,
-                  width: 400,
-                  maxWidth: "calc(100vw - 32px)",
-                  borderRadius: 3,
-                  border: "1px solid #E6E6E6",
-                  boxShadow: "0 16px 40px rgba(30, 30, 34, 0.14)",
-                }}
-              >
-                {GUEST_FEATURES.items.map(({ text, note, path, icon: Icon, color, bg }) => (
-                  <Box
-                    key={path}
-                    component={RouterLink}
-                    to={path}
-                    aria-current={pathname === path ? "page" : undefined}
-                    onClick={() => setOpen(false)}
-                    sx={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 1.75,
-                      p: 1.25,
-                      borderRadius: 2,
-                      color: "black",
-                      fontFamily: "Arial",
-                      textDecoration: "none",
-                      background: pathname === path ? "#F5F5F5" : "none",
-                      "&:hover, &:focus-visible": { background: "#F5F5F5", color: "black" },
-                    }}
-                  >
-                    <Box
-                      sx={{
-                        display: "grid",
-                        placeItems: "center",
-                        flexShrink: 0,
-                        width: 44,
-                        height: 44,
-                        borderRadius: 2,
-                        background: bg,
-                      }}
-                    >
-                      <Icon sx={{ fontSize: 24, color }} />
-                    </Box>
-                    <Box sx={{ minWidth: 0, textAlign: "left" }}>
-                      <Box sx={{ fontSize: 16, fontWeight: 700, lineHeight: 1.3 }}>{text}</Box>
-                      <Box sx={{ mt: 0.25, fontSize: 14, color: "#555A5F", lineHeight: 1.35 }}>{note}</Box>
-                    </Box>
-                  </Box>
-                ))}
-              </Paper>
-            </Grow>
-          )}
-        </Popper>
-      </Box>
-    </ClickAwayListener>
-  );
-};
-
-// ─── Desktop hover-dropdown ──────────────────────────────────────
-const NavDropdown = ({ menu, nav }) => {
-  const [open, setOpen] = useState(false);
-  const anchorRef = useRef(null);
-  const timeoutRef = useRef(null);
-
-  const handleEnter = () => {
-    clearTimeout(timeoutRef.current);
-    setOpen(true);
-  };
-
-  const handleLeave = () => {
-    timeoutRef.current = setTimeout(() => setOpen(false), 150);
-  };
-
-  useEffect(() => () => clearTimeout(timeoutRef.current), []);
-
-  const IconComponent = menu.icon;
-
-  return (
-    <Box
-      onMouseEnter={handleEnter}
-      onMouseLeave={handleLeave}
-      sx={{ position: "relative", display: "inline-flex" }}
-    >
-      <Button
-        ref={anchorRef}
-        disableRipple
-        sx={{
-          mx: 2,
-          color: "black",
-          fontWeight: 600,
-          fontFamily: "Arial",
-          background: "none",
-          textTransform: "none",
-          fontSize: 16,
-          cursor: "default",
-          px: 1.5,
-          py: 1,
-          minHeight: 52,
-          "&:hover": { background: "#F5F5F5" },
-        }}
-        startIcon={IconComponent ? <IconComponent sx={{ fontSize: 20 }} /> : null}
-        endIcon={
-          <KeyboardArrowDownIcon
-            sx={{
-              transition: "transform 0.2s",
-              transform: open ? "rotate(180deg)" : "rotate(0deg)",
-            }}
-          />
-        }
-      >
-        <Box
-          sx={{
-            position: "relative",
-            display: "inline-flex",
-            alignItems: "flex-end",
-            minHeight: 30,
-            pr: menu.tag ? 4.5 : 0,
-            pt: 1.2,
-            lineHeight: 1,
-          }}
-        >
-          {menu.tag && (
-            <Box
-              component="span"
-              sx={{
-                position: "absolute",
-                top: 0,
-                right: 0,
-                px: 0.9,
-                py: "2px",
-                borderRadius: "999px",
-                backgroundColor: "#6B57E5",
-                color: "white",
-                fontSize: 10,
-                fontWeight: 500,
-                lineHeight: 1.2,
-                textTransform: "none",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {menu.tag}
-            </Box>
-          )}
-
-          <Box
-            component="span"
-            sx={{
-              fontWeight: 600,
-            }}
-          >
-            {menu.label}
-          </Box>
-        </Box>
-      </Button>
-
-      <Popper
-        open={open}
-        anchorEl={anchorRef.current}
-        placement="bottom-start"
-        transition
-        disablePortal
-        sx={{ zIndex: 1300 }}
-      >
-        {({ TransitionProps }) => (
-          <Grow {...TransitionProps} style={{ transformOrigin: "left top" }}>
-            <Paper
-              elevation={4}
-              sx={{
-                mt: 0.5,
-                borderRadius: 2,
-                minWidth: 220,
-                py: 0.5,
-              }}
-            >
-              <ClickAwayListener onClickAway={() => setOpen(false)}>
-                <MenuList autoFocusItem={false}>
-                  {menu.items.map((item) => (
-                    <MenuItem
-                      key={item.path}
-                      onClick={() => {
-                        setOpen(false);
-                        nav(item.path);
-                      }}
-                      sx={{
-                        fontFamily: "Arial",
-                        fontSize: 15,
-                        fontWeight: 500,
-                        py: 1,
-                        "&:hover": { background: "#F5F5F5" },
-                      }}
-                    >
-                      {item.text}
-                    </MenuItem>
-                  ))}
-                </MenuList>
-              </ClickAwayListener>
-            </Paper>
-          </Grow>
-        )}
-      </Popper>
-    </Box>
-  );
+const accountItemSx = {
+  gap: 1.5,
+  minHeight: 44,
+  px: 1.75,
+  borderRadius: 2.5,
+  color: "#1B1C1E",
+  fontFamily: "Inter, Arial, sans-serif",
+  fontSize: 15,
+  fontWeight: 500,
+  letterSpacing: "normal",
+  "&:hover, &.Mui-focusVisible": { background: "#F4F4F4" },
+  "& svg": { fontSize: 20, color: "#5B6066" },
 };
 
 // ─── Mobile collapsible section ──────────────────────────────────
@@ -495,8 +202,6 @@ const Header = () => {
   const [anchorEl, setAnchorEl] = useState(null);
   const isMobile = useMediaQuery("(max-width:600px)");
   const open = Boolean(anchorEl);
-  // svečio meniu platesnis, todėl planšetėje rodomas burgeris
-  const navFrom = isAuthenticated ? "sm" : "md";
 
   // Профиль для проверки is_superuser
   const [profile, setProfile] = useState(null);
@@ -558,7 +263,7 @@ const Header = () => {
   // ─── Простые (не-dropdown) desktop-пункты (без админ-пунктов) ────────────────────
   const plainDesktopItems = [
     { text: "Kaip naudotis?", onClick: () => nav("/naudojimo-gidas") },
-    { text: "Papildyti", onClick: () => nav("/papildyti") },
+    { text: "Planai ir kreditai", onClick: () => nav("/papildyti") },
   ];
 
   useEffect(() => {
@@ -571,13 +276,13 @@ const Header = () => {
         position="static"
         elevation={0}
         sx={{
-          bgcolor: "#FAFAFA",
+          bgcolor: "white",
           color: "black",
           fontFamily: "Arial",
           borderBottom: "1px solid #ECECEC",
         }}
       >
-        <Toolbar sx={{ minHeight: 64, px: { xs: 2, sm: 4 } }}>
+        <Toolbar sx={{ minHeight: { xs: 64, md: isAuthenticated ? 64 : 72 }, px: { xs: 2, sm: 4 } }}>
           {/* Логотип */}
           <Box
             sx={{
@@ -591,7 +296,7 @@ const Header = () => {
             <img
               src={logoSrc}
               alt={logoAlt}
-              style={{ height: "40px", marginRight: 10 }}
+              style={{ height: "40px", marginRight: 10, filter: "brightness(1.03)" }}
             />
             <HeaderChristmas /> {/* KALĖDOS - po švenčių ištrinti */}
           </Box>
@@ -599,41 +304,23 @@ const Header = () => {
           {/* ── Центр-меню (desktop) ─────────────────────────── */}
           <Box
             sx={{
-              display: { xs: "none", [navFrom]: "flex" },
+              display: { xs: "none", md: "flex" },
               alignItems: "center",
               justifyContent: "center",
               flex: "1 1 0",
+              gap: 0.5,
             }}
           >
             {isAuthenticated ? (
               <>
                 {/* Mega-dropdown: Admin (только для superuser, слева) */}
                 {isSuper && (
-                  <NavDropdown menu={MEGA_MENUS.admin} nav={nav} />
+                  <HeaderDropdown id="admin-menu" label="Admin" items={MEGA_MENUS.admin.items} />
                 )}
-
-                {/* Mega-dropdown: Skaitmenizavimas */}
-                <NavDropdown menu={skaitmenizavimasMenu} nav={nav} />
-
-                {/* Mega-dropdown: Išrašymas */}
-                <NavDropdown menu={MEGA_MENUS.israsymas} nav={nav} />
 
                 {/* Обычные пункты */}
                 {plainDesktopItems.map((item, index) => (
-                  <Button
-                    key={index}
-                    onClick={item.onClick}
-                    sx={{
-                      mx: 2,
-                      color: "black",
-                      fontWeight: 700,
-                      fontFamily: "Arial",
-                      background: "none",
-                      textTransform: "none",
-                      fontSize: 16,
-                      "&:hover": { background: "#F5F5F5" },
-                    }}
-                  >
+                  <Button key={index} disableRipple onClick={item.onClick} sx={headerButtonSx}>
                     {item.text}
                   </Button>
                 ))}
@@ -646,7 +333,7 @@ const Header = () => {
           {/* ── Правая часть (desktop) ───────────────────────── */}
           <Box
             sx={{
-              display: { xs: "none", [navFrom]: "flex" },
+              display: { xs: "none", md: "flex" },
               alignItems: "center",
               justifyContent: "flex-end",
               flex: "1 1 0",
@@ -694,9 +381,11 @@ const Header = () => {
                 startIcon={<LoginIcon />}
                 onClick={() => nav("/prisijungti")}
                 sx={{
-                  fontFamily: "Arial",
+                  fontFamily: "Inter, Arial, sans-serif",
+                  fontSize: 15,
+                  letterSpacing: "normal",
                   textTransform: "none",
-                  fontWeight: 700,
+                  fontWeight: 600,
                 }}
               >
                 Prisijungti
@@ -707,7 +396,7 @@ const Header = () => {
           {/* ── Бургер (mobile) ──────────────────────────────── */}
           <Box
             sx={{
-              display: { xs: "flex", [navFrom]: "none" },
+              display: { xs: "flex", md: "none" },
               alignItems: "center",
               ml: 1,
             }}
@@ -715,6 +404,7 @@ const Header = () => {
             <IconButton
               color="inherit"
               edge="end"
+              aria-label="Atidaryti meniu"
               onClick={() => setIsDrawerOpen(true)}
             >
               <MenuIcon />
@@ -732,53 +422,34 @@ const Header = () => {
         transformOrigin={{ horizontal: "right", vertical: "top" }}
         anchorOrigin={{ horizontal: "right", vertical: "bottom" }}
         disableScrollLock
+        MenuListProps={{ sx: { p: 1 } }}
+        PaperProps={{
+          elevation: 0,
+          sx: {
+            mt: 1,
+            minWidth: 250,
+            borderRadius: 4,
+            boxShadow: "0 20px 50px rgba(30, 30, 34, 0.18), 0 0 0 1px rgba(30, 30, 34, 0.06)",
+          },
+        }}
       >
-        <MenuItem
-          onClick={() => {
-            handleClose();
-            nav("/nustatymai");
-          }}
-        >
-          Nustatymai
-        </MenuItem>
-        <MenuItem
-          onClick={() => {
-            handleClose();
-            nav("/veiklos-zurnalas");
-          }}
-        >
-          Ind. veiklos žurnalas
-        </MenuItem>
-        <MenuItem
-          onClick={() => {
-            handleClose();
-            nav("/oss-zurnalas");
-          }}
-        >
-          OSS žurnalas
-        </MenuItem>
-        <MenuItem
-          onClick={() => {
-            handleClose();
-            nav("/svs-deklaravimas");
-          }}
-        >
-          SVS žurnalas
-        </MenuItem>
-        <Divider />
-        <MenuItem
-          onClick={() => {
-            handleClose();
-            nav("/mokejimu-istorija");
-          }}
-        >
-          Mokėjimų istorija
-        </MenuItem>
-        <Divider />
-        <MenuItem onClick={handleLogout}>
-          <ListItemIcon>
-            <LogoutIcon fontSize="small" />
-          </ListItemIcon>
+        {ACCOUNT_ITEMS.flatMap(({ text, path, icon: Icon, divider }) => [
+          divider && <Divider key={`${path}-divider`} sx={{ mx: 1.75 }} />,
+          <MenuItem
+            key={path}
+            onClick={() => {
+              handleClose();
+              nav(path);
+            }}
+            sx={accountItemSx}
+          >
+            <Icon aria-hidden="true" />
+            {text}
+          </MenuItem>,
+        ])}
+        <Divider sx={{ mx: 1.75 }} />
+        <MenuItem onClick={handleLogout} sx={accountItemSx}>
+          <LogoutIcon aria-hidden="true" />
           Atsijungti
         </MenuItem>
       </Menu>
@@ -788,59 +459,23 @@ const Header = () => {
         anchor="right"
         open={isDrawerOpen}
         onClose={() => setIsDrawerOpen(false)}
+        PaperProps={{ sx: isAuthenticated ? {} : { width: "100%", maxWidth: { sm: 440 } } }}
       >
-        <Box sx={{ width: 290, fontFamily: "Arial" }}>
+        {!isAuthenticated ? (
+          <GuestMobileMenu
+            logoSrc={logoSrc}
+            logoAlt={logoAlt}
+            onClose={() => setIsDrawerOpen(false)}
+            onStartTrial={handleStartTrial}
+          />
+        ) : (
+        <Box sx={{ width: 250, fontFamily: "Arial" }}>
           <Box sx={{ display: "flex", justifyContent: "flex-end", p: 1 }}>
             <IconButton onClick={() => setIsDrawerOpen(false)}>
               <CloseIcon />
             </IconButton>
           </Box>
           <List>
-            {/* ── Гость ─────────────────────────────────────── */}
-            {!isAuthenticated && (
-              <>
-                <Box sx={{ px: 2, pb: 0.5, fontSize: 14, color: "#555A5F" }}>{GUEST_FEATURES.label}</Box>
-                {GUEST_FEATURES.items.map(({ text, path, icon: Icon, color }) => (
-                  <ListItem
-                    button
-                    key={path}
-                    onClick={() => {
-                      setIsDrawerOpen(false);
-                      nav(path);
-                    }}
-                  >
-                    <ListItemIcon sx={{ minWidth: 40 }}>
-                      <Icon sx={{ color }} />
-                    </ListItemIcon>
-                    <ListItemText primary={text} />
-                  </ListItem>
-                ))}
-                <Divider sx={{ my: 1 }} />
-                <ListItem
-                  button
-                  onClick={() => {
-                    setIsDrawerOpen(false);
-                    nav("/prisijungti");
-                  }}
-                >
-                  <ListItemIcon>
-                    <LoginIcon />
-                  </ListItemIcon>
-                  <ListItemText primary="Prisijungti" />
-                </ListItem>
-                <ListItem
-                  button
-                  onClick={() => {
-                    setIsDrawerOpen(false);
-                    const src = location.pathname.includes("israsymas") ? "israsymas" : "skaitmenizavimas";
-                    nav(`/registruotis?src=${src}`);
-                  }}
-                >
-                  <ListItemText primary="Registruotis" />
-                </ListItem>
-              </>
-            )}
-
             {/* ── Авторизован ────────────────────────────────── */}
             {isAuthenticated && (
               <>
@@ -883,7 +518,7 @@ const Header = () => {
                     nav("/papildyti");
                   }}
                 >
-                  <ListItemText primary="Papildyti" />
+                  <ListItemText primary="Planai ir kreditai" />
                 </ListItem>
 
                 <Divider />
@@ -949,6 +584,7 @@ const Header = () => {
             )}
           </List>
         </Box>
+        )}
       </Drawer>
     </Box>
   );

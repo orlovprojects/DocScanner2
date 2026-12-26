@@ -2,26 +2,15 @@
 
 import { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import { Turnstile } from "@marsidev/react-turnstile";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, Link } from "react-router-dom";
 import { Helmet } from "react-helmet";
 import {
-  Box,
-  Typography,
-  TextField,
-  Button,
-  Link,
-  Container,
-  Alert,
-  CircularProgress,
-  Stepper,
-  Step,
-  StepLabel,
-} from "@mui/material";
-import CheckCircleIcon from "@mui/icons-material/CheckCircle";
-import CancelIcon from "@mui/icons-material/Cancel";
-import EmailIcon from "@mui/icons-material/Email";
-import LockResetIcon from "@mui/icons-material/LockReset";
-import VpnKeyIcon from "@mui/icons-material/VpnKey";
+  AuthPage,
+  AuthAlert,
+  AuthField,
+  AuthButton,
+  PasswordRules,
+} from "../page_elements/AuthForm";
 
 import {
   requestPasswordReset,
@@ -56,51 +45,9 @@ function validatePassword(password) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// Password Requirements Component
-// ═══════════════════════════════════════════════════════════════════════════════
-const PasswordRequirements = ({ value }) => {
-  const okLen = value.length >= 8;
-  const okLower = hasLower.test(value);
-  const okUpper = hasUpper.test(value);
-  const okDigit = hasDigit.test(value);
-  const okNoSpaces = !hasSpace.test(value) && value !== "";
-
-  const Row = ({ ok, text }) => (
-    <Box
-      component="li"
-      sx={{
-        display: "flex",
-        alignItems: "center",
-        mb: 0.25,
-        color: ok ? "success.main" : "error.main",
-      }}
-    >
-      {ok ? (
-        <CheckCircleIcon fontSize="small" />
-      ) : (
-        <CancelIcon fontSize="small" />
-      )}
-      <Typography variant="caption" sx={{ ml: 0.5 }}>
-        {text}
-      </Typography>
-    </Box>
-  );
-
-  return (
-    <Box component="ul" sx={{ pl: 2, m: 0.5 }}>
-      <Row ok={okLen} text="Minimum 8 simboliai" />
-      <Row ok={okLower} text="Bent viena mažoji raidė" />
-      <Row ok={okUpper} text="Bent viena didžioji raidė" />
-      <Row ok={okDigit} text="Bent vienas skaičius" />
-      <Row ok={okNoSpaces} text="Be tarpų" />
-    </Box>
-  );
-};
-
-// ═══════════════════════════════════════════════════════════════════════════════
 // Steps
 // ═══════════════════════════════════════════════════════════════════════════════
-const steps = ["El. paštas", "Kodas", "Naujas slaptažodis"];
+const steps = ["Pamiršote slaptažodį?", "Įveskite kodą", "Naujas slaptažodis"];
 
 export default function PasswordReset() {
   const nav = useNavigate();
@@ -256,7 +203,7 @@ export default function PasswordReset() {
       }
 
       if (errData?.expired) {
-        setError(errData?.error || "Kodo galiojimo laikas baigėsi. Užklaukite naują kodą.");
+        setError(errData?.error || "Kodo galiojimo laikas baigėsi. Užklauskite naują kodą.");
         setActiveStep(0);
         setCooldownSeconds(0);
         return;
@@ -364,7 +311,7 @@ export default function PasswordReset() {
   // Render
   // ═══════════════════════════════════════════════════════════════════════════════
   return (
-    <Container maxWidth={false} disableGutters>
+    <AuthPage title={steps[activeStep]}>
       <Helmet>
         <title>Priminti slaptažodį – DokSkenas</title>
         <meta
@@ -373,321 +320,140 @@ export default function PasswordReset() {
         />
       </Helmet>
 
-      <Box
-        sx={{
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          justifyContent: "flex-start",
-          minHeight: "100vh",
-          bgcolor: "#f5f5f5",
-          padding: { xs: 2, sm: 3, md: 4 },
-          pt: { xs: 4, sm: 6 },
-        }}
-      >
-        {/* Header */}
-        <Box sx={{ textAlign: "center", mb: 3 }}>
-          <LockResetIcon sx={{ fontSize: 48, color: "primary.main", mb: 1 }} />
-          <Typography
-            variant="h4"
-            sx={{ fontFamily: "Arial", fontWeight: "bold" }}
-          >
-            Slaptažodžio atkūrimas
-          </Typography>
-        </Box>
+      <div className="auth-steps">
+        {steps.map((label, i) => (
+          <span key={label} className={i <= activeStep ? "is-done" : undefined} />
+        ))}
+        <p>{activeStep + 1} žingsnis iš {steps.length}</p>
+      </div>
 
-        {/* Stepper */}
-        <Stepper
-          activeStep={activeStep}
-          alternativeLabel
-          sx={{ width: { xs: "100%", sm: "500px" }, mb: 3 }}
-        >
-          {steps.map((label) => (
-            <Step key={label}>
-              <StepLabel>{label}</StepLabel>
-            </Step>
-          ))}
-        </Stepper>
+      {error && <AuthAlert>{error}</AuthAlert>}
+      {success && <AuthAlert type="success">{success}</AuthAlert>}
 
-        {/* Main Card */}
-        <Box
-          sx={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 2,
-            width: { xs: "90%", sm: "420px" },
-            bgcolor: "white",
-            padding: 3,
-            borderRadius: 2,
-            boxShadow: 3,
-          }}
-        >
-          {/* Alerts */}
-          {error && (
-            <Alert severity="error" onClose={() => setError("")}>
-              {error}
-            </Alert>
-          )}
-          {success && (
-            <Alert severity="success" onClose={() => setSuccess("")}>
-              {success}
-            </Alert>
-          )}
+      {/* STEP 0: Email Input */}
+      {activeStep === 0 && (
+        <form noValidate onSubmit={handleRequestCode}>
+          <p className="auth-text">
+            Įveskite el. paštą, kurį naudojote registruodamiesi. Išsiųsime jums patvirtinimo kodą.
+          </p>
+          <AuthField
+            label="El. paštas"
+            type="email"
+            name="email"
+            autoComplete="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            onBlur={() => setTouched((t) => ({ ...t, email: true }))}
+            error={emailError}
+          />
+          <AuthButton loading={loading}>Siųsti kodą</AuthButton>
+        </form>
+      )}
 
-          {(activeStep === 0 || (activeStep === 1 && cooldownSeconds === 0)) && (
-            <Turnstile
-              ref={turnstileRef}
-              siteKey={import.meta.env.VITE_TURNSTILE_SITE_KEY}
-              options={{ appearance: "interaction-only" }}
-              onSuccess={setCfToken}
-              onExpire={() => setCfToken("")}
-              onError={() => setCfToken("")}
+      {/* STEP 1: Code Verification */}
+      {activeStep === 1 && (
+        <>
+          <form noValidate onSubmit={handleVerifyCode}>
+            <p className="auth-text">
+              Išsiuntėme 7 skaitmenų kodą į <strong>{email}</strong>.
+            </p>
+            <AuthField
+              label="Kodas iš el. laiško"
+              className="is-code"
+              name="code"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={7}
+              value={code}
+              onChange={(e) => {
+                const val = e.target.value.replace(/\D/g, "").slice(0, 7);
+                setCode(val);
+              }}
+              onBlur={() => setTouched((t) => ({ ...t, code: true }))}
+              error={codeError}
             />
-          )}
 
-          {/* ═══════════════════════════════════════════════════════════════════ */}
-          {/* STEP 0: Email Input */}
-          {/* ═══════════════════════════════════════════════════════════════════ */}
-          {activeStep === 0 && (
-            <Box
-              component="form"
-              noValidate
-              onSubmit={handleRequestCode}
-              sx={{ display: "flex", flexDirection: "column", gap: 2 }}
-            >
-              <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-                Įveskite el. pašto adresą, kurį naudojote registruodamiesi.
-                Išsiųsime jums patvirtinimo kodą.
-              </Typography>
+            {/* Remaining attempts warning */}
+            {attemptsRemaining < 3 && (
+              <AuthAlert type="warning">Liko bandymų: <strong>{attemptsRemaining}</strong></AuthAlert>
+            )}
 
-              <TextField
-                label="El. paštas"
-                type="email"
-                variant="outlined"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                onBlur={() => setTouched((t) => ({ ...t, email: true }))}
-                error={!!emailError}
-                helperText={emailError || " "}
-                fullWidth
-                InputProps={{
-                  startAdornment: (
-                    <EmailIcon sx={{ mr: 1, color: "action.active" }} />
-                  ),
-                }}
-              />
+            <AuthButton loading={loading}>Patvirtinti kodą</AuthButton>
+          </form>
 
-              <Button
-                type="submit"
-                variant="contained"
-                disabled={loading}
-                fullWidth
-                sx={{
-                  height: 50,
-                  bgcolor: loading ? "grey.500" : "black",
-                  "&:hover": { bgcolor: "#f5be0d", color: "black" },
-                }}
-              >
-                {loading ? (
-                  <CircularProgress size={24} color="inherit" />
-                ) : (
-                  "Siųsti kodą"
-                )}
-              </Button>
-            </Box>
-          )}
+          {/* Resend code link */}
+          <p className="auth-text is-center">
+            {cooldownSeconds > 0 ? (
+              <>Naują kodą galėsite gauti po <strong>{formatCooldown(cooldownSeconds)}</strong></>
+            ) : (
+              <button type="button" className="auth-link" onClick={handleResendCode} disabled={loading}>
+                Siųsti naują kodą
+              </button>
+            )}
+          </p>
 
-          {/* ═══════════════════════════════════════════════════════════════════ */}
-          {/* STEP 1: Code Verification */}
-          {/* ═══════════════════════════════════════════════════════════════════ */}
-          {activeStep === 1 && (
-            <Box
-              component="form"
-              noValidate
-              onSubmit={handleVerifyCode}
-              sx={{ display: "flex", flexDirection: "column", gap: 2 }}
-            >
-              <Typography variant="body2" color="text.secondary">
-                Išsiuntėme 7 skaitmenų kodą į <strong>{email}</strong>.
-                Patikrinkite savo el. paštą ir įveskite kodą žemiau.
-              </Typography>
-
-              <TextField
-                label="7 skaitmenų kodas"
-                variant="outlined"
-                value={code}
-                onChange={(e) => {
-                  const val = e.target.value.replace(/\D/g, "").slice(0, 7);
-                  setCode(val);
-                }}
-                onBlur={() => setTouched((t) => ({ ...t, code: true }))}
-                error={!!codeError}
-                helperText={codeError || " "}
-                fullWidth
-                inputProps={{
-                  maxLength: 7,
-                  style: {
-                    textAlign: "center",
-                    fontSize: "1.5rem",
-                    letterSpacing: "0.3em",
-                    fontWeight: "bold",
-                  },
-                }}
-                InputProps={{
-                  startAdornment: (
-                    <VpnKeyIcon sx={{ mr: 1, color: "action.active" }} />
-                  ),
-                }}
-              />
-
-              {/* Remaining attempts warning */}
-              {attemptsRemaining < 3 && (
-                <Alert severity="warning" sx={{ py: 0.5 }}>
-                  Liko bandymų: <strong>{attemptsRemaining}</strong>
-                </Alert>
-              )}
-
-              <Button
-                type="submit"
-                variant="contained"
-                disabled={loading}
-                fullWidth
-                sx={{
-                  height: 50,
-                  bgcolor: loading ? "grey.500" : "black",
-                  "&:hover": { bgcolor: "#f5be0d", color: "black" },
-                }}
-              >
-                {loading ? (
-                  <CircularProgress size={24} color="inherit" />
-                ) : (
-                  "Patvirtinti kodą"
-                )}
-              </Button>
-
-              {/* Resend code link */}
-              <Box sx={{ textAlign: "center", mt: 1 }}>
-                {cooldownSeconds > 0 ? (
-                  <Typography variant="body2" color="text.secondary">
-                    Naujas kodas galimas po:{" "}
-                    <strong>{formatCooldown(cooldownSeconds)}</strong>
-                  </Typography>
-                ) : (
-                  <Link
-                    component="button"
-                    type="button"
-                    onClick={handleResendCode}
-                    disabled={loading}
-                    sx={{
-                      textDecoration: "none",
-                      "&:hover": { textDecoration: "underline" },
-                    }}
-                  >
-                    Siųsti naują kodą
-                  </Link>
-                )}
-              </Box>
-
-              {/* Back button */}
-              <Button
-                variant="text"
-                onClick={() => {
-                  setActiveStep(0);
-                  setCode("");
-                  setError("");
-                  setSuccess("");
-                }}
-                sx={{ mt: 1 }}
-              >
-                ← Grįžti atgal
-              </Button>
-            </Box>
-          )}
-
-          {/* ═══════════════════════════════════════════════════════════════════ */}
-          {/* STEP 2: New Password */}
-          {/* ═══════════════════════════════════════════════════════════════════ */}
-          {activeStep === 2 && (
-            <Box
-              component="form"
-              noValidate
-              onSubmit={handleSetPassword}
-              sx={{ display: "flex", flexDirection: "column", gap: 2 }}
-            >
-              <Typography variant="body2" color="text.secondary">
-                Kodas patvirtintas! Dabar sukurkite naują slaptažodį.
-              </Typography>
-
-              <Box>
-                <TextField
-                  label="Naujas slaptažodis"
-                  type="password"
-                  variant="outlined"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  onBlur={() => setTouched((t) => ({ ...t, password: true }))}
-                  error={touched.password && passwordErrors.length > 0}
-                  helperText=" "
-                  fullWidth
-                />
-                {touched.password && <PasswordRequirements value={password} />}
-              </Box>
-
-              <TextField
-                label="Pakartok slaptažodį"
-                type="password"
-                variant="outlined"
-                value={passwordConfirm}
-                onChange={(e) => setPasswordConfirm(e.target.value)}
-                onBlur={() =>
-                  setTouched((t) => ({ ...t, passwordConfirm: true }))
-                }
-                error={!!passwordConfirmError}
-                helperText={passwordConfirmError || " "}
-                fullWidth
-              />
-
-              <Button
-                type="submit"
-                variant="contained"
-                disabled={loading}
-                fullWidth
-                sx={{
-                  height: 50,
-                  bgcolor: loading ? "grey.500" : "black",
-                  "&:hover": { bgcolor: "#f5be0d", color: "black" },
-                }}
-              >
-                {loading ? (
-                  <CircularProgress size={24} color="inherit" />
-                ) : (
-                  "Išsaugoti slaptažodį"
-                )}
-              </Button>
-            </Box>
-          )}
-
-          {/* Back to login */}
-          <Box sx={{ textAlign: "center", mt: 2 }}>
-            <Link
-              href="#"
-              onClick={(e) => {
-                e.preventDefault();
-                nav("/prisijungti");
-              }}
-              sx={{
-                textDecoration: "none",
-                color: "text.primary",
-                "&:hover": { textDecoration: "underline" },
-                fontFamily: "Arial",
-                fontSize: "14px",
+          {/* Back button */}
+          <p className="auth-text is-center">
+            <button
+              type="button"
+              className="auth-link"
+              onClick={() => {
+                setActiveStep(0);
+                setCode("");
+                setError("");
+                setSuccess("");
               }}
             >
-              ← Grįžti į prisijungimą
-            </Link>
-          </Box>
-        </Box>
-      </Box>
-    </Container>
+              Pakeisti el. paštą
+            </button>
+          </p>
+        </>
+      )}
+
+      {/* STEP 2: New Password */}
+      {activeStep === 2 && (
+        <form noValidate onSubmit={handleSetPassword}>
+          <AuthField
+            label="Naujas slaptažodis"
+            type="password"
+            name="new-password"
+            autoComplete="new-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            onBlur={() => setTouched((t) => ({ ...t, password: true }))}
+            error={passwordErrors.length > 0}
+          >
+            <PasswordRules value={password} touched={touched.password} />
+          </AuthField>
+          <AuthField
+            label="Pakartokite slaptažodį"
+            type="password"
+            name="new-password-confirm"
+            autoComplete="new-password"
+            value={passwordConfirm}
+            onChange={(e) => setPasswordConfirm(e.target.value)}
+            onBlur={() => setTouched((t) => ({ ...t, passwordConfirm: true }))}
+            error={passwordConfirmError}
+          />
+          <AuthButton loading={loading}>Išsaugoti slaptažodį</AuthButton>
+        </form>
+      )}
+
+      <div>
+        {(activeStep === 0 || (activeStep === 1 && cooldownSeconds === 0)) && (
+          <Turnstile
+            ref={turnstileRef}
+            siteKey={import.meta.env.VITE_TURNSTILE_SITE_KEY}
+            options={{ appearance: "interaction-only" }}
+            onSuccess={setCfToken}
+            onExpire={() => setCfToken("")}
+            onError={() => setCfToken("")}
+          />
+        )}
+        <p className="auth-text is-center">
+          <Link to="/prisijungti">Grįžti į prisijungimą</Link>
+        </p>
+      </div>
+    </AuthPage>
   );
 }

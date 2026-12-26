@@ -1,18 +1,14 @@
 import { useState, useMemo, useRef, useEffect } from "react";
 import { useAuth } from "../contexts/useAuth";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, Link } from "react-router-dom";
 import { Helmet } from "react-helmet";
 import {
-  Box,
-  Typography,
-  TextField,
-  Button,
-  Link,
-  Container,
-  Alert,
-} from "@mui/material";
-import CheckCircleIcon from "@mui/icons-material/CheckCircle";
-import CancelIcon from "@mui/icons-material/Cancel";
+  AuthPage,
+  AuthAlert,
+  AuthField,
+  AuthButton,
+  PasswordRules,
+} from "../page_elements/AuthForm";
 import { gtmPush } from "../gtm";
 import { Turnstile } from "@marsidev/react-turnstile";
 
@@ -176,45 +172,8 @@ export default function Register() {
     }
   };
 
-  const handleNav = () => nav("/prisijungti");
-
-  const PasswordRequirements = ({ value }) => {
-    const okLen = value.length >= 8;
-    const okLower = hasLower.test(value);
-    const okUpper = hasUpper.test(value);
-    const okDigit = hasDigit.test(value);
-    const okNoSpaces = !hasSpace.test(value) && value !== "";
-
-    const Row = ({ ok, text }) => (
-      <Box
-        component="li"
-        sx={{
-          display: "flex",
-          alignItems: "center",
-          mb: 0.25,
-          color: ok ? "success.main" : "error.main",
-        }}
-      >
-        {ok ? <CheckCircleIcon fontSize="small" /> : <CancelIcon fontSize="small" />}
-        <Typography variant="caption" sx={{ ml: 0.5 }}>
-          {text}
-        </Typography>
-      </Box>
-    );
-
-    return (
-      <Box component="ul" sx={{ pl: 2, m: 0.5 }}>
-        <Row ok={okLen} text="Minimum 8 simboliai" />
-        <Row ok={okLower} text="Bent viena mažoji raidė" />
-        <Row ok={okUpper} text="Bent viena didžioji raidė" />
-        <Row ok={okDigit} text="Bent vienas skaičius" />
-        <Row ok={okNoSpaces} text="Be tarpų" />
-      </Box>
-    );
-  };
-
   return (
-    <Container maxWidth={false} disableGutters justifyContent="center">
+    <AuthPage title="Registruotis">
       <Helmet>
         <title>Registruotis – DokSkenas</title>
         <meta
@@ -222,80 +181,46 @@ export default function Register() {
           content="Registruokitės ir išbandykite DokSkeną."
         />
       </Helmet>
-      <Box
-        sx={{
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          justifyContent: "top",
-          minHeight: "100vh",
-          bgcolor: "#f5f5f5",
-          padding: { xs: 1, sm: 2, md: 3 },
-        }}
-      >
-        <Typography
-          variant="h4"
-          sx={{ marginBottom: 2, fontFamily: "Arial", fontWeight: "Bold" }}
+
+      {backendError && <AuthAlert>{backendError}</AuthAlert>}
+
+      <form noValidate onSubmit={handleRegister}>
+        <AuthField
+          label="El. paštas"
+          type="email"
+          name="email"
+          autoComplete="email"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          onBlur={() => setTouched((t) => ({ ...t, email: true }))}
+          error={emailError}
+        />
+
+        <AuthField
+          label="Slaptažodis"
+          type="password"
+          name="password"
+          autoComplete="new-password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          onBlur={() => setTouched((t) => ({ ...t, password: true }))}
+          error={passwordErrors.length > 0}
         >
-          Užsiregistruoti
-        </Typography>
+          <PasswordRules value={password} touched={touched.password} />
+        </AuthField>
 
-        <Box
-          component="form"
-          noValidate
-          onSubmit={handleRegister}
-          sx={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 2,
-            width: { xs: "80%", sm: "400px" },
-            bgcolor: "white",
-            padding: 3,
-            borderRadius: 1,
-            boxShadow: 2,
-          }}
-        >
-          {backendError && <Alert severity="error">{backendError}</Alert>}
+        <AuthField
+          label="Pakartokite slaptažodį"
+          type="password"
+          name="password-confirm"
+          autoComplete="new-password"
+          value={Cpassword}
+          onChange={(e) => setCPassword(e.target.value)}
+          onBlur={() => setTouched((t) => ({ ...t, Cpassword: true }))}
+          error={cpassError}
+        />
 
-          <TextField
-            label="El. paštas"
-            type="email"
-            variant="outlined"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            onBlur={() => setTouched((t) => ({ ...t, email: true }))}
-            error={!!emailError}
-            helperText={emailError || " "}
-            fullWidth
-          />
-
-          <Box>
-            <TextField
-              label="Slaptažodis"
-              type="password"
-              variant="outlined"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              onBlur={() => setTouched((t) => ({ ...t, password: true }))}
-              error={touched.password && validatePassword(password).length > 0}
-              helperText={" "}
-              fullWidth
-            />
-            {touched.password && <PasswordRequirements value={password} />}
-          </Box>
-
-          <TextField
-            label="Pakartok slaptažodį"
-            type="password"
-            variant="outlined"
-            value={Cpassword}
-            onChange={(e) => setCPassword(e.target.value)}
-            onBlur={() => setTouched((t) => ({ ...t, Cpassword: true }))}
-            error={!!cpassError}
-            helperText={cpassError || " "}
-            fullWidth
-          />
-
+        <div>
           <Turnstile
             ref={turnstileRef}
             siteKey={import.meta.env.VITE_TURNSTILE_SITE_KEY}
@@ -304,61 +229,21 @@ export default function Register() {
             onExpire={() => setCfToken("")}
             onError={() => setCfToken("")}
           />
+          <AuthButton loading={loading} loadingText="Vykdoma...">Registruotis</AuthButton>
+        </div>
+      </form>
 
-          <Button
-            type="submit"
-            variant="contained"
-            color="primary"
-            disabled={loading}
-            fullWidth
-            sx={{
-              height: "50px",
-              bgcolor: loading ? "grey.500" : "black",
-              "&:hover": {
-                bgcolor: loading ? "grey.600" : "#f5be0d",
-                color: "black",
-              },
-            }}
-          >
-            {loading ? "Vykdoma..." : "Registruotis"}
-          </Button>
-
-          <Box sx={{ textAlign: "center" }}>
-            <Link
-              href="#"
-              onClick={handleNav}
-              sx={{
-                textDecoration: "none",
-                color: "text.primary",
-                "&:hover": { textDecoration: "underline" },
-                fontFamily: "Arial",
-                fontSize: "14px",
-              }}
-            >
-              Jei jau turi paskyrą, <b>prisijunk</b>!
-            </Link>
-          </Box>
-
-          <Typography
-            variant="caption"
-            sx={{ display: "block", color: "#555", mt: 0.5, fontFamily: "Helvetica" }}
-          >
-            Paspausdami Registruotis, jūs sutinkate su{" "}
-            <Link href="/privatumo-politika" underline="hover">
-              Privatumo politika
-            </Link>{" "}
-            ir{" "}
-            <Link href="/naudojimo-taisykles" underline="hover">
-              Naudojimo taisyklėmis
-            </Link>
-            .
-          </Typography>
-        </Box>
-      </Box>
-    </Container>
+      <p className="auth-text is-center">
+        Jau turite paskyrą? <Link to="/prisijungti">Prisijunkite</Link>
+      </p>
+      <p className="auth-small">
+        Paspausdami „Registruotis“, sutinkate su{" "}
+        <a href="/privatumo-politika" target="_blank" rel="noopener">Privatumo politika</a> ir{" "}
+        <a href="/naudojimo-taisykles" target="_blank" rel="noopener">Naudojimo taisyklėmis</a>.
+      </p>
+    </AuthPage>
   );
 }
-
 
 
 

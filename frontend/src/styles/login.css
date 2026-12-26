@@ -1,31 +1,105 @@
-.login-container {
-    max-width: 300px;
-    margin: 50px auto;
-    text-align: center;
+@font-face {
+  font-family: Inter;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/fonts/inter-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-024F;
+}
+@font-face {
+  font-family: Inter;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/fonts/inter-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+2000-206F, U+20AC, U+2212;
+}
+@font-face {
+  font-family: "Schibsted Grotesk";
+  font-weight: 400 900;
+  font-display: swap;
+  src: url("/fonts/schibsted-grotesk-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-024F;
+}
+@font-face {
+  font-family: "Schibsted Grotesk";
+  font-weight: 400 900;
+  font-display: swap;
+  src: url("/fonts/schibsted-grotesk-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+2000-206F, U+20AC, U+2212;
+}
+
+/* fonas ir kortelė - kaip atlyginimo skaičiuoklėje */
+.lgn {
+  display: grid;
+  min-height: calc(100vh - 72px);
+  place-items: center;
+  padding: 48px 20px;
+  background: #f8f8f7;
+  color: #1b1c1e;
+  font: 400 16px/1.5 Inter, system-ui, sans-serif;
+}
+.lgn,
+.lgn * {
+  box-sizing: border-box;
+}
+.lgn :where(p, a) {
+  font-family: inherit;
+}
+.lgn-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 100%;
+  max-width: 440px;
+  padding: 36px;
+  border: 1px solid #dedfdf;
+  border-radius: 20px;
+  background: #fff;
+  text-align: left;
+}
+.lgn h1 {
+  margin: 0 0 8px;
+  color: inherit;
+  font: 600 36px/1.1 "Schibsted Grotesk", Inter, system-ui, sans-serif;
+  letter-spacing: -0.032em;
+}
+.lgn a {
+  color: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-color: #b9bbbe;
+  text-underline-offset: 4px;
+}
+.lgn a:hover {
+  text-decoration-color: currentColor;
+}
+.lgn a:focus-visible,
+.lgn button:focus-visible {
+  outline: 3px solid #e3222a;
+  outline-offset: 3px;
+}
+.lgn .lgn-forgot {
+  align-self: flex-end;
+  padding: 4px 0;
+  font-size: 15px;
+  font-weight: 500;
+}
+.lgn .lgn-register {
+  margin: 4px 0 0;
+  text-align: center;
+}
+.lgn-register span {
+  color: #4d5156;
+}
+
+@media (max-width: 600px) {
+  .lgn {
+    min-height: 0;
+    padding: 24px 16px 40px;
   }
-  
-  .input-container {
-    margin-bottom: 15px;
+  .lgn-form {
+    padding: 26px 20px;
   }
-  
-  input {
-    width: 100%;
-    padding: 8px;
-    font-size: 16px;
-    box-sizing: border-box;
+  .lgn h1 {
+    font-size: 32px;
   }
-  
-  .login-button {
-    padding: 10px 20px;
-    font-size: 16px;
-    background-color: #007bff;
-    color: #fff;
-    border: none;
-    border-radius: 5px;
-    cursor: pointer;
-    transition: background-color 0.3s ease;
-  }
-  
-  .login-button:hover {
-    background-color: #0056b3;
-  }
+}
