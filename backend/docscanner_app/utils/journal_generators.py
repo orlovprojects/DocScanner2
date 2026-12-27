@@ -169,6 +169,16 @@ def recalculate_invoice_totals(invoice):
     3. Nuolaida proporcingai paskirstoma pagal PVM tarifus.
     4. Išsaugomos galutinės Invoice sumos.
     """
+    from .invoice_math import compute_invoice_totals, is_legacy_invoice
+
+    # Tos pačios taisyklės kaip redaktoriuje, PDF ir eksporte
+    if not is_legacy_invoice(invoice) and invoice.line_items.exists():
+        _per_line, header = compute_invoice_totals(invoice)
+        for field, value in header.items():
+            setattr(invoice, field, value)
+        Invoice.objects.filter(pk=invoice.pk).update(**header)
+        return invoice
+
     MONEY = Decimal("0.01")
     ZERO = Decimal("0")
 

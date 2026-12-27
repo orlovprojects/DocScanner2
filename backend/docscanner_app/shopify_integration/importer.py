@@ -316,9 +316,56 @@ def _allocate_number(store, invoice_type, prefix):
             return used_prefix, number
 
 
+def document_discount(lines, percent=None):
+    """
+    Viso užsakymo nuolaida kaip „Nuolaida visai sąskaitai“.
+
+    DokSkene ji skaičiuojama nuo sumos be PVM, o Shopify - nuo sumos su PVM. Jei dėl apvalinimo
+    PVM ar galutinė suma nesutaptų iki cento, nuolaida paliekama eilutėse (order_discount = 0).
+    """
+    from ..utils.invoice_math import distribute_document_discount
+
+    if any(l["order_discount"] for l in lines):
+        rows = []
+        for l in lines:
+            net, vat = mapper.split_vat(l["gross"] + l["order_discount"], l["rate"])
+            rows.append({
+                "net": int(net * 100), "vat": int(vat * 100), "gross": int((net + vat) * 100), "rate": l["rate"],
+            })
+        before = sum((Decimal(r["net"]) for r in rows), Decimal("0")) / 100
+        discount = before - sum(l["net"] for l in lines)
+        _after, header = distribute_document_discount("kaina_be_pvm", rows, int(discount * 100))
+        net, vat = sum(l["net"] for l in lines), sum(l["vat"] for l in lines)
+        rates = {l["rate"] for l in lines}
+        if (
+            len(rates) == 1
+            and header["vat"] == int(vat * 100)
+            # DK generatorius PVM skaičiuoja nuo bendros sumos
+            and mapper.cents(net * max(rates) / 100) == vat
+        ):
+            if percent is not None and mapper.cents(before * percent / 100) != discount:
+                percent = None
+            return {
+                "invoice_discount_wo_vat": discount,
+                "invoice_discount_with_vat": sum(l["order_discount"] for l in lines),
+                "invoice_discount_percent": percent,
+            }
+
+    for l in lines:
+        l["order_discount"] = Decimal("0")
+    return {
+        "invoice_discount_wo_vat": None, "invoice_discount_with_vat": None, "invoice_discount_percent": None,
+    }
+
+
 def _create_lines(invoice, lines, sign):
     for i, l in enumerate(lines):
         qty = Decimal(l["qty"])
+        if l["order_discount"]:
+            # Eilutė rodoma prieš viso užsakymo nuolaidą
+            l = mapper.finish_line({
+                **l, "gross": l["gross"] + l["order_discount"], "discount": l["discount"] - l["order_discount"],
+            })
         InvoiceLineItem.objects.create(
             invoice=invoice,
             line_id=f"shopify-shipping-{l['key']}" if l["shipping"] else f"shopify-{l['key']}",
@@ -366,6 +413,11 @@ def _finish(store, invoice, expected, strict=False):
         if strict:
             raise
         logger.warning("[Shopify] JE failed for invoice %s: %s", invoice.id, e)
+
+    # DK kūrimas perskaičiuoja antraštę
+    invoice.refresh_from_db()
+    if invoice.amount_with_vat != expected:
+        raise Review(f"Sąskaitos suma {invoice.amount_with_vat:.2f} nesutampa su Shopify suma {expected:.2f}")
 
 
 def _header(store, invoice_type, date, lines, sign):
@@ -415,16 +467,16 @@ def compute_sale(store, order, date):
     if vat_status in ("invalid", "invalid_format"):
         warnings.append(f"Pirkėjo PVM kodas {vat_code} negalioja, pritaikytas įprastas tarifas")
 
-    note = [f"Shopify užsakymas {order['name']}", _vat_note(lines, ctx)]
     return {
         "lines": lines,
+        "discount": document_discount(lines, mapper.order_discount_percent(order)),
         "warnings": warnings,
         "invoice_type": "pvm_saskaita" if is_payer else "saskaita",
         "pvm_tipas": "taikoma" if is_payer else "netaikoma",
         "seller_vat_code": seller_vat,
         "vat_code": vat_code,
         "vat_status": vat_status,
-        "note": "\n".join(n for n in note if n),
+        "note": _vat_note(lines, ctx),
     }
 
 
@@ -447,11 +499,12 @@ def create_invoice(store, order):
     fields = buyer_fields(order, sale["vat_code"], sale["vat_status"])
     invoice = Invoice.objects.create(
         **_header(store, sale["invoice_type"], date, lines, 1),
+        **sale["discount"],
         **seller,
         **fields,
         document_series=prefix,
         document_number=number,
-        due_date=date,
+        due_date=None,  # jau apmokėta Shopify, kitaip rytoj taptų „Vėluojanti“
         operation_date=date,
         order_number=order["name"][:100],
         currency=order["presentmentCurrencyCode"],

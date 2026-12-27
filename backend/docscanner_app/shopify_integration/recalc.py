@@ -36,7 +36,10 @@ def _is_exported(invoice):
 
 def _edited_by_hand(doc):
     """Ar eilutės tebėra tokios, kokias sukūrė sinchronizavimas."""
-    ours = sorted((str(l["key"]), l["qty"], l["gross"], l["rate"]) for l in mapper.load_lines(doc.lines))
+    lines = mapper.load_lines(doc.lines)
+    if sum(l["order_discount"] for l in lines) != abs(doc.invoice.invoice_discount_with_vat or 0):
+        return True
+    ours = sorted((str(l["key"]), l["qty"], l["gross"] + l["order_discount"], l["rate"]) for l in lines)
     theirs = sorted(
         (l.line_id.removeprefix("shopify-shipping-").removeprefix("shopify-"),
          abs(l.quantity), abs(l.total), l.vat_percent)
@@ -200,9 +203,11 @@ def _recreate(store, doc, order, refund=None):
 def _sale_values(store, doc, order, sale):
     invoice = doc.invoice
     values = {k: sale[k] for k in ("invoice_type", "pvm_tipas", "seller_vat_code")}
+    if any(sale["discount"].values()) or invoice.invoice_discount_with_vat:
+        values.update(sale["discount"])
     # Pastabą keičiame tik jei ji automatinė
-    head, *rest = (invoice.note or "").split("\n")
-    if head == f"Shopify užsakymas {order['name']}" and all(r.startswith("Taikomas 0 % PVM") for r in rest):
+    auto = ("Shopify užsakymas #", "Taikomas 0 % PVM")
+    if all(row.startswith(auto) for row in (invoice.note or "").split("\n") if row):
         values["note"] = sale["note"]
     if sale["vat_code"] and sale["vat_code"] != invoice.buyer_vat_code:
         values.update(importer.buyer_fields(order, sale["vat_code"], sale["vat_status"]))

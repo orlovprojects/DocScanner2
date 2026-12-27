@@ -37,7 +37,10 @@ _ITEMS = f"""
     nodes {{
       id name sku quantity currentQuantity requiresShipping isGiftCard taxable
       originalUnitPriceSet {_MONEY}
-      discountAllocations {{ allocatedAmountSet {_MONEY} }}
+      discountAllocations {{
+        allocatedAmountSet {_MONEY}
+        discountApplication {{ targetSelection targetType value {{ ... on PricingPercentageValue {{ percentage }} }} }}
+      }}
       taxLines {_TAX}
     }}
   }}

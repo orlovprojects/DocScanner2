@@ -84,6 +84,21 @@ def _tax(lines):
     return amount, rate.normalize()
 
 
+def _is_order_discount(allocation):
+    """Nuolaida visam užsakymui, o ne pasirinktoms prekėms."""
+    app = allocation["discountApplication"]
+    return app["targetType"] == "LINE_ITEM" and app["targetSelection"] == "ALL"
+
+
+def order_discount_percent(order):
+    """Viso užsakymo nuolaidos procentas, jei tokia nuolaida viena."""
+    values = {
+        (a["discountApplication"].get("value") or {}).get("percentage")
+        for i in _nodes(order["lineItems"]) for a in i["discountAllocations"] if _is_order_discount(a)
+    }
+    return Decimal(str(values.pop())) if len(values) == 1 and None not in values else None
+
+
 def _raw_line(item, tax_included, qty):
     """Eilutė qty vienetų: suma su PVM po visų nuolaidų."""
     ordered = item["quantity"]
@@ -91,10 +106,14 @@ def _raw_line(item, tax_included, qty):
     tax, rate = _tax(item["taxLines"])
     before = money(item["originalUnitPriceSet"]) * qty
     discount = sum((money(a["allocatedAmountSet"]) for a in item["discountAllocations"]), ZERO) * share
+    order_discount = sum(
+        (money(a["allocatedAmountSet"]) for a in item["discountAllocations"] if _is_order_discount(a)), ZERO,
+    ) * share
     gross = before - discount
     if not tax_included:
         gross += tax * share
         discount *= 1 + (rate or ZERO) / 100
+        order_discount *= 1 + (rate or ZERO) / 100
     return {
         "key": item["id"].rsplit("/", 1)[-1],
         "sku": (item.get("sku") or "").strip(),
@@ -106,6 +125,7 @@ def _raw_line(item, tax_included, qty):
         "qty": qty,
         "gross": cents(gross),
         "discount": cents(discount),
+        "order_discount": cents(order_discount),    # dalis, tenkanti viso užsakymo nuolaidai
         "order_rate": rate,
     }
 
@@ -128,6 +148,7 @@ def _shipping_line(ship, tax_included):
         "qty": 1,
         "gross": cents(gross),
         "discount": cents(discount),
+        "order_discount": ZERO,
         "order_rate": rate,
     }
 
@@ -325,16 +346,19 @@ def refund_lines(refund, sold, credited):
 
     lines = [l for l in lines if l["gross"] > 0]
     for l in lines:
-        l["discount"] = ZERO
+        l["discount"] = l["order_discount"] = ZERO
         finish_line(l)
     return lines
 
 
 def dump_lines(lines):
     """Eilutės saugojimui JSON lauke."""
-    keys = ("key", "sku", "title", "kind", "shipping", "qty", "gross", "rate")
+    keys = ("key", "sku", "title", "kind", "shipping", "qty", "gross", "rate", "order_discount")
     return [{k: str(l[k]) if isinstance(l[k], Decimal) else l[k] for k in keys} for l in lines]
 
 
 def load_lines(data):
-    return [{**l, "gross": Decimal(l["gross"]), "rate": Decimal(l["rate"])} for l in data]
+    return [{
+        **l, "gross": Decimal(l["gross"]), "rate": Decimal(l["rate"]),
+        "order_discount": Decimal(l.get("order_discount") or 0),
+    } for l in data]
