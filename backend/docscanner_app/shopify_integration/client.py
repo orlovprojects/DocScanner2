@@ -89,10 +89,15 @@ def _save_tokens(store, data):
         store.refresh_token_encrypted = encrypt_value(data["refresh_token"])
     expires_in = data.get("expires_in")
     store.token_expires_at = timezone.now() + timedelta(seconds=expires_in) if expires_in else None
+    if data.get("scope"):
+        had_all = store.can_read_all_orders
+        store.scopes = data["scope"].replace(" ", "")[:500]
+        if store.can_read_all_orders and not had_all:
+            store.scan_from = None      # atsirado senesnių užsakymų - peržiūrim viską iš naujo
     store.is_installed = True
     store.uninstalled_at = None
     store.save(update_fields=[
-        "access_token_encrypted", "refresh_token_encrypted", "token_expires_at",
+        "access_token_encrypted", "refresh_token_encrypted", "token_expires_at", "scopes", "scan_from",
         "is_installed", "uninstalled_at", "updated_at",
     ])
 
@@ -102,7 +107,8 @@ def install_store(shop, session_token):
     """Sesijos raktą iškeičia į nuolatinę prieigą. Kviečiama atidarius programėlę Shopify."""
     ShopifyStore.objects.get_or_create(shop_domain=shop)
     store = ShopifyStore.objects.select_for_update().get(shop_domain=shop)
-    still_valid = store.token_expires_at and store.token_expires_at > timezone.now()
+    # Raktas galioja valandą. Senesnį nei 5 min. keičiame, kad atsinaujintų suteiktos teisės
+    still_valid = store.token_expires_at and store.token_expires_at > timezone.now() + timedelta(minutes=55)
     if store.is_installed and store.access_token_encrypted and still_valid:
         return store
     _save_tokens(store, _token_request(shop, {

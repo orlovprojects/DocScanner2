@@ -6951,6 +6951,7 @@ def invoice_settings(request):
 # ════════════════════════════════════════════════════════════
 
 from django.db.models import Count, Exists, OuterRef, Q
+from .shopify_integration.models import ShopifyDocument
 
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
@@ -6968,6 +6969,9 @@ def invoice_list(request):
                     invoice=OuterRef("pk"),
                     fixed_asset__isnull=False,
                 )
+            ),
+            is_shopify=Exists(
+                ShopifyDocument.objects.filter(invoice=OuterRef("pk"))
             ),
             line_items_count=Count("line_items"),
             _has_proposed=Exists(

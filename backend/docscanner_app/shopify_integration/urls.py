@@ -12,6 +12,7 @@ urlpatterns = [
     path("stores/<int:pk>/recalc-preview/", views.recalc_preview),
     path("stores/<int:pk>/sync/", views.sync_start),
     path("stores/<int:pk>/sync/<int:sync_id>/", views.sync_status),
+    path("stores/<int:pk>/syncs/", views.sync_list),
     path("stores/<int:pk>/documents/", views.document_list),
     path("stores/<int:pk>/documents/<int:doc_id>/skip/", views.document_skip),
 ]

@@ -13,6 +13,7 @@ export const shopifyApi = {
   recalcPreview: (id, params, signal) => data(api.get(`${store(id)}recalc-preview/`, { params, signal })),
   sync: (id, body) => data(api.post(`${store(id)}sync/`, body)),
   syncStatus: (id, syncId) => data(api.get(`${store(id)}sync/${syncId}/`)),
+  syncs: (id, offset) => data(api.get(`${store(id)}syncs/`, { params: { offset } })),
   documents: (id, params) => data(api.get(`${store(id)}documents/`, { params })),
   skip: (id, docId) => data(api.post(`${store(id)}documents/${docId}/skip/`)),
   series: () => data(api.get("/invoicing/series/")),

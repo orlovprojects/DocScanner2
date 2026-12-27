@@ -5,6 +5,7 @@ import {
   FormControlLabel, LinearProgress, Stack, Switch, Typography,
 } from "@mui/material";
 import LtDatePicker from "./LtDatePicker";
+import { C, darkSwitch, inputs, mainBtn, lineBtn, textBtn } from "./shopifyStyles";
 import { shopifyApi, shopifyError } from "../api/shopify";
 
 const pad = (n) => String(n).padStart(2, "0");
@@ -144,9 +145,9 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
   };
 
   return (
-    <Dialog open onClose={onClose} maxWidth="xs" fullWidth disableScrollLock>
-      <DialogTitle>{text.title}</DialogTitle>
-      <DialogContent>
+    <Dialog open onClose={onClose} maxWidth="xs" fullWidth disableScrollLock slotProps={{ paper: { sx: { borderRadius: "12px" } } }}>
+      <DialogTitle sx={{ fontWeight: 700, color: C.text }}>{text.title}</DialogTitle>
+      <DialogContent sx={inputs}>
         {!started && (
           <>
             <Stack direction="row" sx={{ flexWrap: "wrap", gap: 1, mb: 2 }}>
@@ -154,8 +155,8 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
                 <Chip
                   key={p.key}
                   label={p.label || text.all}
-                  color={period === p.key ? "primary" : "default"}
                   variant={period === p.key ? "filled" : "outlined"}
+                  sx={period === p.key ? { bgcolor: C.dark, color: "#fff", "&&:hover, &&:focus-visible": { bgcolor: "#393F44" } } : undefined}
                   onClick={() => {
                     setPeriod(p.key);
                     setRange(p.range());
@@ -170,7 +171,7 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
 
             <Box
               aria-live="polite"
-              sx={{ border: "1px solid", borderColor: "divider", borderRadius: 2, px: 2, py: 1, backgroundColor: "grey.50", minHeight: 150 }}
+              sx={{ border: "1px solid", borderColor: C.line, borderRadius: "10px", px: 2, py: 1, backgroundColor: "#F9FAFB", minHeight: 150 }}
             >
               {!preview && !error && (
                 <Box sx={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 1.5, minHeight: 132 }}>
@@ -212,7 +213,7 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
             {recalc && exported > 0 && (
               <FormControlLabel
                 sx={{ mt: 1.5 }}
-                control={<Switch checked={includeExported} onChange={(e) => setIncludeExported(e.target.checked)} />}
+                control={<Switch checked={includeExported} onChange={(e) => setIncludeExported(e.target.checked)} sx={darkSwitch} />}
                 label="Perskaičiuoti ir eksportuotas"
               />
             )}
@@ -251,7 +252,7 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
             <LinearProgress
               variant={sync.total ? "determinate" : "indeterminate"}
               value={sync.total ? (sync.processed / sync.total) * 100 : 0}
-              sx={{ height: 8, borderRadius: 4, mb: 1.5 }}
+              sx={{ height: 8, borderRadius: 4, mb: 1.5, bgcolor: C.line, "& .MuiLinearProgress-bar": { bgcolor: C.dark } }}
             />
             <Typography variant="body2" sx={{ fontWeight: 600 }}>
               {sync.total ? `${text.progress}: ${sync.processed} iš ${sync.total}` : "Ruošiamasi..."}
@@ -288,20 +289,20 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
         )}
       </DialogContent>
 
-      <DialogActions sx={{ px: 3, pb: 2, flexWrap: "wrap", rowGap: 1, "& .MuiButton-root": { px: 2, whiteSpace: "nowrap" } }}>
-        <Button onClick={onClose}>{started ? "Uždaryti" : "Atšaukti"}</Button>
+      <DialogActions sx={{ px: 3, pb: 2.5, flexWrap: "wrap", rowGap: 1 }}>
+        <Button onClick={onClose} sx={textBtn}>{started ? "Uždaryti" : "Atšaukti"}</Button>
         {!started && short && (
-          <Button component={RouterLink} to="/papildyti" variant={preview.affordable > 0 ? "outlined" : "contained"}>
+          <Button component={RouterLink} to="/papildyti" sx={preview.affordable > 0 ? lineBtn : mainBtn}>
             Papildyti
           </Button>
         )}
         {!started && !(short && preview.affordable === 0) && (
-          <Button variant="contained" onClick={start} disabled={starting || !preview || total === 0}>
+          <Button variant="contained" onClick={start} disabled={starting || !preview || total === 0} sx={mainBtn}>
             {starting ? "Pradedama..." : short ? `${text.action} ${preview.affordable}` : text.action}
           </Button>
         )}
         {started && !running && sync.created_count > 0 && (
-          <Button component={RouterLink} to="/israsymas" variant="contained">Peržiūrėti sąskaitas</Button>
+          <Button component={RouterLink} to="/israsymas" variant="contained" sx={mainBtn}>Peržiūrėti sąskaitas</Button>
         )}
       </DialogActions>
     </Dialog>

@@ -106,7 +106,7 @@ def fetch_order(store, order_id):
     gid = f"gid://shopify/Order/{order_id}"
     order = graphql(store, ORDER_FULL, {"id": gid})["order"]
     if not order:
-        raise OrderNotFound("Užsakymas Shopify nerastas arba senesnis nei 60 dienų")
+        raise OrderNotFound("Užsakymas Shopify nerastas. Jei jis senesnis nei 60 dienų, programėlei reikia teisės read_all_orders")
     _load_rest(store, ORDER_ITEMS, gid, ("order", "lineItems"), order["lineItems"])
 
     refunds = []

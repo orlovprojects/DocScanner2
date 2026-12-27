@@ -60,6 +60,7 @@ import DoNotDisturbIcon from '@mui/icons-material/DoNotDisturb';
 import { HiDocumentCheck } from 'react-icons/hi2';
 import { IoIosTimer } from 'react-icons/io';
 import { MdOutlinePaid } from 'react-icons/md';
+import { FaShopify } from 'react-icons/fa';
 import { useNavigate } from 'react-router-dom';
 import { invoicingApi } from '../api/invoicingApi';
 import { api } from '../api/endpoints';
@@ -1855,6 +1856,14 @@ const InvoiceListPage = () => {
                     <WeekendIcon sx={{ fontSize: 16, color: '#e08d21' }} />
                   </Tooltip>
                 )}
+
+                {inv.is_shopify && (
+                  <Tooltip title="Shopify" arrow>
+                    <Box component="span" sx={{ display: 'inline-flex' }}>
+                      <FaShopify size={16} color="#5e8e3e" />
+                    </Box>
+                  </Tooltip>
+                )}
               </Box>
             </Box>
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
@@ -2303,6 +2312,14 @@ const InvoiceListPage = () => {
                       {inv.has_fixed_asset && (
                         <Tooltip title="Parduotas ilgalaikis turtas" arrow>
                           <WeekendIcon sx={{ fontSize: 20, color: '#e08d21' }} />
+                        </Tooltip>
+                      )}
+
+                      {inv.is_shopify && (
+                        <Tooltip title="Shopify" arrow>
+                          <Box component="span" sx={{ display: 'inline-flex' }}>
+                            <FaShopify size={20} color="#5e8e3e" />
+                          </Box>
                         </Tooltip>
                       )}
                     </Box>

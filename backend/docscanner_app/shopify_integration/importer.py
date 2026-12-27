@@ -149,6 +149,17 @@ def discover(store, date_from=None, date_to=None):
     return events
 
 
+def existing_count(store, date_from=None, date_to=None):
+    """Kiek šio laikotarpio dokumentų jau sukurta anksčiau, todėl jie nekartojami."""
+    qs = store.documents.filter(company_profile_id=store.company_profile_id, status="created", invoice__isnull=False)
+    first_day = date_from or store.import_from
+    if first_day:
+        qs = qs.filter(invoice__invoice_date__gte=first_day)
+    if date_to:
+        qs = qs.filter(invoice__invoice_date__lte=date_to)
+    return qs.count()
+
+
 def available_credits(user):
     return (user.credits or Decimal("0")) - (user.credits_reserved or Decimal("0"))
 
@@ -180,6 +191,13 @@ def invoice_vat_code(store):
     return store.former_vat_code.strip() or (store.company_profile.vat_code or "").strip()
 
 
+def _always_payer(store):
+    """PVM mokėtojas be išregistravimo datos."""
+    if store.vat_payer_mode == "non_payer" or store.vat_payer_until:
+        return False
+    return store.vat_payer_mode == "payer" or bool((store.company_profile.vat_code or "").strip())
+
+
 def payer_status(store, on_date):
     """(ar PVM mokėtojas tą dieną, PVM kodas sąskaitai)"""
     code = invoice_vat_code(store)
@@ -188,7 +206,7 @@ def payer_status(store, on_date):
     elif store.vat_payer_until:
         payer = on_date <= store.vat_payer_until
     else:
-        payer = store.vat_payer_mode == "payer" or bool((store.company_profile.vat_code or "").strip())
+        payer = _always_payer(store)
     if payer and not code:
         raise Review("Nenurodytas įmonės PVM kodas")
     return payer, code if payer else ""
@@ -277,7 +295,7 @@ def vat_context(store, order, lines, is_payer, vat_code):
         ctx.default_rate = Decimal(inv_settings.default_vat_percent).normalize()
 
     vat_status = ""
-    if vat_code and is_payer and ctx.country in mapper.EU_COUNTRIES and ctx.country != "LT":
+    if vat_code and (is_payer or ctx.oss) and ctx.country in mapper.EU_COUNTRIES and ctx.country != "LT":
         from ..validators.vat_validator import validate_vat
 
         vat_status = validate_vat(vat_code, ctx.country)["status"]
@@ -459,6 +477,13 @@ def compute_sale(store, order, date):
     is_payer, seller_vat = payer_status(store, date)
     vat_code = buyer_vat_code(order, store.buyer_vat_attribute)
     ctx, vat_status = vat_context(store, order, lines, is_payer, vat_code)
+    if not is_payer and ctx.oss:
+        # Registruotis OSS gali ir ne PVM mokėtojas: tada PVM yra tik pardavimuose kitų ES šalių gyventojams
+        if not ctx.country:
+            raise Review("Užsakyme nėra pirkėjo šalies, todėl neaišku, ar taikyti OSS")
+        if ctx.country in mapper.EU_COUNTRIES and ctx.country != "LT" and not ctx.buyer_vat_valid:
+            is_payer = ctx.is_payer = True
+            seller_vat = invoice_vat_code(store)
     lines = mapper.price_lines(lines, ctx)
 
     warnings = []
@@ -671,6 +696,10 @@ def run_sync(sync_id):
     try:
         if store.user_id is None or store.company_profile_id is None:
             raise ShopifyError("Parduotuvė nesusieta su DokSkeno įmone")
+        sync.since = sync.date_from or store.import_from
+        sync.credit_count = 0
+        sync.existing_count = existing_count(store, sync.date_from, sync.date_to)
+        sync.save(update_fields=["since", "credit_count", "existing_count", "updated_at"])
         events = discover(store, sync.date_from, sync.date_to)
         batch = events[:sync.max_documents] if sync.max_documents else events
         sync.total = len(batch)
@@ -688,11 +717,12 @@ def run_sync(sync_id):
             sync.processed += 1
             if doc and doc.status == "created":
                 sync.created_count += 1
+                sync.credit_count += doc.kind == "refund"
                 sync.credits_used += doc.credits_used
             elif doc and doc.status == "review":
                 sync.review_count += 1
             sync.save(update_fields=[
-                "processed", "created_count", "review_count", "credits_used", "updated_at",
+                "processed", "created_count", "credit_count", "review_count", "credits_used", "updated_at",
             ])
 
         store.last_sync_at = timezone.now()

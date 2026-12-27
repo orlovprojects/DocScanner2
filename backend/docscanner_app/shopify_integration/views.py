@@ -28,6 +28,7 @@ logger = logging.getLogger("docscanner_app")
 
 LINK_SALT = "shopify-link"
 LINK_MAX_AGE = 30 * 60
+HISTORY_PAGE = 20
 
 
 class ShopifyStoreSerializer(serializers.ModelSerializer):
@@ -92,11 +93,23 @@ class ShopifyStoreSerializer(serializers.ModelSerializer):
         return super().update(instance, validated_data)
 
 
+SYNC_ALIVE = timedelta(minutes=15)
+
+
 class ShopifySyncSerializer(serializers.ModelSerializer):
+    status = serializers.SerializerMethodField()
+
+    def get_status(self, obj):
+        # Procesas nutrūko (pvz. perkrautas serveris) ir nebeatsinaujina
+        if obj.status in ("queued", "processing") and obj.updated_at < timezone.now() - SYNC_ALIVE:
+            return "failed"
+        return obj.status
+
     class Meta:
         model = ShopifySync
         fields = [
-            "id", "mode", "status", "details", "date_from", "date_to", "total", "processed", "created_count", "review_count",
+            "id", "mode", "status", "details", "date_from", "date_to", "since", "total", "processed",
+            "created_count", "credit_count", "existing_count", "review_count",
             "credits_used", "error", "created_at", "finished_at",
         ]
 
@@ -279,7 +292,7 @@ def sync_preview(request, pk):
         "enough": available >= cost,
         "affordable": min(int(available // importer.CREDIT_COST), len(events)),
         # Dalies senų užsakymų Shopify galėjo nebeparodyti
-        "history_warning": bool(since and since < limit),
+        "history_warning": bool(since and since < limit and not store.can_read_all_orders),
     })
 
 
@@ -325,7 +338,7 @@ def sync_start(request, pk):
                 {"error": "no_credits", "detail": "Nepakanka kreditų"},
                 status=status.HTTP_402_PAYMENT_REQUIRED,
             )
-        alive = timezone.now() - timedelta(minutes=15)
+        alive = timezone.now() - SYNC_ALIVE
         if store.syncs.filter(status__in=["queued", "processing"], updated_at__gte=alive).exists():
             return Response(
                 {"detail": "Sinchronizavimas jau vyksta"}, status=status.HTTP_409_CONFLICT,
@@ -344,6 +357,22 @@ def sync_start(request, pk):
 def sync_status(request, pk, sync_id):
     sync = get_object_or_404(ShopifySync, pk=sync_id, store_id=pk, user=request.user)
     return Response(ShopifySyncSerializer(sync).data)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def sync_list(request, pk):
+    """?offset= - sinchronizavimo istorija, naujausi viršuje."""
+    store = _user_store(request, pk)
+    try:
+        offset = max(int(request.query_params.get("offset") or 0), 0)
+    except ValueError:
+        offset = 0
+    rows = list(store.syncs.filter(user=request.user)[offset:offset + HISTORY_PAGE + 1])
+    return Response({
+        "results": ShopifySyncSerializer(rows[:HISTORY_PAGE], many=True).data,
+        "has_more": len(rows) > HISTORY_PAGE,
+    })
 
 
 @api_view(["GET"])

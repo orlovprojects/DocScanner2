@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
 import { Navigate, Link as RouterLink } from "react-router-dom";
 import {
-  Alert, Box, Button, Chip, CircularProgress, FormControlLabel, Grid2, MenuItem, Paper,
+  Alert, Box, Button, Chip, CircularProgress, FormControlLabel, Grid2, MenuItem,
   Stack, Switch, TextField, ToggleButton, ToggleButtonGroup, Typography,
 } from "@mui/material";
 import SyncIcon from "@mui/icons-material/Sync";
+import { FaShopify } from "react-icons/fa";
 import LtDatePicker from "../components/LtDatePicker";
 import ShopifySyncDialog from "../components/ShopifySyncDialog";
+import ShopifySyncHistory from "../components/ShopifySyncHistory";
+import {
+  C, card, dangerBtn, darkSwitch, heading, hint, inputs, lineBtn, mainBtn, segment, textBtn,
+} from "../components/shopifyStyles";
 import { getShopifyToken, setShopifyToken } from "../components/ShopifyLinkReturn";
 import { shopifyApi, shopifyError } from "../api/shopify";
 import { useAuth } from "../contexts/useAuth";
@@ -53,9 +58,9 @@ function LinkStore({ token, profiles, activeId, onLinked, onCancel }) {
   };
 
   return (
-    <Paper sx={{ p: 3, mb: 3 }}>
-      <Typography variant="h6" sx={{ fontWeight: 600 }}>Susieti parduotuvę</Typography>
-      {shop && <Typography color="text.secondary" sx={{ mb: 2.5, overflowWrap: "anywhere" }}>{shop}</Typography>}
+    <Box sx={{ ...card, ...inputs, p: { xs: 2, sm: 3 }, mb: 3 }}>
+      <Typography component="h2" sx={heading}>Susieti parduotuvę</Typography>
+      {shop && <Typography sx={{ ...hint, mb: 2.5, overflowWrap: "anywhere" }}>{shop}</Typography>}
       {!shop && !error && <Loader />}
       {shop && (
         <Grid2 container spacing={2}>
@@ -77,13 +82,13 @@ function LinkStore({ token, profiles, activeId, onLinked, onCancel }) {
       {error && <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert>}
       <Stack direction="row" spacing={1.5} sx={{ mt: 2.5 }}>
         {shop && (
-          <Button variant="contained" onClick={save} disabled={saving || !companyId}>
+          <Button variant="contained" onClick={save} disabled={saving || !companyId} sx={mainBtn}>
             {saving ? "Susiejama..." : "Susieti"}
           </Button>
         )}
-        <Button onClick={onCancel} disabled={saving}>{shop ? "Atšaukti" : "Uždaryti"}</Button>
+        <Button onClick={onCancel} disabled={saving} sx={textBtn}>{shop ? "Atšaukti" : "Uždaryti"}</Button>
       </Stack>
-    </Paper>
+    </Box>
   );
 }
 
@@ -117,27 +122,29 @@ function ReviewList({ store, refreshKey }) {
 
   if (!docs.length && !error) return null;
   return (
-    <Paper sx={{ p: 3, mb: 3 }}>
-      <Typography variant="h6" sx={{ fontWeight: 600 }}>Reikia patikrinti</Typography>
-      <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
-        Šiems užsakymams sąskaitos nesukurtos. Pataisykite priežastį ir sinchronizuokite dar kartą, arba išrašykite sąskaitą patys ir užsakymą praleiskite
-      </Typography>
-      {error && <Alert severity="error" sx={{ mb: 1.5 }}>{error}</Alert>}
+    <Box sx={{ ...card, mb: 3 }}>
+      <Box sx={{ px: { xs: 2, sm: 3 }, py: 2 }}>
+        <Typography component="h2" sx={heading}>Reikia patikrinti</Typography>
+        <Typography sx={{ ...hint, mt: 0.5, maxWidth: 720 }}>
+          Šiems užsakymams sąskaitos nesukurtos. Pataisykite priežastį ir sinchronizuokite dar kartą, arba išrašykite sąskaitą patys ir užsakymą praleiskite
+        </Typography>
+        {error && <Alert severity="error" sx={{ mt: 1.5 }}>{error}</Alert>}
+      </Box>
       {docs.map((doc) => (
         <Box
           key={doc.id}
-          sx={{ display: "flex", alignItems: "center", gap: 2, py: 1.25, borderTop: "1px solid", borderColor: "divider" }}
+          sx={{ display: "flex", alignItems: "center", gap: 2, px: { xs: 2, sm: 3 }, py: 1, borderTop: `1px solid ${C.line}` }}
         >
           <Box sx={{ flex: 1, minWidth: 0 }}>
-            <Typography variant="body2" sx={{ fontWeight: 600 }}>
+            <Typography sx={{ fontSize: 14, fontWeight: 600, color: C.text }}>
               {doc.order_name} {doc.kind === "refund" && "(grąžinimas)"}
             </Typography>
-            <Typography variant="body2" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>{doc.reason}</Typography>
+            <Typography sx={{ ...hint, overflowWrap: "anywhere" }}>{doc.reason}</Typography>
           </Box>
-          <Button size="small" onClick={() => skip(doc)} disabled={busy === doc.id}>Praleisti</Button>
+          <Button onClick={() => skip(doc)} disabled={busy === doc.id} sx={textBtn}>Praleisti</Button>
         </Box>
       ))}
-    </Paper>
+    </Box>
   );
 }
 
@@ -164,7 +171,29 @@ const PAYER_HINT = {
   no: "Sąskaitos išrašomos be PVM",
   former: "Iki nurodytos datos sąskaitos su PVM, vėliau - be PVM",
 };
+const OSS_HINT = {
+  no: "PVM taikomas tik pardavimams kitų ES šalių gyventojams, visos kitos sąskaitos be PVM",
+  former: "Po išregistravimo PVM taikomas tik pardavimams kitų ES šalių gyventojams",
+};
 const SERIES_TYPES = { yes: ["pvm_saskaita"], no: ["saskaita"], former: ["pvm_saskaita", "saskaita"] };
+
+function Section({ title, text, children }) {
+  return (
+    <Box
+      component="section"
+      sx={{
+        display: "grid", gridTemplateColumns: { xs: "minmax(0, 1fr)", md: "260px minmax(0, 1fr)" },
+        columnGap: 5, rowGap: 2, px: { xs: 2, sm: 3 }, py: 3, borderBottom: `1px solid ${C.line}`,
+      }}
+    >
+      <Box>
+        <Typography component="h2" sx={heading}>{title}</Typography>
+        {text && <Typography sx={{ ...hint, mt: 0.5 }}>{text}</Typography>}
+      </Box>
+      <Box sx={{ minWidth: 0 }}>{children}</Box>
+    </Box>
+  );
+}
 
 function StoreSettings({ store, onSaved, onRecalc }) {
   const [form, setForm] = useState(() => toForm(store));
@@ -193,6 +222,7 @@ function StoreSettings({ store, onSaved, onRecalc }) {
     error: Boolean(errors[key]),
     helperText: errors[key]?.[0],
   });
+  const seriesTypes = payer === "no" && form.oss_enabled ? SERIES_TYPES.former : SERIES_TYPES[payer];
   const seriesField = (key, label, types) => {
     const options = series.filter((s) => types.includes(s.invoice_type)).map((s) => s.prefix);
     if (form[key] && !series.some((x) => x.prefix === form[key])) options.unshift(form[key]);
@@ -206,6 +236,7 @@ function StoreSettings({ store, onSaved, onRecalc }) {
 
   const save = async () => {
     const vat = payer !== "no";
+    const oss = Boolean(form.oss_enabled);
     const missing = {};
     if (vat && !form.former_vat_code.trim()) missing.former_vat_code = ["Įrašykite PVM kodą"];
     if (payer === "former" && !form.vat_payer_until) missing.vat_payer_until = ["Nurodykite datą"];
@@ -219,11 +250,11 @@ function StoreSettings({ store, onSaved, onRecalc }) {
       const saved = await shopifyApi.update(store.id, {
         ...form,
         import_from: form.import_from || null,
-        sf_series: !chosen || SERIES_TYPES[payer].includes(chosen.invoice_type) ? form.sf_series : "",
+        sf_series: !chosen || seriesTypes.includes(chosen.invoice_type) ? form.sf_series : "",
         vat_payer_mode: vat ? "payer" : "non_payer",
         vat_payer_until: payer === "former" ? form.vat_payer_until : null,
-        former_vat_code: vat ? form.former_vat_code : "",
-        oss_enabled: vat && Boolean(form.oss_enabled),
+        former_vat_code: vat || oss ? form.former_vat_code : "",
+        oss_enabled: oss,
       });
       const recalc = saved.created_count > 0 && INVOICE_FIELDS.some((k) => (saved[k] ?? "") !== (store[k] ?? ""));
       setForm(toForm(saved));
@@ -249,57 +280,56 @@ function StoreSettings({ store, onSaved, onRecalc }) {
     }
   };
 
-  const title = (text) => (
-    <Typography variant="subtitle2" sx={{ fontWeight: 600, mt: 3, mb: 1.5 }}>{text}</Typography>
+  const usesVat = payer !== "no" || Boolean(form.oss_enabled);
+
+  const vatCode = (helper) => (
+    <Grid2 size={{ xs: 12, sm: 6 }}>
+      <TextField
+        label="PVM kodas" placeholder="LT..." {...field("former_vat_code")}
+        helperText={errors.former_vat_code?.[0] || helper}
+      />
+    </Grid2>
   );
 
   return (
-    <Paper sx={{ p: 3, mb: 3 }}>
-      <Typography variant="h6" sx={{ fontWeight: 600 }}>Nustatymai</Typography>
-
-      {title("Sąskaitos")}
-      <Grid2 container spacing={2}>
-        <Grid2 size={{ xs: 12, sm: 4 }}>{seriesField("sf_series", "Sąskaitų serija", SERIES_TYPES[payer])}</Grid2>
-        <Grid2 size={{ xs: 12, sm: 4 }}>{seriesField("credit_series", "Kreditinių serija", ["kreditine"])}</Grid2>
-        <Grid2 size={{ xs: 12, sm: 4 }}>
-          <LtDatePicker
-            label="Importuoti užsakymus nuo"
-            value={form.import_from}
-            onChange={(v) => set("import_from")(v || "")}
-            error={Boolean(errors.import_from)}
-            helperText={errors.import_from?.[0]}
-          />
+    <Box sx={{ ...card, ...inputs, mb: 3 }}>
+      <Section title="Sąskaitos" text="Kokia serija numeruoti ir nuo kurios dienos imti užsakymus">
+        <Grid2 container spacing={2}>
+          <Grid2 size={{ xs: 12, sm: 6 }}>{seriesField("sf_series", "Sąskaitų serija", seriesTypes)}</Grid2>
+          <Grid2 size={{ xs: 12, sm: 6 }}>{seriesField("credit_series", "Kreditinių serija", ["kreditine"])}</Grid2>
+          <Grid2 size={{ xs: 12, sm: 6 }}>
+            <LtDatePicker
+              label="Importuoti užsakymus nuo"
+              value={form.import_from}
+              onChange={(v) => set("import_from")(v || "")}
+              error={Boolean(errors.import_from)}
+              helperText={errors.import_from?.[0]}
+            />
+          </Grid2>
         </Grid2>
-      </Grid2>
+      </Section>
 
-      {title("Ar įmonė PVM mokėtoja?")}
-      <ToggleButtonGroup
-        exclusive
-        size="small"
-        color="primary"
-        value={payer}
-        onChange={(_, v) => {
-          if (!v) return;
-          setPayer(v);
-          setErrors({});
-          setMessage(null);
-        }}
-        sx={{ "& .MuiToggleButton-root": { textTransform: "none", px: 2 } }}
-      >
-        <ToggleButton value="yes">Taip</ToggleButton>
-        <ToggleButton value="no">Ne</ToggleButton>
-        <ToggleButton value="former">Buvo, bet išsiregistravo</ToggleButton>
-      </ToggleButtonGroup>
-      <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>{PAYER_HINT[payer]}</Typography>
-
-      {payer !== "no" && (
-        <>
-          <Grid2 container spacing={2} sx={{ mt: 2 }}>
-            <Grid2 size={{ xs: 12, sm: 4 }}>
-              <TextField label="PVM kodas" placeholder="LT..." {...field("former_vat_code")} />
-            </Grid2>
+      <Section title="Ar įmonė PVM mokėtoja?" text={PAYER_HINT[payer]}>
+        <ToggleButtonGroup
+          exclusive
+          value={payer}
+          onChange={(_, v) => {
+            if (!v) return;
+            setPayer(v);
+            setErrors({});
+            setMessage(null);
+          }}
+          sx={segment}
+        >
+          <ToggleButton value="yes">Taip</ToggleButton>
+          <ToggleButton value="no">Ne</ToggleButton>
+          <ToggleButton value="former">Buvo, bet išsiregistravo</ToggleButton>
+        </ToggleButtonGroup>
+        {payer !== "no" && (
+          <Grid2 container spacing={2} sx={{ mt: 2.5 }}>
+            {vatCode()}
             {payer === "former" && (
-              <Grid2 size={{ xs: 12, sm: 4 }}>
+              <Grid2 size={{ xs: 12, sm: 6 }}>
                 <LtDatePicker
                   label="PVM mokėtoja iki (imtinai)"
                   value={form.vat_payer_until}
@@ -309,20 +339,31 @@ function StoreSettings({ store, onSaved, onRecalc }) {
                 />
               </Grid2>
             )}
-            <Grid2 size={{ xs: 12, sm: 4 }}>
+          </Grid2>
+        )}
+      </Section>
+
+      <Section title="OSS" text="Pardavimai kitų ES šalių gyventojams jų šalies PVM tarifu">
+        <FormControlLabel
+          sx={{ "& .MuiFormControlLabel-label": { fontSize: 15, color: C.text } }}
+          control={<Switch checked={Boolean(form.oss_enabled)} onChange={(e) => set("oss_enabled")(e.target.checked)} sx={darkSwitch} />}
+          label="Taikau OSS"
+        />
+        {form.oss_enabled && OSS_HINT[payer] && <Typography sx={{ ...hint, mt: 0.5 }}>{OSS_HINT[payer]}</Typography>}
+        {form.oss_enabled && payer === "no" && (
+          <Grid2 container spacing={2} sx={{ mt: 2.5 }}>{vatCode("Neprivaloma. Rodomas tik sąskaitose su PVM")}</Grid2>
+        )}
+      </Section>
+
+      {usesVat && (
+        <Section title="Pirkėjas" text="Pagal ką parinkti PVM tarifą ir kur ieškoti įmonių PVM kodo">
+          <Grid2 container spacing={2}>
+            <Grid2 size={{ xs: 12, sm: 6 }}>
               <TextField select label="PVM tarifas pagal" slotProps={{ select: SELECT_PROPS }} {...field("vat_country_source")}>
                 <MenuItem value="shipping">Pristatymo šalį</MenuItem>
                 <MenuItem value="billing">Mokėtojo šalį</MenuItem>
               </TextField>
             </Grid2>
-          </Grid2>
-          <FormControlLabel
-            sx={{ mt: 1.5 }}
-            control={<Switch checked={Boolean(form.oss_enabled)} onChange={(e) => set("oss_enabled")(e.target.checked)} />}
-            label="Taikau OSS (parduodu ES gyventojams jų šalies PVM tarifu)"
-          />
-          {title("Pirkėjai įmonės")}
-          <Grid2 container spacing={2}>
             <Grid2 size={{ xs: 12, sm: 6 }}>
               <TextField
                 label="Užsakymo laukas su PVM kodu"
@@ -332,22 +373,31 @@ function StoreSettings({ store, onSaved, onRecalc }) {
               />
             </Grid2>
           </Grid2>
-        </>
+        </Section>
       )}
 
-      {message && (
-        <Alert
-          severity={message.severity}
-          sx={{ mt: 2.5 }}
-          action={message.recalc && <Button color="inherit" size="small" onClick={onRecalc}>Perskaičiuoti</Button>}
-        >
-          {message.text}
-        </Alert>
-      )}
-      <Button variant="contained" onClick={save} disabled={saving} sx={{ mt: 2.5 }}>
-        {saving ? "Saugoma..." : "Išsaugoti"}
-      </Button>
-    </Paper>
+      <Box
+        sx={{
+          display: "flex", flexDirection: { xs: "column", sm: "row" }, alignItems: { xs: "stretch", sm: "center" },
+          justifyContent: "flex-end", gap: 2, px: { xs: 2, sm: 3 }, py: 2,
+        }}
+      >
+        {message && (
+          <Alert
+            severity={message.severity}
+            sx={{ flex: 1, borderRadius: "9px" }}
+            action={message.recalc && (
+              <Button color="inherit" size="small" onClick={onRecalc} sx={{ textTransform: "none", fontWeight: 600 }}>Perskaičiuoti</Button>
+            )}
+          >
+            {message.text}
+          </Alert>
+        )}
+        <Button variant="contained" onClick={save} disabled={saving} sx={{ ...mainBtn, px: 3 }}>
+          {saving ? "Saugoma..." : "Išsaugoti"}
+        </Button>
+      </Box>
+    </Box>
   );
 }
 
@@ -357,41 +407,46 @@ function StoreCard({ store, onSync, onRecalc, onUnlinked }) {
   const [error, setError] = useState("");
 
   const unlink = async () => {
-    if (!window.confirm("Atsieti parduotuvę? Jau sukurtos sąskaitos liks.")) return;
+    if (!window.confirm("Panaikinti parduotuvės susiejimą? Jau sukurtos sąskaitos liks.")) return;
     setBusy(true);
     setError("");
     try {
       await shopifyApi.unlink(store.id);
       onUnlinked();
     } catch (e) {
-      setError(shopifyError(e, "Nepavyko atsieti"));
+      setError(shopifyError(e, "Nepavyko panaikinti susiejimo"));
       setBusy(false);
     }
   };
 
   return (
-    <Paper sx={{ p: 3, mb: 3 }}>
+    <Box sx={{ ...card, px: { xs: 2, sm: 3 }, py: 2.5, mb: 3 }}>
       <Box sx={{ display: "flex", alignItems: "center", gap: 2, flexWrap: "wrap" }}>
         <Box sx={{ flex: "1 1 260px", minWidth: 0 }}>
           <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
-            <Typography sx={{ fontWeight: 700, overflowWrap: "anywhere" }}>{store.shop_domain}</Typography>
+            <Typography component="h2" sx={{ ...heading, overflowWrap: "anywhere" }}>{store.shop_domain}</Typography>
             {!store.is_installed && <Chip size="small" color="error" variant="outlined" label="Programėlė pašalinta" />}
           </Box>
-          <Typography variant="body2" color="text.secondary">
+          <Typography sx={{ ...hint, mt: 0.25 }}>
             {store.company_name}
             <br />
             {store.last_sync_at ? `Sinchronizuota ${dateTime(store.last_sync_at)}` : "Dar nesinchronizuota"}
           </Typography>
         </Box>
-        <Stack direction="row" sx={{ flexWrap: "wrap", gap: 1 }}>
-          <Button color="error" onClick={unlink} disabled={busy}>Atsieti</Button>
+        <Box
+          sx={{
+            display: { xs: "grid", sm: "flex" }, gridTemplateColumns: "auto 1fr", gap: 1, width: { xs: "100%", sm: "auto" },
+            "& > :last-child": { gridColumn: "1 / -1", gridRow: 1 },
+          }}
+        >
+          <Button onClick={unlink} disabled={busy} sx={dangerBtn}>Panaikinti susiejimą</Button>
           {store.created_count > 0 && (
-            <Button onClick={onRecalc} disabled={!store.is_installed || busy}>Perskaičiuoti</Button>
+            <Button onClick={onRecalc} disabled={!store.is_installed || busy} sx={lineBtn}>Perskaičiuoti</Button>
           )}
-          <Button variant="contained" startIcon={<SyncIcon />} onClick={onSync} disabled={!store.is_installed || busy}>
+          <Button variant="contained" startIcon={<SyncIcon />} onClick={onSync} disabled={!store.is_installed || busy} sx={mainBtn}>
             Sinchronizuoti
           </Button>
-        </Stack>
+        </Box>
       </Box>
       {!store.is_installed && (
         <Alert severity="warning" sx={{ mt: 2 }}>
@@ -399,7 +454,28 @@ function StoreCard({ store, onSync, onRecalc, onUnlinked }) {
         </Alert>
       )}
       {error && <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert>}
-    </Paper>
+    </Box>
+  );
+}
+
+// ──── Nustatymai ir istorija ────
+function StoreTabs({ store, refreshKey, onSaved, onRecalc }) {
+  const [tab, setTab] = useState("settings");
+  return (
+    <>
+      <ToggleButtonGroup
+        exclusive value={tab} onChange={(_, v) => v && setTab(v)}
+        sx={{ ...segment, display: { xs: "flex", sm: "inline-flex" }, mb: 2, "& > button": { flex: { xs: 1, sm: "none" } } }}
+      >
+        <ToggleButton value="settings">Nustatymai</ToggleButton>
+        <ToggleButton value="history">Sinchronizavimo istorija</ToggleButton>
+      </ToggleButtonGroup>
+      {/* Paslepiam, o ne pašalinam, kad nedingtų neišsaugoti pakeitimai */}
+      <Box hidden={tab !== "settings"}>
+        <StoreSettings store={store} onSaved={onSaved} onRecalc={onRecalc} />
+      </Box>
+      {tab === "history" && <ShopifySyncHistory store={store} refreshKey={refreshKey} />}
+    </>
   );
 }
 
@@ -442,17 +518,23 @@ export default function ShopifyPage() {
   const companies = profiles.filter((p) => !p.archived_at);
 
   return (
-    <Box sx={{ maxWidth: 900, mx: "auto", px: { xs: 2, sm: 3 }, py: 4 }}>
-      <Typography variant="h5" component="h1" sx={{ fontWeight: 700, mb: 0.5 }}>Shopify</Typography>
-      <Typography color="text.secondary" sx={{ mb: 3 }}>
+    <Box sx={{ bgcolor: "#F7F8FA", minHeight: "100vh" }}>
+    <Box sx={{ maxWidth: 1080, mx: "auto", px: { xs: 1.5, sm: 3 }, pt: { xs: 3, md: 5 }, pb: 8 }}>
+      <Box sx={{ display: "flex", alignItems: "center", gap: 1.25 }}>
+        <Box component={FaShopify} aria-hidden sx={{ color: C.shopify, fontSize: { xs: 32, md: 40 }, flexShrink: 0 }} />
+        <Typography component="h1" sx={{ fontSize: { xs: 26, md: 34 }, fontWeight: 800, color: C.text, letterSpacing: "-.02em", lineHeight: 1.2 }}>
+          Shopify
+        </Typography>
+      </Box>
+      <Typography sx={{ color: C.sub, mt: 1, mb: 3.5, fontSize: { xs: 15, md: 16 } }}>
         Iš apmokėtų užsakymų sukuriamos sąskaitos, iš grąžinimų - kreditinės
       </Typography>
 
       {companies.length === 0 ? (
-        <Paper sx={{ p: 3 }}>
-          <Typography sx={{ mb: 2 }}>Pirmiausia pridėkite įmonę, kurios vardu bus išrašomos sąskaitos</Typography>
-          <Button component={RouterLink} to="/profiliai" variant="contained">Pridėti įmonę</Button>
-        </Paper>
+        <Box sx={{ ...card, p: 3 }}>
+          <Typography sx={{ mb: 2, color: C.text }}>Pirmiausia pridėkite įmonę, kurios vardu bus išrašomos sąskaitos</Typography>
+          <Button component={RouterLink} to="/profiliai" variant="contained" sx={mainBtn}>Pridėti įmonę</Button>
+        </Box>
       ) : (
         <>
           {token && (
@@ -471,24 +553,25 @@ export default function ShopifyPage() {
           {error && <Alert severity="error" sx={{ mb: 3 }}>{error}</Alert>}
           {!stores && <Loader />}
           {stores?.length === 0 && !token && !error && (
-            <Paper sx={{ p: 3 }}>
-              <Typography sx={{ fontWeight: 600, mb: 1 }}>Šiai įmonei Shopify parduotuvė nesusieta</Typography>
-              <Typography variant="body2" color="text.secondary">
+            <Box sx={{ ...card, p: 3 }}>
+              <Typography component="h2" sx={{ ...heading, mb: 0.5 }}>Šiai įmonei Shopify parduotuvė nesusieta</Typography>
+              <Typography sx={hint}>
                 Shopify paskyroje įdiekite DokSkeno programėlę, atidarykite ją ir paspauskite „Susieti su DokSkenu“
               </Typography>
-            </Paper>
+            </Box>
           )}
           {stores?.map((store) => (
             <Box key={store.id}>
               <StoreCard store={store} onSync={() => setDialog({ store, mode: "import" })} onRecalc={() => setDialog({ store, mode: "recalc" })} onUnlinked={load} />
               <ReviewList store={store} refreshKey={refreshKey} />
-              <StoreSettings store={store} onSaved={load} onRecalc={() => setDialog({ store, mode: "recalc" })} />
+              <StoreTabs store={store} refreshKey={refreshKey} onSaved={load} onRecalc={() => setDialog({ store, mode: "recalc" })} />
             </Box>
           ))}
         </>
       )}
 
       {dialog && <ShopifySyncDialog {...dialog} onClose={() => setDialog(null)} onDone={load} />}
+    </Box>
     </Box>
   );
 }

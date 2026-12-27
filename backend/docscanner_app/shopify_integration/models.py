@@ -27,6 +27,7 @@ class ShopifyStore(models.Model):
     access_token_encrypted = models.TextField(blank=True, default="")
     refresh_token_encrypted = models.TextField(blank=True, default="")
     token_expires_at = models.DateTimeField(null=True, blank=True)
+    scopes = models.CharField("Suteiktos teisės", max_length=500, blank=True, default="")
     is_installed = models.BooleanField(default=True)
     uninstalled_at = models.DateTimeField(null=True, blank=True)
 
@@ -44,6 +45,11 @@ class ShopifyStore(models.Model):
         related_name="shopify_stores",
     )
     linked_at = models.DateTimeField(null=True, blank=True)
+
+    @property
+    def can_read_all_orders(self):
+        """Be šios teisės Shopify rodo tik paskutinių 60 dienų užsakymus."""
+        return "read_all_orders" in self.scopes.split(",")
 
     # Nustatymai
     import_from = models.DateField("Importuoti užsakymus nuo", null=True, blank=True)
@@ -149,7 +155,10 @@ class ShopifySync(models.Model):
     max_documents = models.PositiveIntegerField(null=True, blank=True)
     total = models.PositiveIntegerField(default=0)
     processed = models.PositiveIntegerField(default=0)
-    created_count = models.PositiveIntegerField(default=0)
+    since = models.DateField("Nuo kada tikrinta", null=True, blank=True)
+    created_count = models.PositiveIntegerField("Sukurta dokumentų", default=0)
+    credit_count = models.PositiveIntegerField("Iš jų kreditinių", null=True, blank=True)
+    existing_count = models.PositiveIntegerField("Praleista, nes jau sukurta", null=True, blank=True)
     review_count = models.PositiveIntegerField(default=0)
     credits_used = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0"))
     error = models.TextField(blank=True, default="")
