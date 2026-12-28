@@ -22,6 +22,7 @@ class ShopifyStore(models.Model):
     ]
 
     shop_domain = models.CharField(max_length=255, unique=True)
+    api_key = models.CharField("Per kurią programėlę įdiegta", max_length=64, blank=True, default="")
 
     # Raktai saugomi šifruoti (services.encryption)
     access_token_encrypted = models.TextField(blank=True, default="")
@@ -45,11 +46,18 @@ class ShopifyStore(models.Model):
         related_name="shopify_stores",
     )
     linked_at = models.DateTimeField(null=True, blank=True)
+    link_code = models.CharField("Susiejimo kodas", max_length=8, unique=True, null=True, blank=True)
+    link_code_expires_at = models.DateTimeField(null=True, blank=True)
 
     @property
     def can_read_all_orders(self):
         """Be šios teisės Shopify rodo tik paskutinių 60 dienų užsakymus."""
         return "read_all_orders" in self.scopes.split(",")
+
+    @property
+    def can_read_customers(self):
+        """Su šia teise matomas PVM kodas, kurį pirkėjas įvedė Shopify apmokėjimo lange."""
+        return "read_customers" in self.scopes.split(",")
 
     # Nustatymai
     import_from = models.DateField("Importuoti užsakymus nuo", null=True, blank=True)
@@ -66,9 +74,6 @@ class ShopifyStore(models.Model):
     )
     vat_country_source = models.CharField(max_length=10, choices=VAT_COUNTRY_CHOICES, default="shipping")
     oss_enabled = models.BooleanField("Taikau OSS", default=False)
-    buyer_vat_attribute = models.CharField(
-        "Užsakymo laukas su pirkėjo PVM kodu", max_length=100, blank=True, default="",
-    )
 
     # Nuo kada tikrinti pasikeitusius užsakymus
     scan_from = models.DateTimeField(null=True, blank=True)

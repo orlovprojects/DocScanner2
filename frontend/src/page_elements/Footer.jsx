@@ -166,6 +166,7 @@ export default function Footer({show2026Archive = false}) {
         <nav className="df-legal" aria-label="Teisinė informacija">
           <Link to="/privatumo-politika">Privatumo politika</Link>
           <Link to="/naudojimo-taisykles">Naudojimo taisyklės</Link>
+          <Link to="/duomenu-tvarkymo-sutartis">Duomenų tvarkymo sutartis</Link>
         </nav>
       </div>
     </div>

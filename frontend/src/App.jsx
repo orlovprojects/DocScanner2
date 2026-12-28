@@ -28,7 +28,6 @@ import AddCompanyProfileDialog from "./components/AddCompanyProfileDialog";
 import CompanyManageDialog from "./components/CompanyManageDialog";
 import ViewAsBanner from "./admin/ViewAsBanner";
 import DuPlanBanner from "./pages/payroll/DuPlanBanner";
-import ShopifyLinkReturn from "./components/ShopifyLinkReturn";
 
 // ─── Lazy: все страницы ───
 const InvLayout = lazy(() => import('./components/InvLayout'));
@@ -40,6 +39,7 @@ const PasswordReset = lazy(() => import('./pages/PasswordReset'));
 const Contact = lazy(() => import('./pages/contact'));
 const Terms = lazy(() => import('./pages/Terms'));
 const Privacy = lazy(() => import('./pages/Privacy'));
+const DuomenuTvarkymoSutartis = lazy(() => import('./pages/DuomenuTvarkymoSutartis'));
 const AtlyginimoSkaiciuokle2025 = lazy(() => import('./pages/AtlyginimoSkaiciuokle2025'));
 const AtlyginimoSkaiciuokle2026 = lazy(() => import('./pages/AtlyginimoSkaiciuokle2026'));
 const AtlyginimoSkaiciuokle2027 = lazy(() => import('./pages/AtlyginimoSkaiciuokle2027'));
@@ -254,7 +254,6 @@ function App() {
     <AuthProvider>
       <CompanyProfileProvider>
         <ScrollToTop />
-        <ShopifyLinkReturn />
         <Header />
         <Box sx={{ display: "flex", minHeight: "calc(100vh - 64px)" }}>
           <SidebarRailWrapper />
@@ -339,6 +338,7 @@ function App() {
                 <Route path="/suma-zodziais" element={<SumaZodziais />} />
                 <Route path="/darbo-laiko-apskaitos-ziniarastis" element={<TabelisPildymas />} />
                 <Route path="/privatumo-politika" element={<Privacy />} />
+                <Route path="/duomenu-tvarkymo-sutartis" element={<DuomenuTvarkymoSutartis />} />
                 <Route path="/naudojimo-taisykles" element={<Terms />} />
                 <Route path="/saskaitu-israsymas" element={<InvoiceGenerator />} />
                 <Route path="/admin-dashboard" element={<RequireSuperuser loginPath="/prisijungti" forbiddenPath="/403"><AdminDashboard /></RequireSuperuser>} />

@@ -2,7 +2,11 @@
 GraphQL užklausos. Prašome tik to, ko reikia sąskaitai: el. pašto ir telefono neimame.
 Puslapiai maži, nes viena užklausa Shopify negali kainuoti daugiau nei 1000 taškų.
 """
-from .client import ShopifyError, graphql
+import logging
+
+from .client import ShopifyAuthError, ShopifyError, graphql
+
+logger = logging.getLogger("docscanner_app")
 
 
 class OrderNotFound(ShopifyError):
@@ -42,6 +46,7 @@ _ITEMS = f"""
         discountApplication {{ targetSelection targetType value {{ ... on PricingPercentageValue {{ percentage }} }} }}
       }}
       taxLines {_TAX}
+      customAttributes {{ key value }}
     }}
   }}
 """
@@ -56,7 +61,10 @@ query Order($id: ID!, $after: String) {{
     totalRefundedSet {_MONEY}
     totalTipReceivedSet {_MONEY}
     originalTotalDutiesSet {_MONEY}
+    note poNumber
     customAttributes {{ key value }}
+    localizedFields(first: 10) {{ nodes {{ key value }} }}
+    metafields(first: 20) {{ nodes {{ key value }} }}
     billingAddress {_ADDRESS}
     shippingAddress {_ADDRESS}
     transactions(first: 10) {{ kind status processedAt gateway amountSet {_MONEY} }}
@@ -72,6 +80,17 @@ query Order($id: ID!, $after: String) {{
     {_ITEMS}
   }}
 }}"""
+
+# Reikia teisės read_customers
+ORDER_BUYER = """
+query Buyer($id: ID!) {
+  order(id: $id) {
+    customer { note taxSettings { taxId } metafields(first: 20) { nodes { key value } } }
+    purchasingEntity {
+      ... on PurchasingCompany { company { name externalId } location { taxSettings { taxRegistrationId } } }
+    }
+  }
+}"""
 
 ORDER_ITEMS = f"""
 query OrderItems($id: ID!, $after: String) {{
@@ -108,6 +127,11 @@ def fetch_order(store, order_id):
     if not order:
         raise OrderNotFound("Užsakymas Shopify nerastas. Jei jis senesnis nei 60 dienų, programėlei reikia teisės read_all_orders")
     _load_rest(store, ORDER_ITEMS, gid, ("order", "lineItems"), order["lineItems"])
+    if store.can_read_customers:
+        try:
+            order.update(graphql(store, ORDER_BUYER, {"id": gid})["order"] or {})
+        except ShopifyAuthError as e:
+            logger.warning("[Shopify] buyer data not available shop=%s: %s", store.shop_domain, e)
 
     refunds = []
     for ref in order["refunds"]:

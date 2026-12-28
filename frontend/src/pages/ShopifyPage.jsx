@@ -4,6 +4,7 @@ import {
   Alert, Box, Button, Chip, CircularProgress, FormControlLabel, Grid2, MenuItem,
   Stack, Switch, TextField, ToggleButton, ToggleButtonGroup, Typography,
 } from "@mui/material";
+import AddIcon from "@mui/icons-material/Add";
 import SyncIcon from "@mui/icons-material/Sync";
 import { FaShopify } from "react-icons/fa";
 import LtDatePicker from "../components/LtDatePicker";
@@ -12,8 +13,7 @@ import ShopifySyncHistory from "../components/ShopifySyncHistory";
 import {
   C, card, dangerBtn, darkSwitch, heading, hint, inputs, lineBtn, mainBtn, segment, textBtn,
 } from "../components/shopifyStyles";
-import { getShopifyToken, setShopifyToken } from "../components/ShopifyLinkReturn";
-import { shopifyApi, shopifyError } from "../api/shopify";
+import { SHOPIFY_APP_URL, shopifyApi, shopifyError } from "../api/shopify";
 import { useAuth } from "../contexts/useAuth";
 import { useCompanyProfiles } from "../contexts/useCompanyProfiles";
 
@@ -29,65 +29,110 @@ const Loader = () => (
   <Box sx={{ display: "flex", justifyContent: "center", py: 6 }}><CircularProgress size={28} /></Box>
 );
 
-// ──── Susiejimas ────
-function LinkStore({ token, profiles, activeId, onLinked, onCancel }) {
-  const [shop, setShop] = useState("");
+// ──── Prijungimas ────
+function Step({ number, title, text, children }) {
+  return (
+    <Box sx={{ display: "flex", gap: 2, px: { xs: 2, sm: 3 }, py: 3, borderTop: `1px solid ${C.line}` }}>
+      <Box
+        aria-hidden
+        sx={{
+          width: 28, height: 28, borderRadius: "50%", bgcolor: C.head, color: C.text, flexShrink: 0,
+          display: "grid", placeItems: "center", fontSize: 14, fontWeight: 700,
+        }}
+      >
+        {number}
+      </Box>
+      <Box sx={{ flex: 1, minWidth: 0 }}>
+        <Typography component="h3" sx={{ fontSize: 15, fontWeight: 600, color: C.text, lineHeight: "28px" }}>{title}</Typography>
+        <Typography sx={{ ...hint, maxWidth: 620 }}>{text}</Typography>
+        {children}
+      </Box>
+    </Box>
+  );
+}
+
+function ConnectStore({ profiles, activeId, onLinked, onCancel }) {
+  const [code, setCode] = useState("");
   const [companyId, setCompanyId] = useState(activeId || profiles[0]?.id || "");
   const [importFrom, setImportFrom] = useState(monthStart());
   const [saving, setSaving] = useState(false);
+  const [codeError, setCodeError] = useState("");
   const [error, setError] = useState("");
 
-  useEffect(() => {
-    let alive = true;
-    shopifyApi.linkInfo(token)
-      .then((r) => alive && setShop(r.shop))
-      .catch((e) => alive && setError(shopifyError(e)));
-    return () => { alive = false; };
-  }, [token]);
-
-  const save = async () => {
+  const save = async (e) => {
+    e.preventDefault();
+    if (code.replace(/[\s-]/g, "").length !== 8) {
+      setCodeError("Kodą sudaro 8 simboliai");
+      return;
+    }
     setSaving(true);
     setError("");
     try {
-      await shopifyApi.link({ token, company_profile_id: companyId, import_from: importFrom || null });
+      await shopifyApi.link({ code, company_profile_id: companyId, import_from: importFrom || null });
       await onLinked(companyId);
-    } catch (e) {
-      setError(shopifyError(e, "Nepavyko susieti parduotuvės"));
+    } catch (err) {
+      const message = err?.response?.data?.code?.[0];
+      if (message) setCodeError(message);
+      else setError(shopifyError(err, "Nepavyko prijungti parduotuvės"));
       setSaving(false);
     }
   };
 
   return (
-    <Box sx={{ ...card, ...inputs, p: { xs: 2, sm: 3 }, mb: 3 }}>
-      <Typography component="h2" sx={heading}>Susieti parduotuvę</Typography>
-      {shop && <Typography sx={{ ...hint, mb: 2.5, overflowWrap: "anywhere" }}>{shop}</Typography>}
-      {!shop && !error && <Loader />}
-      {shop && (
-        <Grid2 container spacing={2}>
-          <Grid2 size={{ xs: 12, sm: 7 }}>
+    <Box component="form" noValidate onSubmit={save} sx={{ ...card, ...inputs, mb: 3 }}>
+      <Box sx={{ px: { xs: 2, sm: 3 }, py: 2.5 }}>
+        <Typography component="h2" sx={heading}>Prijunkite Shopify parduotuvę</Typography>
+      </Box>
+      <Step
+        number={1}
+        title="Įdiekite DokSkeno programėlę"
+        text="Ją gali įdiegti parduotuvės savininkas arba darbuotojas, turintis teisę diegti programėles"
+      >
+        {SHOPIFY_APP_URL && (
+          <Button href={SHOPIFY_APP_URL} target="_blank" rel="noopener" startIcon={<FaShopify color={C.shopify} />} sx={{ ...lineBtn, mt: 2 }}>
+            Atidaryti Shopify App Store
+          </Button>
+        )}
+      </Step>
+      <Step
+        number={2}
+        title="Įveskite susiejimo kodą"
+        text="Kodą rasite atidarę programėlę Shopify paskyroje. Jis galioja 15 minučių"
+      >
+        <Grid2 container spacing={2} sx={{ mt: 2 }}>
+          <Grid2 size={{ xs: 12, sm: 4 }}>
+            <TextField
+              fullWidth size="small" label="Kodas" placeholder="XXXX-XXXX" value={code}
+              onChange={(e) => {
+                setCode(e.target.value.toUpperCase());
+                setCodeError("");
+              }}
+              error={Boolean(codeError)}
+              helperText={codeError}
+              slotProps={{ htmlInput: { autoComplete: "off", autoCapitalize: "characters", spellCheck: false, maxLength: 12 } }}
+            />
+          </Grid2>
+          <Grid2 size={{ xs: 12, sm: 4 }}>
             <TextField
               select fullWidth size="small" label="Įmonė" value={companyId}
               onChange={(e) => setCompanyId(e.target.value)}
               slotProps={{ select: SELECT_PROPS }}
-              helperText="Šios įmonės vardu bus išrašomos sąskaitos"
             >
               {profiles.map((p) => <MenuItem key={p.id} value={p.id}>{p.name}</MenuItem>)}
             </TextField>
           </Grid2>
-          <Grid2 size={{ xs: 12, sm: 5 }}>
+          <Grid2 size={{ xs: 12, sm: 4 }}>
             <LtDatePicker label="Importuoti užsakymus nuo" value={importFrom} onChange={(v) => setImportFrom(v || "")} />
           </Grid2>
         </Grid2>
-      )}
-      {error && <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert>}
-      <Stack direction="row" spacing={1.5} sx={{ mt: 2.5 }}>
-        {shop && (
-          <Button variant="contained" onClick={save} disabled={saving || !companyId} sx={mainBtn}>
-            {saving ? "Susiejama..." : "Susieti"}
+        {error && <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert>}
+        <Stack direction="row" spacing={1} sx={{ mt: 2.5 }}>
+          <Button type="submit" variant="contained" disabled={saving || !companyId} sx={mainBtn}>
+            {saving ? "Prijungiama..." : "Prijungti"}
           </Button>
-        )}
-        <Button onClick={onCancel} disabled={saving} sx={textBtn}>{shop ? "Atšaukti" : "Uždaryti"}</Button>
-      </Stack>
+          {onCancel && <Button onClick={onCancel} disabled={saving} sx={textBtn}>Atšaukti</Button>}
+        </Stack>
+      </Step>
     </Box>
   );
 }
@@ -151,7 +196,7 @@ function ReviewList({ store, refreshKey }) {
 // ──── Nustatymai ────
 const FIELDS = [
   "import_from", "sf_series", "credit_series", "vat_payer_mode", "vat_payer_until", "former_vat_code",
-  "vat_country_source", "oss_enabled", "buyer_vat_attribute",
+  "vat_country_source", "oss_enabled",
 ];
 const toForm = (store) => ({
   ...Object.fromEntries(FIELDS.map((k) => [k, store[k] ?? ""])),
@@ -356,21 +401,13 @@ function StoreSettings({ store, onSaved, onRecalc }) {
       </Section>
 
       {usesVat && (
-        <Section title="Pirkėjas" text="Pagal ką parinkti PVM tarifą ir kur ieškoti įmonių PVM kodo">
+        <Section title="PVM tarifas" text="Įmonių PVM kodus užsakymuose randame ir VIES sistemoje patikriname automatiškai">
           <Grid2 container spacing={2}>
             <Grid2 size={{ xs: 12, sm: 6 }}>
               <TextField select label="PVM tarifas pagal" slotProps={{ select: SELECT_PROPS }} {...field("vat_country_source")}>
                 <MenuItem value="shipping">Pristatymo šalį</MenuItem>
                 <MenuItem value="billing">Mokėtojo šalį</MenuItem>
               </TextField>
-            </Grid2>
-            <Grid2 size={{ xs: 12, sm: 6 }}>
-              <TextField
-                label="Užsakymo laukas su PVM kodu"
-                placeholder="pvz. VAT number"
-                {...field("buyer_vat_attribute")}
-                helperText={errors.buyer_vat_attribute?.[0] || "Jei pirkėjas PVM kodą įveda užsakymo metu. Kitu atveju palikite tuščią"}
-              />
             </Grid2>
           </Grid2>
         </Section>
@@ -482,7 +519,7 @@ function StoreTabs({ store, refreshKey, onSaved, onRecalc }) {
 export default function ShopifyPage() {
   const { isAuthenticated, loading: authLoading } = useAuth();
   const { profiles, activeId, initialized, switchCompany } = useCompanyProfiles();
-  const [token, setToken] = useState(getShopifyToken);
+  const [connecting, setConnecting] = useState(false);
   const [stores, setStores] = useState(null);
   const [error, setError] = useState("");
   const [dialog, setDialog] = useState(null);
@@ -503,13 +540,9 @@ export default function ShopifyPage() {
     if (!isAuthenticated || !initialized) return;
     setStores(null);
     setDialog(null);
+    setConnecting(false);
     load();
   }, [isAuthenticated, initialized, activeId, load]);
-
-  const clearToken = () => {
-    setShopifyToken("");
-    setToken("");
-  };
 
   if (authLoading) return <Loader />;
   if (!isAuthenticated) return <Navigate to="/prisijungti" replace />;
@@ -537,29 +570,22 @@ export default function ShopifyPage() {
         </Box>
       ) : (
         <>
-          {token && (
-            <LinkStore
-              token={token}
+          {(connecting || (stores?.length === 0 && !error)) && (
+            <ConnectStore
               profiles={companies}
               activeId={activeId}
-              onCancel={clearToken}
+              onCancel={connecting ? () => setConnecting(false) : null}
               onLinked={async (companyId) => {
-                clearToken();
                 if (companyId !== activeId) await switchCompany(companyId);
-                else await load();
+                else {
+                  await load();
+                  setConnecting(false);
+                }
               }}
             />
           )}
           {error && <Alert severity="error" sx={{ mb: 3 }}>{error}</Alert>}
           {!stores && <Loader />}
-          {stores?.length === 0 && !token && !error && (
-            <Box sx={{ ...card, p: 3 }}>
-              <Typography component="h2" sx={{ ...heading, mb: 0.5 }}>Šiai įmonei Shopify parduotuvė nesusieta</Typography>
-              <Typography sx={hint}>
-                Shopify paskyroje įdiekite DokSkeno programėlę, atidarykite ją ir paspauskite „Susieti su DokSkenu“
-              </Typography>
-            </Box>
-          )}
           {stores?.map((store) => (
             <Box key={store.id}>
               <StoreCard store={store} onSync={() => setDialog({ store, mode: "import" })} onRecalc={() => setDialog({ store, mode: "recalc" })} onUnlinked={load} />
@@ -567,6 +593,11 @@ export default function ShopifyPage() {
               <StoreTabs store={store} refreshKey={refreshKey} onSaved={load} onRecalc={() => setDialog({ store, mode: "recalc" })} />
             </Box>
           ))}
+          {stores?.length > 0 && !connecting && (
+            <Button startIcon={<AddIcon />} onClick={() => { setConnecting(true); window.scrollTo({ top: 0 }); }} sx={textBtn}>
+              Prijungti kitą parduotuvę
+            </Button>
+          )}
         </>
       )}
 

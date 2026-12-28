@@ -1,11 +1,13 @@
 import json
 import re
 import logging
+import secrets
 from datetime import timedelta
 from decimal import Decimal
 
 from django.conf import settings
-from django.core import signing
+from django.core.cache import cache
+from django.core.mail import send_mail
 from django.db import transaction
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
@@ -20,14 +22,17 @@ from rest_framework.response import Response
 
 from ..models import CompanyProfile, InvoiceSeries
 from . import importer, recalc
-from .client import SHOP_RE, ShopifyAuthError, ShopifyError, install_store, verify_session_token, verify_webhook
+from .client import (
+    SHOP_RE, ShopifyAuthError, ShopifyError, install_store, store_app, verify_session_token, verify_webhook,
+)
 from .models import ShopifyDocument, ShopifyPrivacyRequest, ShopifyStore, ShopifySync
 from .tasks import shopify_sync_task
 
 logger = logging.getLogger("docscanner_app")
 
-LINK_SALT = "shopify-link"
-LINK_MAX_AGE = 30 * 60
+LINK_CODE_CHARS = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"     # be panašių 0/O ir 1/I
+LINK_CODE_AGE = timedelta(minutes=15)
+LINK_ATTEMPTS = 10                                       # neteisingų kodų per 15 min.
 HISTORY_PAGE = 20
 
 
@@ -42,7 +47,7 @@ class ShopifyStoreSerializer(serializers.ModelSerializer):
         fields = [
             "id", "shop_domain", "is_installed", "company_profile", "company_name", "linked_at",
             "import_from", "sf_series", "credit_series", "vat_payer_mode", "vat_payer_until",
-            "former_vat_code", "vat_country_source", "oss_enabled", "buyer_vat_attribute",
+            "former_vat_code", "vat_country_source", "oss_enabled",
             "last_sync_at", "review_count", "company_vat_code", "created_count",
         ]
         read_only_fields = ["id", "shop_domain", "is_installed", "company_profile", "linked_at", "last_sync_at"]
@@ -168,64 +173,78 @@ def _shopify_error(e):
 @authentication_classes([])
 @permission_classes([AllowAny])
 def app_session(request):
-    """Kviečia programėlė Shopify lange. Grąžina būseną ir nuorodą susieti su DokSkenu."""
+    """Kviečia programėlė Shopify lange. Grąžina būseną ir kodą, kurį vartotojas įveda DokSkene."""
     header = request.headers.get("Authorization", "")
     token = header.removeprefix("Bearer ").strip()
     try:
-        shop = verify_session_token(token)
-        store = install_store(shop, token)
+        shop, api_key = verify_session_token(token)
+        store = install_store(shop, token, api_key)
     except ShopifyAuthError as e:
         return Response({"detail": str(e)}, status=status.HTTP_401_UNAUTHORIZED)
     except ShopifyError as e:
         return _shopify_error(e)
 
     linked = store.user_id is not None and store.company_profile_id is not None
-    return Response({
+    data = {
         "shop": shop,
         "linked": linked,
         "company_name": store.company_profile.name if linked else "",
         "last_sync_at": store.last_sync_at,
-        "link_url": "" if linked else (
-            f"{settings.SHOPIFY_FRONTEND_URL}/integracijos/shopify?token={signing.dumps(shop, salt=LINK_SALT)}"
-        ),
         "app_url": f"{settings.SHOPIFY_FRONTEND_URL}/integracijos/shopify",
-    })
+    }
+    if not linked:
+        store = _issue_link_code(store.pk)
+        data["code"] = f"{store.link_code[:4]}-{store.link_code[4:]}"
+        data["code_expires_at"] = store.link_code_expires_at
+    return Response(data)
 
 
-@api_view(["GET", "POST"])
+@transaction.atomic
+def _issue_link_code(store_id):
+    """Galiojantis kodas nekeičiamas, kad vartotojas spėtų jį įvesti."""
+    store = ShopifyStore.objects.select_for_update().get(pk=store_id)
+    now = timezone.now()
+    if not store.link_code or store.link_code_expires_at < now + timedelta(minutes=1):
+        store.link_code = "".join(secrets.choice(LINK_CODE_CHARS) for _ in range(8))
+        store.link_code_expires_at = now + LINK_CODE_AGE
+        store.save(update_fields=["link_code", "link_code_expires_at", "updated_at"])
+    return store
+
+
+@api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def link_store(request):
-    """GET ?token= - kokia parduotuvė siejama. POST {token, company_profile_id, import_from} - susieti."""
-    data = request.query_params if request.method == "GET" else request.data
-    try:
-        shop = signing.loads(data.get("token") or "", salt=LINK_SALT, max_age=LINK_MAX_AGE)
-    except signing.BadSignature:
+    """{code, company_profile_id, import_from} - susieja parduotuvę pagal programėlėje rodomą kodą."""
+    attempts_key = f"shopify-link-attempts:{request.user.id}"
+    attempts = cache.get(attempts_key, 0)
+    if attempts >= LINK_ATTEMPTS:
         return Response(
-            {"detail": "Nuoroda nebegalioja. Atidarykite DokSkeno programėlę Shopify ir bandykite dar kartą"},
-            status=status.HTTP_400_BAD_REQUEST,
+            {"detail": "Per daug bandymų. Pabandykite po 15 minučių"}, status=status.HTTP_429_TOO_MANY_REQUESTS,
         )
-    if request.method == "GET":
-        return Response({"shop": shop})
 
+    data = request.data
     profile = get_object_or_404(
         CompanyProfile, pk=data.get("company_profile_id"), user=request.user, archived_at__isnull=True,
     )
     import_from = parse_date(data.get("import_from") or "") or timezone.localdate()
+    code = re.sub(r"[\s-]", "", str(data.get("code") or "")).upper()
 
     with transaction.atomic():
-        store = get_object_or_404(
-            ShopifyStore.objects.select_for_update(), shop_domain=shop, is_installed=True,
-        )
-        if store.user_id and store.user_id != request.user.id:
+        store = ShopifyStore.objects.select_for_update().filter(
+            link_code=code, link_code_expires_at__gt=timezone.now(), is_installed=True,
+        ).first() if code else None
+        if store is None:
+            cache.set(attempts_key, attempts + 1, int(LINK_CODE_AGE.total_seconds()))
             return Response(
-                {"detail": "Ši parduotuvė jau susieta su kita DokSkeno paskyra"},
-                status=status.HTTP_409_CONFLICT,
+                {"code": ["Kodas neteisingas arba nebegalioja. Naują kodą rasite programėlėje Shopify"]},
+                status=status.HTTP_400_BAD_REQUEST,
             )
         store.user = request.user
         store.company_profile = profile
         store.linked_at = timezone.now()
         store.import_from = import_from
         store.scan_from = None
+        store.link_code = store.link_code_expires_at = None
         store.save()
     return Response(ShopifyStoreSerializer(store).data, status=status.HTTP_201_CREATED)
 
@@ -402,10 +421,39 @@ def document_skip(request, pk, doc_id):
 
 # ── Shopify webhook: pašalinimas ir GDPR ────────────────────
 
+def _privacy_request(topic, shop, store, payload):
+    """
+    Pirkėjo duomenys DokSkene yra tik išrašytose sąskaitose, o jas saugoti įpareigoja apskaitos teisės aktai,
+    todėl redact užklausos įvykdomos iš karto. Į žurnalą rašome tik numerius, be el. pašto ir telefono.
+    """
+    orders = payload.get("orders_requested") or payload.get("orders_to_redact") or []
+    is_export = topic == "customers/data_request"
+    ShopifyPrivacyRequest.objects.create(
+        topic=topic, shop_domain=shop,
+        payload={"customer_id": (payload.get("customer") or {}).get("id"), "orders": orders},
+        handled_at=None if is_export else timezone.now(),
+    )
+    logger.warning("[Shopify] privacy request %s from %s", topic, shop)
+
+    support = getattr(settings, "SHOPIFY_SUPPORT_EMAIL", "")
+    if is_export and support:
+        docs = ShopifyDocument.objects.filter(
+            store=store, order_id__in=[str(o) for o in orders], invoice__isnull=False,
+        ).select_related("invoice") if store else []
+        numbers = ", ".join(d.invoice.full_number for d in docs) or "nėra"
+        send_mail(
+            f"Shopify: pirkėjo duomenų užklausa iš {shop}",
+            f"Parduotuvė: {shop}\nUžsakymai: {orders}\nSąskaitos su pirkėjo duomenimis: {numbers}\n\n"
+            "Per 30 dienų persiųskite jas parduotuvės savininkui",
+            None, [support], fail_silently=True,
+        )
+
+
 @csrf_exempt
 @require_POST
 def webhook(request):
-    if not verify_webhook(request.body, request.headers.get("X-Shopify-Hmac-Sha256")):
+    api_key = verify_webhook(request.body, request.headers.get("X-Shopify-Hmac-Sha256"))
+    if api_key is None:
         return HttpResponse(status=401)
 
     topic = request.headers.get("X-Shopify-Topic", "")
@@ -413,20 +461,15 @@ def webhook(request):
     if not SHOP_RE.match(shop):
         return HttpResponse(status=200)
 
+    store = ShopifyStore.objects.filter(shop_domain=shop).first()
     if topic == "app/uninstalled":
-        ShopifyStore.objects.filter(shop_domain=shop).update(
-            is_installed=False, uninstalled_at=timezone.now(), access_token_encrypted="",
-            refresh_token_encrypted="", token_expires_at=None,
-        )
+        # Pašalinus vieną programėlę, kita toje pačioje parduotuvėje turi veikti toliau
+        if store and store_app(store)[0] == api_key:
+            store.is_installed = False
+            store.uninstalled_at = timezone.now()
+            store.access_token_encrypted = store.refresh_token_encrypted = ""
+            store.token_expires_at = store.link_code = store.link_code_expires_at = None
+            store.save()
     elif topic in ("customers/data_request", "customers/redact", "shop/redact"):
-        ShopifyPrivacyRequest.objects.create(
-            topic=topic, shop_domain=shop, payload=json.loads(request.body or b"{}"),
-            handled_at=timezone.now() if topic == "shop/redact" else None,
-        )
-        if topic == "shop/redact":
-            # Prieigos ištrinamos, išrašytos sąskaitos lieka įmonės apskaitoje
-            ShopifyStore.objects.filter(shop_domain=shop, is_installed=False).update(
-                access_token_encrypted="", refresh_token_encrypted="",
-            )
-        logger.warning("[Shopify] privacy request %s from %s", topic, shop)
+        _privacy_request(topic, shop, store, json.loads(request.body or b"{}"))
     return HttpResponse(status=200)

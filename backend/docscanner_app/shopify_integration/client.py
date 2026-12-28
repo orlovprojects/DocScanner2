@@ -34,14 +34,32 @@ def _api_version():
     return getattr(settings, "SHOPIFY_API_VERSION", "2026-10")
 
 
+def _apps():
+    """[(client_id, secret)]. Bandomoji programėlė veikia lygiagrečiai su vieša."""
+    apps = [(settings.SHOPIFY_API_KEY, settings.SHOPIFY_API_SECRET)]
+    if getattr(settings, "SHOPIFY_TEST_API_KEY", ""):
+        apps.append((settings.SHOPIFY_TEST_API_KEY, settings.SHOPIFY_TEST_API_SECRET))
+    return apps
+
+
+def store_app(store):
+    """(client_id, secret). Parduotuvės be įrašyto client_id įdiegtos per bandomąją programėlę."""
+    apps = _apps()
+    return next((a for a in apps if a[0] == store.api_key), apps[-1])
+
+
 def verify_session_token(token):
-    """Patikrina App Bridge sesijos raktą (HS256) ir grąžina parduotuvės domeną."""
+    """Patikrina App Bridge sesijos raktą (HS256). Grąžina (parduotuvės domenas, client_id)."""
     try:
+        audience = jwt.decode(token, options={"verify_signature": False}).get("aud")
+        app = next((a for a in _apps() if a[0] == audience), None)
+        if app is None:
+            raise ShopifyAuthError("Neteisingas Shopify sesijos raktas")
         data = jwt.decode(
             token,
-            settings.SHOPIFY_API_SECRET,
+            app[1],
             algorithms=["HS256"],
-            audience=settings.SHOPIFY_API_KEY,
+            audience=app[0],
             leeway=5,
             options={"require": ["exp", "nbf", "aud", "iss", "dest"]},
         )
@@ -52,21 +70,25 @@ def verify_session_token(token):
     shop = dest.removeprefix("https://")
     if not SHOP_RE.match(shop) or data["iss"] != f"{dest}/admin":
         raise ShopifyAuthError("Neteisingas Shopify sesijos raktas")
-    return shop
+    return shop, app[0]
 
 
 def verify_webhook(body, signature):
-    digest = hmac.new(settings.SHOPIFY_API_SECRET.encode(), body, hashlib.sha256).digest()
-    return hmac.compare_digest(base64.b64encode(digest).decode(), signature or "")
+    """Programėlės, kurios raktu pasirašyta, client_id. None - parašas neteisingas."""
+    for api_key, secret in _apps():
+        digest = hmac.new(secret.encode(), body, hashlib.sha256).digest()
+        if hmac.compare_digest(base64.b64encode(digest).decode(), signature or ""):
+            return api_key
+    return None
 
 
-def _token_request(shop, payload):
+def _token_request(shop, app, payload):
     try:
         resp = requests.post(
             f"https://{shop}/admin/oauth/access_token",
             data={
-                "client_id": settings.SHOPIFY_API_KEY,
-                "client_secret": settings.SHOPIFY_API_SECRET,
+                "client_id": app[0],
+                "client_secret": app[1],
                 **payload,
             },
             headers={"Accept": "application/json"},
@@ -103,15 +125,18 @@ def _save_tokens(store, data):
 
 
 @transaction.atomic
-def install_store(shop, session_token):
+def install_store(shop, session_token, api_key):
     """Sesijos raktą iškeičia į nuolatinę prieigą. Kviečiama atidarius programėlę Shopify."""
     ShopifyStore.objects.get_or_create(shop_domain=shop)
     store = ShopifyStore.objects.select_for_update().get(shop_domain=shop)
     # Raktas galioja valandą. Senesnį nei 5 min. keičiame, kad atsinaujintų suteiktos teisės
     still_valid = store.token_expires_at and store.token_expires_at > timezone.now() + timedelta(minutes=55)
-    if store.is_installed and store.access_token_encrypted and still_valid:
+    if store.is_installed and store.access_token_encrypted and still_valid and store.api_key == api_key:
         return store
-    _save_tokens(store, _token_request(shop, {
+    if store.api_key != api_key:
+        store.api_key = api_key
+        store.save(update_fields=["api_key", "updated_at"])
+    _save_tokens(store, _token_request(shop, store_app(store), {
         "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
         "subject_token": session_token,
         "subject_token_type": "urn:ietf:params:oauth:token-type:id_token",
@@ -134,7 +159,7 @@ def get_access_token(store_id, force=False):
     if not store.refresh_token_encrypted:
         raise ShopifyAuthError("Atidarykite DokSkeno programėlę Shopify paskyroje, kad atnaujintumėte prieigą")
 
-    data = _token_request(store.shop_domain, {
+    data = _token_request(store.shop_domain, store_app(store), {
         "grant_type": "refresh_token",
         "refresh_token": decrypt_value(store.refresh_token_encrypted),
     })

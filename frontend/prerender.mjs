@@ -28,6 +28,7 @@ const routesToPrerender = [
   '/tinklarastis',
   '/susisiekti',
   '/privatumo-politika',
+  '/duomenu-tvarkymo-sutartis',
   '/naudojimo-taisykles',
   '/site-pro',
   '/rivile',

@@ -5,8 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>DokSkenas</title>
-<!-- Įrašykite client_id iš Shopify Dev Dashboard (tas pats, kaip shopify.app.toml) -->
-<meta name="shopify-api-key" content="da92ed93ea083edc4a9a562be0c48dae">
+<!-- Viešos programėlės Client ID -->
+<meta name="shopify-api-key" content="0cb6307b5d57be100aeabe8b7fc101d6">
+<script>
+// Bandomoji programėlė (App URL: /shopify-app/?app=test) naudoja savo Client ID
+var TEST_CLIENT_ID = "";
+if (TEST_CLIENT_ID && new URLSearchParams(location.search).get("app") === "test") {
+  document.querySelector('meta[name="shopify-api-key"]').content = TEST_CLIENT_ID;
+}
+</script>
 <script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>
 <style>
 *{box-sizing:border-box}
@@ -18,8 +25,12 @@ p{margin:0 0 14px}
 ol{margin:0 0 18px;padding-left:20px}
 li{margin-bottom:4px}
 .muted{color:#616161}
-.btn{display:inline-block;padding:8px 14px;border:0;border-radius:8px;background:#303030;color:#fff;font:600 13px/1.4 inherit;font-family:inherit;text-decoration:none;cursor:pointer}
+.code{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin:0 0 6px;padding:16px;border-radius:10px;background:#f7f7f7}
+.code strong{font:600 28px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.06em;user-select:all}
+.btn{display:inline-block;padding:8px 14px;border:0;border-radius:8px;background:#303030;color:#fff;font-family:inherit;font-size:13px;font-weight:600;line-height:1.4;text-decoration:none;cursor:pointer}
 .btn:hover{background:#1a1a1a}
+.btn.light{background:#fff;color:#303030;box-shadow:inset 0 0 0 1px #c9c9c9}
+.btn.light:hover{background:#f7f7f7}
 .btn:focus-visible{outline:2px solid #005bd3;outline-offset:2px}
 </style>
 </head>
@@ -32,8 +43,12 @@ li{margin-bottom:4px}
       loading: "Kraunama...",
       title: "Susiekite parduotuvę su DokSkenu",
       intro: "DokSkenas iš apmokėtų užsakymų sukuria sąskaitas, o iš grąžinimų - kreditines.",
-      steps: ["Paspauskite „Susieti su DokSkenu“", "Prisijunkite prie DokSkeno arba susikurkite paskyrą", "Pasirinkite įmonę, kurios vardu išrašomos sąskaitos"],
-      link: "Susieti su DokSkenu",
+      steps: ["Atidarykite DokSkeną ir pasirinkite „Integracijos“ - „Shopify“", "Įveskite šį kodą ir pasirinkite įmonę"],
+      codeLabel: "Susiejimo kodas",
+      copy: "Kopijuoti",
+      copied: "Nukopijuota",
+      until: "Galioja iki ",
+      share: "Kodą galite nusiųsti ir savo buhalteriui.",
       linked: "Parduotuvė susieta",
       company: "Įmonė: ",
       last: "Paskutinis sinchronizavimas: ",
@@ -47,8 +62,12 @@ li{margin-bottom:4px}
       loading: "Loading...",
       title: "Connect your store to DokSkenas",
       intro: "DokSkenas creates Lithuanian invoices from paid orders and credit notes from refunds.",
-      steps: ["Click \"Connect to DokSkenas\"", "Log in to DokSkenas or create an account", "Choose the company that issues the invoices"],
-      link: "Connect to DokSkenas",
+      steps: ["Open DokSkenas and go to Integracijos - Shopify", "Enter this code and choose your company"],
+      codeLabel: "Connection code",
+      copy: "Copy",
+      copied: "Copied",
+      until: "Valid until ",
+      share: "You can also send this code to your accountant.",
       linked: "Your store is connected",
       company: "Company: ",
       last: "Last sync: ",
@@ -72,8 +91,28 @@ li{margin-bottom:4px}
     Object.keys(attrs || {}).forEach(function (k) { node.setAttribute(k, attrs[k]); });
     return node;
   }
-  function button(text, url) {
-    return el("a", text, { "class": "btn", href: url, target: "_blank", rel: "noopener" });
+  function openButton(url) {
+    return el("a", t.open, { "class": "btn", href: url, target: "_blank", rel: "noopener" });
+  }
+  function copyText(text, source) {
+    return navigator.clipboard.writeText(text).catch(function () {
+      // Naršyklė rėmelyje gali neleisti rašyti į iškarpinę
+      getSelection().selectAllChildren(source);
+      if (!document.execCommand("copy")) throw new Error("copy");
+    });
+  }
+  function codeBox(code) {
+    var box = el("div", "", { "class": "code" });
+    var value = el("strong", code, { "aria-label": t.codeLabel });
+    var copy = el("button", t.copy, { "class": "btn light", type: "button" });
+    copy.onclick = function () {
+      copyText(code, value).then(function () {
+        copy.textContent = t.copied;
+        setTimeout(function () { copy.textContent = t.copy; }, 2000);
+      }, function () {});
+    };
+    box.append(value, copy);
+    return box;
   }
   function show(key, nodes) {
     if (key === shown) return;
@@ -88,12 +127,16 @@ li{margin-bottom:4px}
         el("p", t.company + d.company_name),
         el("p", d.last_sync_at ? t.last + new Date(d.last_sync_at).toLocaleString(locale) : t.never, { "class": "muted" }),
         el("p", t.hint),
-        button(t.open, d.app_url)
+        openButton(d.app_url)
       ];
     } else {
       var list = el("ol");
       t.steps.forEach(function (s) { list.appendChild(el("li", s)); });
-      nodes = [el("h1", t.title), el("p", t.intro), list, button(t.link, d.link_url)];
+      var until = new Date(d.code_expires_at).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+      nodes = [
+        el("h1", t.title), el("p", t.intro), list, codeBox(d.code),
+        el("p", t.until + until + ". " + t.share, { "class": "muted" }), openButton(d.app_url)
+      ];
     }
     show(JSON.stringify(d), nodes);
   }
@@ -105,7 +148,7 @@ li{margin-bottom:4px}
     };
     show("error", [el("p", t.error), retry]);
   }
-  async function load() {
+  async function load(quiet) {
     try {
       var token = await shopify.idToken();
       var r = await fetch("/api/shopify/app/session/", {
@@ -114,17 +157,19 @@ li{margin-bottom:4px}
       if (!r.ok) throw new Error(r.status);
       render(await r.json());
     } catch (e) {
-      fail();
+      if (!quiet) fail();
     }
   }
 
   show("loading", [el("p", t.loading, { "class": "muted" })]);
   load();
-  // Grįžus iš DokSkeno atnaujinama būsena ir susiejimo nuoroda (galioja 30 min.)
+  // Susiejus DokSkene arba pasibaigus kodui puslapis atsinaujina pats
   document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState === "visible") load();
+    if (document.visibilityState === "visible") load(true);
   });
-  setInterval(load, 20 * 60 * 1000);
+  setInterval(function () {
+    if (document.visibilityState === "visible") load(true);
+  }, 20000);
 })();
 </script>
 </body>

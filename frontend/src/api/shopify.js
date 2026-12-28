@@ -1,10 +1,12 @@
 import { api } from "./endpoints";
 
+// Programėlės puslapis Shopify App Store. Kol tuščia, įdiegimo mygtukas nerodomas
+export const SHOPIFY_APP_URL = "";
+
 const store = (id) => `/shopify/stores/${id}/`;
 const data = (promise) => promise.then((r) => r.data);
 
 export const shopifyApi = {
-  linkInfo: (token) => data(api.get("/shopify/link/", { params: { token } })),
   link: (body) => data(api.post("/shopify/link/", body)),
   stores: () => data(api.get("/shopify/stores/")),
   update: (id, body) => data(api.patch(store(id), body)),

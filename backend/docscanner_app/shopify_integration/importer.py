@@ -1,7 +1,6 @@
 """Shopify užsakymai ir grąžinimai -> išrašytos SF ir kreditinės."""
 import hashlib
 import logging
-import re
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -15,6 +14,7 @@ from ..models import (
     InvoiceSettings, Product,
 )
 from . import mapper
+from .buyer_vat import buyer_countries, find_candidates
 from .client import ShopifyAuthError, ShopifyError, graphql
 from .mapper import Review
 from .payments import create_payments
@@ -212,20 +212,6 @@ def payer_status(store, on_date):
     return payer, code if payer else ""
 
 
-def buyer_vat_code(order, attribute):
-    """PVM kodas iš papildomų užsakymo laukų."""
-    from ..validators.vat_code_sanitizer import sanitize_vat_code
-
-    for a in order["customAttributes"]:
-        key = (a["key"] or "").strip().lower()
-        match = key == attribute.strip().lower() if attribute.strip() else re.search(r"\b(pvm|vat)\b", key)
-        if match:
-            code = sanitize_vat_code(a["value"])
-            if code:
-                return code
-    return ""
-
-
 def _address_text(a):
     if not a:
         return ""
@@ -272,8 +258,9 @@ def _person_counterparty(store, fields):
     )
 
 
-def vat_context(store, order, lines, is_payer, vat_code):
-    """(taisyklės PVM skaičiavimui, VIES būsena)"""
+def vat_context(store, order, lines, is_payer):
+    """(taisyklės PVM skaičiavimui, pirkėjo PVM kodas, VIES būsena)"""
+    candidates = find_candidates(order, own_codes=(store.former_vat_code, store.company_profile.vat_code))
     ctx = mapper.VatContext(
         is_payer=is_payer,
         country=mapper.vat_country(order, store.vat_country_source),
@@ -294,15 +281,31 @@ def vat_context(store, order, lines, is_payer, vat_code):
     if inv_settings and inv_settings.default_vat_percent:
         ctx.default_rate = Decimal(inv_settings.default_vat_percent).normalize()
 
-    vat_status = ""
-    if vat_code and (is_payer or ctx.oss) and ctx.country in mapper.EU_COUNTRIES and ctx.country != "LT":
-        from ..validators.vat_validator import validate_vat
+    needs_vies = (is_payer or ctx.oss) and ctx.country in mapper.EU_COUNTRIES and ctx.country != "LT"
+    if not needs_vies:
+        # PVM nuo kodo nepriklauso, į sąskaitą rašome tik aiškiai pirkėjo kodą
+        countries = buyer_countries(order)
+        code = next((c.code for c in candidates if c.explicit or c.code[:2] in countries), "")
+        return ctx, code, ""
 
-        vat_status = validate_vat(vat_code, ctx.country)["status"]
+    from ..validators.vat_validator import validate_vat
+
+    bad, unavailable = ("", ""), False
+    for c in candidates:
+        vat_status = validate_vat(c.code, ctx.country)["status"]
+        if vat_status == "valid":
+            if c.code.startswith("LT"):
+                ctx.oss = False                 # Lietuvos įmonė: ne OSS, bet ir ne 0 %
+            else:
+                ctx.buyer_vat_valid = True
+            return ctx, c.code, vat_status
         if vat_status == "unavailable":
-            raise Review("Nepavyko patikrinti pirkėjo PVM kodo VIES sistemoje, bandykite vėliau")
-        ctx.buyer_vat_valid = vat_status == "valid"
-    return ctx, vat_status
+            unavailable = True
+        elif c.explicit and not bad[0]:
+            bad = (c.code, vat_status)
+    if unavailable:
+        raise Review("Nepavyko patikrinti pirkėjo PVM kodo VIES sistemoje, bandykite vėliau")
+    return ctx, *bad
 
 
 # ────────────────────────────────────────────────────────────
@@ -475,8 +478,7 @@ def compute_sale(store, order, date):
         return None
 
     is_payer, seller_vat = payer_status(store, date)
-    vat_code = buyer_vat_code(order, store.buyer_vat_attribute)
-    ctx, vat_status = vat_context(store, order, lines, is_payer, vat_code)
+    ctx, vat_code, vat_status = vat_context(store, order, lines, is_payer)
     if not is_payer and ctx.oss:
         # Registruotis OSS gali ir ne PVM mokėtojas: tada PVM yra tik pardavimuose kitų ES šalių gyventojams
         if not ctx.country:
