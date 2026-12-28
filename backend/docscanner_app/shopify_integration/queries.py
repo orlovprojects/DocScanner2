@@ -15,7 +15,9 @@ class OrderNotFound(ShopifyError):
 _MONEY = "{ presentmentMoney { amount currencyCode } }"
 
 _LIGHT = f"""
-  id name createdAt processedAt test displayFinancialStatus
+  id name createdAt processedAt test edited displayFinancialStatus
+  totalReceivedSet {_MONEY}
+  totalOutstandingSet {_MONEY}
   transactions(first: 5) {{ kind status processedAt }}
   refunds(first: 10) {{ id createdAt totalRefundedSet {_MONEY} }}
 """
@@ -59,6 +61,7 @@ query Order($id: ID!, $after: String) {{
     totalPriceSet {_MONEY}
     currentTotalPriceSet {_MONEY}
     totalRefundedSet {_MONEY}
+    totalReceivedSet {_MONEY}
     totalTipReceivedSet {_MONEY}
     originalTotalDutiesSet {_MONEY}
     note poNumber

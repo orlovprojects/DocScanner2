@@ -104,12 +104,19 @@ def _light_orders(store, date_from=None, date_to=None):
                 yield o
 
 
+def sale_docs(store, order_id):
+    """Užsakymo sąskaitos: pirminė ir papildomos."""
+    return list(store.documents.filter(
+        company_profile_id=store.company_profile_id, order_id=order_id, kind__in=["order", "edit"], status="created",
+    ).select_related("invoice").order_by("id"))
+
+
 def discover(store, date_from=None, date_to=None):
     """
     Dokumentai, kuriuos reikia sukurti, chronologine tvarka:
     [{"kind", "id", "order_id", "order_name", "at", "review"}]
 
-    Laikotarpis (abi datos imtinai) taikomas dokumento datai: užsakymui - apmokėjimo,
+    Laikotarpis (abi datos imtinai) taikomas dokumento datai: užsakymui ir papildymui - apmokėjimo,
     grąžinimui - grąžinimo. Be laikotarpio imama viskas nuo store.import_from.
     """
     first_day = date_from or store.import_from
@@ -123,6 +130,21 @@ def discover(store, date_from=None, date_to=None):
         for d in store.documents.filter(company_profile_id=store.company_profile_id)
         .only("kind", "shopify_id", "status")
     }
+
+    def addition(o, order_id, paid):
+        """Užsakymas papildytas ir primokėtas jau po sąskaitos išrašymo."""
+        if not o["edited"] or mapper.money(o["totalOutstandingSet"]) > 0 or not in_period(paid):
+            return None
+        received = mapper.money(o["totalReceivedSet"])
+        key = f"{order_id}-{received:.2f}"
+        status = known.get(("edit", key))
+        if status in ("created", "skipped"):
+            return None
+        invoiced = sum(
+            (l["gross"] for d in sale_docs(store, order_id) for l in mapper.load_lines(d.lines)), Decimal("0"),
+        )
+        return {"kind": "edit", "id": key, "at": paid, "review": status == "review"} if received > invoiced else None
+
     events = []
     for o in _light_orders(store, date_from, date_to):
         if o["test"] or o["displayFinancialStatus"] not in mapper.PAID_STATUSES:
@@ -133,6 +155,8 @@ def discover(store, date_from=None, date_to=None):
         status = known.get(("order", order_id))
         if in_period(paid) and status not in ("created", "skipped"):
             events.append({**base, "kind": "order", "id": order_id, "at": paid, "review": status == "review"})
+        elif status == "created" and (event := addition(o, order_id, paid)):
+            events.append({**base, **event})
 
         for r in o["refunds"]:
             rid = legacy_id(r["id"])
@@ -251,6 +275,16 @@ def buyer_fields(order, vat_code, vat_status, language="lt"):
         raw = "|".join([(known or text("person", "lt")).upper(), (main.get("zip") or "").upper(), fields["buyer_country_iso"]])
         fields["buyer_id_programoje"] = f"S{int(hashlib.sha256(raw.encode()).hexdigest(), 16) % 10**9:09d}"
     return fields
+
+
+BUYER_AUTO = (
+    "buyer_name", "buyer_name_normalized", "buyer_vat_code", "buyer_vat_val", "buyer_address", "buyer_country",
+    "buyer_country_iso", "buyer_delivery_address", "buyer_is_person", "buyer_id_programoje",
+)
+
+
+def buyer_snapshot(invoice):
+    return {f: getattr(invoice, f) for f in BUYER_AUTO}
 
 
 def _person_counterparty(store, fields):
@@ -481,9 +515,10 @@ def _vat_note(lines, ctx, language):
     return ""
 
 
-def compute_sale(store, order, date):
+def compute_sale(store, order, date, lines=None, base=None):
     """Sąskaitos eilutės, PVM ir tipas pagal dabartinius nustatymus. None, jei sąskaitos nereikia."""
-    lines = mapper.order_lines(order, store.invoice_language)
+    if lines is None:
+        lines = mapper.order_lines(order, store.invoice_language)
     if sum((l["gross"] for l in lines), Decimal("0")) == 0:
         return None
 
@@ -516,18 +551,24 @@ def compute_sale(store, order, date):
         "seller_vat_code": seller_vat,
         "vat_code": vat_code,
         "vat_status": vat_status,
-        "note": _vat_note(lines, ctx, store.invoice_language),
+        "note": "\n".join(filter(None, [
+            f"{text('addition', store.invoice_language)} {base.full_number}" if base else "",
+            _vat_note(lines, ctx, store.invoice_language),
+        ])),
         "language": store.invoice_language,
         "bad_vat_code": bad_vat_code,
     }
 
 
-def create_invoice(store, order):
-    """(Invoice, eilutės, įspėjimai) arba (None, [], []), kai sąskaitos nereikia."""
+def create_invoice(store, order, lines=None, base=None):
+    """
+    (Invoice, eilutės, įspėjimai) arba (None, [], []), kai sąskaitos nereikia.
+    lines ir base - tik papildomai sąskaitai: ką papildė ir kurią sąskaitą.
+    """
     from ..serializers import _seller_from_profile
 
     date = local_date(paid_at(order))
-    sale = compute_sale(store, order, date)
+    sale = compute_sale(store, order, date, lines, base)
     if sale is None:
         return None, [], []
     lines = sale["lines"]
@@ -564,6 +605,39 @@ def create_invoice(store, order):
     return invoice, lines, sale["warnings"]
 
 
+def create_addition(store, order):
+    """Sąskaita prekėms, kuriomis užsakymas papildytas po pirminės sąskaitos."""
+    docs = sale_docs(store, legacy_id(order["id"]))
+    base = next((d.invoice for d in docs if d.kind == "order"), None)
+    if base is None or base.status == "cancelled":
+        raise Review("Užsakymas papildytas, bet jo pirminės sąskaitos DokSkene nėra arba ji anuliuota")
+    invoiced = mapper.merge_lines(mapper.load_lines(d.lines) for d in docs)
+    lines = mapper.addition_lines(order, invoiced, store.invoice_language)
+    if not lines:
+        return None, [], []
+    return create_invoice(store, order, lines, base)
+
+
+def sale_payments(order, invoice, is_addition):
+    """Pirkėjo mokėjimai. Papildymui - tik naujausi, kiek jų reikia jo sumai."""
+    if not is_addition:
+        return order["transactions"]
+    left, out = invoice.amount_with_vat, []
+    paid = [t for t in order["transactions"] if t["kind"] in ("SALE", "CAPTURE") and t["status"] == "SUCCESS"]
+    for t in sorted(paid, key=lambda t: t["processedAt"] or "", reverse=True):
+        if left <= 0:
+            break
+        out.append(t)
+        left -= mapper.money(t["amountSet"])
+    return out
+
+
+def credit_reference(invoices):
+    """(numeriai, data) kreditinės pastabai."""
+    *first, last = invoices
+    return ", ".join([*(f"{i.full_number} ({i.invoice_date})" for i in first), last.full_number]), str(last.invoice_date)
+
+
 def create_credit(store, order, refund):
     """(kreditinė, eilutės, įspėjimai) arba (None, [], []), kai kreditinės nereikia."""
     from ..utils.invoice_i18n import credit_note_text, get_lang
@@ -573,17 +647,23 @@ def create_credit(store, order, refund):
     )
     if all_docs.filter(kind="order", status="skipped").exists():
         return None, [], []
-    docs = all_docs.filter(status="created")
-    sale = docs.filter(kind="order").select_related("invoice").first()
-    if sale is None or sale.invoice is None:
+    docs = sale_docs(store, legacy_id(order["id"]))
+    if not any(d.kind == "order" and d.invoice for d in docs):
         raise Review("Šio užsakymo sąskaitos DokSkene nėra - pirma importuokite laikotarpį, kai jis apmokėtas")
-    original = sale.invoice
-    if original.status == "cancelled":
-        raise Review(f"Sąskaita {original.full_number} anuliuota")
+    invoices, sold, credited = mapper.credit_basis(
+        refund,
+        [(d.invoice, mapper.load_lines(d.lines)) for d in docs if d.invoice],
+        [
+            (d.invoice.source_invoice_id if d.invoice else None, mapper.load_lines(d.lines))
+            for d in all_docs.filter(kind="refund", status="created").select_related("invoice")
+        ],
+    )
+    original = invoices[0]
+    for i in invoices:
+        if i.status == "cancelled":
+            raise Review(f"Sąskaita {i.full_number} anuliuota")
 
-    sold = mapper.load_lines(sale.lines)
-    credited = [l for d in docs.filter(kind="refund") for l in mapper.load_lines(d.lines)]
-    lines = mapper.refund_lines(refund, sold, credited)
+    lines = mapper.refund_lines(refund, sold, credited, original.language)
     if not lines:
         return None, [], []
 
@@ -602,7 +682,7 @@ def create_credit(store, order, refund):
         currency=original.currency,
         language=original.language,
         pvm_tipas=original.pvm_tipas,
-        note=credit_note_text(get_lang(original), original.full_number, str(original.invoice_date)),
+        note=credit_note_text(get_lang(original), *credit_reference(invoices)),
     )
     _create_lines(credit, lines, -1)
     _finish(store, credit, -sum(l["gross"] for l in lines))
@@ -637,6 +717,13 @@ def import_event(store, event, order):
 
             if event["kind"] == "order":
                 invoice, lines, warnings = create_invoice(store, order)
+            elif event["kind"] == "edit":
+                # Užsakymas pasikeitė dar kartą: ankstesnė neužbaigta būsena nebegalioja
+                ShopifyDocument.objects.filter(
+                    store=store, company_profile_id=store.company_profile_id, kind="edit",
+                    order_id=event["order_id"], status="review",
+                ).exclude(shopify_id=event["id"]).delete()
+                invoice, lines, warnings = create_addition(store, order)
             else:
                 refund = next((r for r in order["refunds"] if legacy_id(r["id"]) == event["id"]), None)
                 if refund is None:
@@ -658,8 +745,9 @@ def import_event(store, event, order):
             paid = False
             try:
                 with transaction.atomic():
-                    if event["kind"] == "order":
-                        paid = create_payments(store, invoice, order["transactions"], ("SALE", "CAPTURE"), VILNIUS)
+                    if event["kind"] != "refund":
+                        transactions = sale_payments(order, invoice, event["kind"] == "edit")
+                        paid = create_payments(store, invoice, transactions, ("SALE", "CAPTURE"), VILNIUS)
                     else:
                         paid = create_payments(
                             store, invoice, refund["transactions"]["nodes"], ("REFUND",), VILNIUS,
@@ -672,7 +760,7 @@ def import_event(store, event, order):
             _charge(store.user_id, event["order_name"], invoice)
             doc, _ = ShopifyDocument.objects.update_or_create(**key, defaults={
                 **base, "status": "created", "reason": "", "warnings": warnings, "invoice": invoice,
-                "lines": mapper.dump_lines(lines), "credits_used": CREDIT_COST,
+                "lines": mapper.dump_lines(lines), "buyer": buyer_snapshot(invoice), "credits_used": CREDIT_COST,
             })
     except Review as e:
         doc, _ = ShopifyDocument.objects.update_or_create(
@@ -684,7 +772,7 @@ def import_event(store, event, order):
         # Jei mokėjimas jau yra banko ar PayPal išraše - susiejam
         try:
             with transaction.atomic():
-                if event["kind"] == "order":
+                if event["kind"] != "refund":
                     from ..utils.payment_invoice_matching import match_invoice_on_transfer
                     match_invoice_on_transfer(invoice)
                 else:

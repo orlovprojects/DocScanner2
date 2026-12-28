@@ -118,7 +118,7 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
 
   const exported = preview?.exported || 0;
   const recalcTotal = preview ? (preview.documents || 0) + (includeExported ? exported : 0) : 0;
-  const total = !preview ? 0 : recalc ? recalcTotal : preview.orders + preview.refunds;
+  const total = !preview ? 0 : recalc ? recalcTotal : preview.orders + preview.refunds + (preview.additions || 0);
   const short = !recalc && Boolean(preview) && total > 0 && !preview.enough;
   const nothing = recalc ? total === 0 && !exported && !preview?.skipped?.length : total === 0;
 
@@ -197,6 +197,7 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
               {preview && !recalc && total > 0 && (
                 <>
                   <Row label="Nauji užsakymai" value={preview.orders} />
+                  {preview.additions > 0 && <Row label="Papildyti užsakymai" value={preview.additions} />}
                   <Row label="Grąžinimai" value={preview.refunds} />
                   <Row label={`Reikia kreditų (po ${credits(preview.credit_cost)})`} value={credits(preview.credits_needed)} strong />
                   <Row
@@ -210,6 +211,11 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
               {error && <Alert severity="error" sx={{ my: 1 }}>{error}</Alert>}
             </Box>
 
+            {recalc && (
+              <Typography variant="caption" color="text.secondary" component="p" sx={{ mt: 1.5 }}>
+                Taikomi dabartiniai nustatymai ir naujausi pirkėjo duomenys iš Shopify. Ką pakeitėte patys, lieka
+              </Typography>
+            )}
             {recalc && exported > 0 && (
               <FormControlLabel
                 sx={{ mt: 1.5 }}

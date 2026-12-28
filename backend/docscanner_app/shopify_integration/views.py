@@ -304,6 +304,7 @@ def sync_preview(request, pk):
         "date_to": date_to,
         "orders": sum(e["kind"] == "order" for e in events),
         "refunds": sum(e["kind"] == "refund" for e in events),
+        "additions": sum(e["kind"] == "edit" for e in events),
         "review": sum(e["review"] for e in events),
         "credit_cost": importer.CREDIT_COST,
         "credits_needed": cost,

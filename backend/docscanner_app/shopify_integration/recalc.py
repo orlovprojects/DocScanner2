@@ -1,8 +1,8 @@
 """
 Sukurtų sąskaitų perskaičiavimas pagal naujus nustatymus. Kreditų nekainuoja.
 
-SF ir visos jos kreditinės keičiamos kartu arba nekeičiamos visai. Bendra suma, data, pirkėjas ir
-apmokėjimai lieka tie patys, keičiasi tik automatiškai įrašytų tekstų kalba. Numeris keičiasi tik tada, kai nustatymuose parinkta kita serija.
+SF ir visos jos kreditinės keičiamos kartu arba nekeičiamos visai. Bendra suma, data ir
+apmokėjimai lieka tie patys. Pirkėjo duomenys atnaujinami pagal Shopify, išskyrus tuos, kuriuos vartotojas pakeitė pats. Numeris keičiasi tik tada, kai nustatymuose parinkta kita serija.
 """
 import logging
 import re
@@ -182,15 +182,17 @@ def _rewrite(store, doc, values, lines, sign, prefix, freed):
     importer._finish(store, invoice, sign * total, strict=True)
 
     doc.lines = dumped
-    doc.save(update_fields=["lines", "updated_at"])
+    doc.save(update_fields=["lines", "buyer", "updated_at"])
     return True
 
 
-def _recreate(store, doc, order, refund=None):
+def _recreate(store, doc, order, refund=None, lines=None, base=None):
     """Sąskaita buvo ištrinta - sukuriama iš naujo."""
     if refund is None:
-        invoice, lines, warnings = importer.create_invoice(store, order)
-        transactions, kinds = order["transactions"], ("SALE", "CAPTURE")
+        invoice, lines, warnings = importer.create_invoice(store, order, lines, base)
+        if invoice is None:
+            raise Review("Šiam užsakymui sąskaita nebereikalinga")
+        transactions, kinds = importer.sale_payments(order, invoice, base is not None), ("SALE", "CAPTURE")
     else:
         invoice, lines, warnings = importer.create_credit(store, order, refund)
         transactions, kinds = refund["transactions"]["nodes"], ("REFUND",)
@@ -198,7 +200,8 @@ def _recreate(store, doc, order, refund=None):
         raise Review("Šiam užsakymui sąskaita nebereikalinga")
     importer.create_payments(store, invoice, transactions, kinds, importer.VILNIUS)
     doc.invoice, doc.lines, doc.warnings = invoice, mapper.dump_lines(lines), warnings
-    doc.save(update_fields=["invoice", "lines", "warnings", "updated_at"])
+    doc.buyer = importer.buyer_snapshot(invoice)
+    doc.save(update_fields=["invoice", "lines", "warnings", "buyer", "updated_at"])
 
 
 # Pirkėjo laukai, kurių tekstas priklauso nuo sąskaitos kalbos
@@ -215,16 +218,38 @@ def _buyer_texts(order, invoice, language):
     }
 
 
+def _buyer_values(store, doc, new):
+    """Nauji pirkėjo duomenys tuose laukuose, kurių vartotojas nekeitė."""
+    invoice, saved = doc.invoice, doc.buyer
+    values = {f: new[f] for f in importer.BUYER_AUTO if getattr(invoice, f) == saved.get(f)}
+    for main, extra in (("buyer_vat_code", "buyer_vat_val"), ("buyer_name", "buyer_name_normalized")):
+        if main not in values:
+            values.pop(extra, None)
+    doc.buyer = {**saved, **values}
+
+    if any(f in values and values[f] != getattr(invoice, f) for f in ("buyer_name", "buyer_vat_code", "buyer_id_programoje")):
+        # Kitas pirkėjas - kita kortelė. Įmonės kortelę suranda importer._finish
+        is_person = values.get("buyer_is_person", invoice.buyer_is_person)
+        values["buyer_counterparty"] = importer._person_counterparty(store, new) if is_person else None
+    return values
+
+
 def _sale_values(store, doc, order, sale):
     invoice = doc.invoice
     values = {k: sale[k] for k in ("invoice_type", "pvm_tipas", "seller_vat_code", "language")}
-    values.update(_buyer_texts(order, invoice, sale["language"]))
     if any(sale["discount"].values()) or invoice.invoice_discount_with_vat:
         values.update(sale["discount"])
     # Pastabą keičiame tik jei ji automatinė
-    auto = ("Shopify užsakymas #", *TEXTS["export"].values(), *TEXTS["eu_company"].values())
+    auto = ("Shopify užsakymas #", *TEXTS["addition"].values(), *TEXTS["export"].values(), *TEXTS["eu_company"].values())
     if all(row.startswith(auto) for row in (invoice.note or "").split("\n") if row):
         values["note"] = sale["note"]
+    if doc.buyer:
+        new = importer.buyer_fields(order, sale["vat_code"], sale["vat_status"], sale["language"])
+        values.update(_buyer_values(store, doc, new))
+        return values
+
+    # Sąskaitos, sukurtos iki pirkėjo duomenų saugojimo
+    values.update(_buyer_texts(order, invoice, sale["language"]))
     if sale["vat_code"] and sale["vat_code"] != invoice.buyer_vat_code:
         values.update(importer.buyer_fields(order, sale["vat_code"], sale["vat_status"], sale["language"]))
     elif sale["bad_vat_code"] and sale["bad_vat_code"] == invoice.buyer_vat_code:
@@ -234,24 +259,29 @@ def _sale_values(store, doc, order, sale):
 
 def recalc_group(store, docs, order, freed):
     """Pakeistų dokumentų skaičius. Viskas vienoje transakcijoje."""
-    sale_doc, refunds = docs[0], docs[1:]
-    changed = 0
-    if sale_doc.invoice is None:
-        _recreate(store, sale_doc, order)
-        changed += 1
-    else:
-        sale = importer.compute_sale(store, order, sale_doc.invoice.invoice_date)
-        if sale is None:
-            raise Review("Užsakymas Shopify pasikeitė, suma nebesutampa")
-        values = _sale_values(store, sale_doc, order, sale)
-        changed += _rewrite(store, sale_doc, values, sale["lines"], 1, store.sf_series, freed)
-        sale_doc.warnings = sale["warnings"]
-        sale_doc.save(update_fields=["warnings"])
+    sales = [d for d in docs if d.kind != "refund"]
+    changed, bases, credits = 0, [], []
+    for doc in sales:
+        base = sales[0].invoice if doc.kind == "edit" else None
+        lines = None
+        if order["edited"]:
+            # Užsakymas galėjo pasikeisti po sąskaitos išrašymo, todėl jos kiekiai ir sumos lieka
+            lines = mapper.invoiced_lines(order, mapper.load_lines(doc.lines), store.invoice_language)
+        if doc.invoice is None:
+            _recreate(store, doc, order, lines=lines, base=base)
+            changed += 1
+        else:
+            sale = importer.compute_sale(store, order, doc.invoice.invoice_date, lines, base)
+            if sale is None:
+                raise Review("Užsakymas Shopify pasikeitė, suma nebesutampa")
+            values = _sale_values(store, doc, order, sale)
+            changed += _rewrite(store, doc, values, sale["lines"], 1, store.sf_series, freed)
+            doc.warnings = sale["warnings"]
+            doc.save(update_fields=["warnings"])
+        bases.append((doc.invoice, mapper.load_lines(doc.lines)))
 
-    original = sale_doc.invoice
-    sold, credited = mapper.load_lines(sale_doc.lines), []
     raw = {legacy_id(r["id"]): r for r in order["refunds"]}
-    for doc in refunds:
+    for doc in (d for d in docs if d.kind == "refund"):
         refund = raw.get(doc.shopify_id)
         if refund is None:
             raise Review("Grąžinimas Shopify nerastas")
@@ -261,17 +291,26 @@ def recalc_group(store, docs, order, freed):
         else:
             from ..utils.invoice_i18n import credit_note_text, get_lang
 
-            lines = mapper.refund_lines(refund, sold, credited)
+            invoices, sold, credited = mapper.credit_basis(refund, bases, credits)
+            original = invoices[0]
+            lines = mapper.refund_lines(refund, sold, credited, original.language)
             values = {
                 "invoice_type": "kreditine",
                 "pvm_tipas": original.pvm_tipas,
                 "language": original.language,
-                **_buyer_texts(order, doc.invoice, original.language),
-                "note": credit_note_text(get_lang(original), original.full_number, str(original.invoice_date)),
-                **{f: getattr(original, f) for f in ("seller_vat_code", "buyer_vat_code", "buyer_vat_val")},
+                "source_invoice_id": original.id,
+                "note": credit_note_text(get_lang(original), *importer.credit_reference(invoices)),
+                "seller_vat_code": original.seller_vat_code,
             }
+            if doc.buyer:
+                values.update(_buyer_values(store, doc, importer.buyer_snapshot(original)))
+            else:
+                values.update(
+                    _buyer_texts(order, doc.invoice, original.language),
+                    buyer_vat_code=original.buyer_vat_code, buyer_vat_val=original.buyer_vat_val,
+                )
             changed += _rewrite(store, doc, values, lines, -1, store.credit_series, freed)
-        credited += mapper.load_lines(doc.lines)
+        credits.append((doc.invoice.source_invoice_id, mapper.load_lines(doc.lines)))
     return changed
 
 

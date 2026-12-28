@@ -182,7 +182,7 @@ function ReviewList({ store, refreshKey }) {
         >
           <Box sx={{ flex: 1, minWidth: 0 }}>
             <Typography sx={{ fontSize: 14, fontWeight: 600, color: C.text }}>
-              {doc.order_name} {doc.kind === "refund" && "(grąžinimas)"}
+              {doc.order_name} {doc.kind === "refund" && "(grąžinimas)"}{doc.kind === "edit" && "(papildymas)"}
             </Typography>
             <Typography sx={{ ...hint, overflowWrap: "anywhere" }}>{doc.reason}</Typography>
           </Box>

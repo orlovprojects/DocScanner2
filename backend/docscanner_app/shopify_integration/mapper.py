@@ -206,6 +206,113 @@ def order_lines(order, language="lt"):
     return [l for l in lines if not l["gift_card"] and l["qty"] and (l["gross"] or l["discount"])]
 
 
+def take(raw, qty, gross):
+    """Dalis užsakymo eilutės: qty vienetų už gross. Nuolaidos dalis lieka tokia pati."""
+    before = cents((raw["gross"] + raw["discount"]) * qty / raw["qty"])
+    discount = max(before - gross, ZERO)
+    share = raw["order_discount"] / raw["discount"] if raw["discount"] else ZERO
+    return {**raw, "qty": qty, "gross": gross, "discount": discount, "order_discount": cents(discount * share)}
+
+
+def invoiced_lines(order, saved, language="lt"):
+    """Jau išrašytos sąskaitos eilutės su dabartiniais užsakymo duomenimis. Kiekiai ir sumos nesikeičia."""
+    raw = {l["key"]: l for l in order_lines(order, language)}
+    return [
+        take(raw[l["key"]], l["qty"], l["gross"]) if l["key"] in raw
+        else {**l, "gift_card": False, "taxable": True, "discount": ZERO, "order_discount": ZERO, "order_rate": None}
+        for l in saved
+    ]
+
+
+def merge_lines(groups, same_rate=False):
+    """Kelių sąskaitų to paties užsakymo eilutės kartu."""
+    out = {}
+    for l in (l for lines in groups for l in lines):
+        old = out.get(l["key"])
+        if old is None:
+            out[l["key"]] = dict(l)
+            continue
+        if same_rate and old["rate"] != l["rate"]:
+            raise Review("Ta pati prekė sąskaitose yra su skirtingu PVM tarifu")
+        for name in ("qty", "gross", "order_discount"):
+            old[name] += l[name]
+    return list(out.values())
+
+
+def addition_lines(order, invoiced, language="lt"):
+    """
+    Kuo užsakymas papildytas po sąskaitos išrašymo. Tuščia, jei papildomai parduota nieko.
+
+    invoiced - visų ankstesnių šio užsakymo sąskaitų eilutės (merge_lines)
+    """
+    lines = order_lines(order, language)
+    before = {l["key"]: l for l in invoiced}
+    total = sum((l["gross"] for l in lines), ZERO) - sum((l["gross"] for l in invoiced), ZERO)
+    if total <= 0:
+        return []
+
+    now = {l["key"]: l["qty"] for l in lines}
+    if any(now.get(k, 0) < l["qty"] for k, l in before.items() if not k.startswith("correction")):
+        raise Review("Užsakyme pakeistos prekės, kurios jau yra sąskaitoje. Išrašykite kreditinę ir naują sąskaitą patys")
+
+    added = []
+    for l in lines:
+        old = before.get(l["key"])
+        if old is None:
+            added.append(l)
+        elif l["qty"] > old["qty"]:
+            added.append(take(l, l["qty"] - old["qty"], max(l["gross"] - old["gross"], ZERO)))
+
+    found = sum((l["gross"] for l in added), ZERO)
+    if not found:
+        main = max(lines, key=lambda l: l["gross"])
+        return [{
+            **main, "key": f"correction-{total}", "sku": "", "title": text("correction", language), "shipping": False,
+            "qty": 1, "gross": total, "discount": ZERO, "order_discount": ZERO,
+        }]
+    if found != total:
+        # Redaguojant Shopify persiskirsto nuolaidą ir tarp senų eilučių
+        added = [l for l in added if l["gross"]]
+        added = [take(l, l["qty"], g) for l, g in zip(added, allocate(total, [l["gross"] for l in added]))]
+    return added
+
+
+def credit_basis(refund, bases, credits):
+    """
+    Kurias sąskaitas tikslina grąžinimas: (sąskaitos, jų eilutės, jau grąžintos eilutės).
+
+    bases   - [(sąskaita, eilutės)] pirminė ir papildomos
+    credits - [(tikslinamos sąskaitos id, eilutės)]
+    """
+    everything = [l for _src, lines in credits for l in lines]
+    if len(bases) == 1:
+        return [bases[0][0]], bases[0][1], everything
+
+    amount, _pending = refund_money(refund)
+    want = {}
+    for rl in _nodes(refund["refundLineItems"]):
+        if not rl["lineItem"]["isGiftCard"]:
+            key = rl["lineItem"]["id"].rsplit("/", 1)[-1]
+            want[key] = want.get(key, 0) + rl["quantity"]
+
+    fits, mixed = None, False
+    for invoice, lines in bases:
+        own = [l for src, ls in credits if src == invoice.id for l in ls]
+        left = {l["key"]: l["qty"] for l in lines}
+        for l in own:
+            if not l["key"].startswith("correction"):
+                left[l["key"]] = left.get(l["key"], 0) - l["qty"]
+        rest = sum((l["gross"] for l in lines), ZERO) - sum((l["gross"] for l in own), ZERO)
+        if rest < 0 or any(q < 0 for q in left.values()):
+            mixed = True    # ankstesnė kreditinė jau apėmė kelias sąskaitas
+        elif fits is None and rest >= amount and all(left.get(k, 0) >= q for k, q in want.items()):
+            fits = ([invoice], lines, own)
+    if fits and not mixed:
+        return fits
+    used = [inv for inv, lines in bases if any(l["key"] in want for l in lines)]
+    return used or [inv for inv, _lines in bases], merge_lines((lines for _inv, lines in bases), same_rate=True), everything
+
+
 def vat_country(order, source):
     """Šalis PVM: pagal nustatymą, o jei to adreso nėra - pagal kitą."""
     ship, bill = order.get("shippingAddress") or {}, order.get("billingAddress") or {}
@@ -277,7 +384,7 @@ def finish_line(l):
     return l
 
 
-def refund_lines(refund, sold, credited):
+def refund_lines(refund, sold, credited, language="lt"):
     """
     Kreditinės eilutės. Suma visada lygi realiai grąžintiems pinigams:
       - grąžinta mažiau nei prekių vertė (pvz. išskaičiuotas mokestis) - eilutės mažinamos proporcingai
@@ -322,6 +429,13 @@ def refund_lines(refund, sold, credited):
 
     items_total = sum((l["gross"] for l in lines), ZERO)
     rest = amount - items_total
+    if 0 < rest <= CENT * sum(l["qty"] for l in lines):
+        # Vieneto kainos apvalinimas
+        for l in lines:
+            part = min(rest, left_gross(by_key[l["key"]]) - l["gross"])
+            if part > 0:
+                l["gross"] += part
+                rest -= part
     if rest < 0:
         for l, part in zip(lines, allocate(amount, [l["gross"] for l in lines])):
             l["gross"] = part
@@ -342,7 +456,7 @@ def refund_lines(refund, sold, credited):
                 if part > 0:
                     main = max(group, key=lambda s: s["gross"])
                     lines.append({
-                        "key": f"correction-{rate:f}", "sku": "", "title": "Kainos korekcija",
+                        "key": f"correction-{rate:f}", "sku": "", "title": text("correction", language),
                         "kind": main["kind"], "shipping": main["shipping"], "qty": 1,
                         "gross": part, "rate": rate,
                     })

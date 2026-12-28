@@ -9,6 +9,11 @@ CODES = [code for code, _name in LANGUAGES]
 TEXTS = {
     "shipping": {"lt": "Pristatymas", "en": "Shipping", "pl": "Dostawa", "de": "Versand"},
     "person": {"lt": "Privatus asmuo", "en": "Private customer", "pl": "Osoba prywatna", "de": "Privatkunde"},
+    "correction": {"lt": "Kainos korekcija", "en": "Price adjustment", "pl": "Korekta ceny", "de": "Preiskorrektur"},
+    "addition": {
+        "lt": "Užsakymo papildymas. Pirminė sąskaita", "en": "Addition to the order. Original invoice",
+        "pl": "Uzupełnienie zamówienia. Faktura pierwotna", "de": "Ergänzung der Bestellung. Ursprüngliche Rechnung",
+    },
     "export": {
         "lt": "Taikomas 0 % PVM tarifas pagal PVM įstatymo 41 straipsnį",
         "en": "0% VAT applied under Article 41 of the Lithuanian VAT Law",

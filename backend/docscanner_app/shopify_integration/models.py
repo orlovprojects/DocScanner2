@@ -94,7 +94,7 @@ class ShopifyStore(models.Model):
 class ShopifyDocument(models.Model):
     """Shopify užsakymas arba grąžinimas ir iš jo sukurtas dokumentas. Saugo nuo dublių."""
 
-    KIND_CHOICES = [("order", "Užsakymas"), ("refund", "Grąžinimas")]
+    KIND_CHOICES = [("order", "Užsakymas"), ("edit", "Užsakymo papildymas"), ("refund", "Grąžinimas")]
     STATUS_CHOICES = [
         ("created", "Sukurta"),
         ("review", "Reikia patikrinti"),
@@ -119,6 +119,8 @@ class ShopifyDocument(models.Model):
     )
     # Eilutės su PVM: pagal jas skaičiuojami vėlesni daliniai grąžinimai
     lines = models.JSONField(default=list, blank=True)
+    # Pirkėjo duomenys, kokius įrašė sinchronizavimas: pagal juos matyti, ką vartotojas pakeitė pats
+    buyer = models.JSONField(default=dict, blank=True)
     credits_used = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal("0"))
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
