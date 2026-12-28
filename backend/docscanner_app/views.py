@@ -6971,7 +6971,16 @@ def invoice_list(request):
                 )
             ),
             is_shopify=Exists(
-                ShopifyDocument.objects.filter(invoice=OuterRef("pk"))
+                ShopifyDocument.objects.filter(
+                    invoice=OuterRef("pk"),
+                    store__platform="shopify",
+                )
+            ),
+            is_etsy=Exists(
+                ShopifyDocument.objects.filter(
+                    invoice=OuterRef("pk"),
+                    store__platform="etsy",
+                )
             ),
             line_items_count=Count("line_items"),
             _has_proposed=Exists(

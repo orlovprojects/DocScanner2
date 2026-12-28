@@ -2495,6 +2495,7 @@ class InvoiceListSerializer(InvoiceScanPreviewMixin, serializers.ModelSerializer
     email_sent_count = serializers.IntegerField(read_only=True)
     email_last_status = serializers.CharField(read_only=True)
     has_fixed_asset = serializers.BooleanField(read_only=True, default=False)
+    is_etsy = serializers.BooleanField(read_only=True, default=False)
     is_shopify = serializers.BooleanField(read_only=True, default=False)
 
     def get_has_proposed_payments(self, obj):
@@ -2547,7 +2548,8 @@ class InvoiceListSerializer(InvoiceScanPreviewMixin, serializers.ModelSerializer
             "has_proposed_payments",
             "email_sent_count",
             "email_last_status",
-            "has_fixed_asset", 
+            "has_fixed_asset",
+            "is_etsy",
             "is_shopify",       
         ]
 
