@@ -13,14 +13,13 @@ from django.utils import timezone
 from ..models import Invoice, InvoiceSeries, JournalEntry, JournalEntryLine
 from . import importer, mapper
 from .client import ShopifyError
-from .importer import legacy_id
+from .importer import DETAILS_LIMIT, legacy_id
 from .mapper import Review
 from .models import ShopifyDocument, ShopifyStore
 from .texts import CODES, TEXTS
 
 logger = logging.getLogger("docscanner_app")
 
-DETAILS_LIMIT = 100
 API_STATUSES = ("optimum_api_status", "dineta_api_status", "site_pro_api_status", "rivile_api_status")
 EXPORTED = "Eksportuota į apskaitos programą"
 
@@ -200,7 +199,7 @@ def _recreate(store, doc, order, refund=None, lines=None, base=None):
         raise Review("Šiam užsakymui sąskaita nebereikalinga")
     importer.create_payments(store, invoice, transactions, kinds, importer.VILNIUS)
     doc.invoice, doc.lines, doc.warnings = invoice, mapper.dump_lines(lines), warnings
-    doc.buyer = importer.buyer_snapshot(invoice)
+    doc.buyer = importer.buyer_snapshot(invoice, order)
     doc.save(update_fields=["invoice", "lines", "warnings", "buyer", "updated_at"])
 
 
@@ -260,6 +259,7 @@ def _sale_values(store, doc, order, sale):
 def recalc_group(store, docs, order, freed):
     """Pakeistų dokumentų skaičius. Viskas vienoje transakcijoje."""
     sales = [d for d in docs if d.kind != "refund"]
+    importer.follow_address(order, sales[0])
     changed, bases, credits = 0, [], []
     for doc in sales:
         base = sales[0].invoice if doc.kind == "edit" else None
@@ -276,7 +276,7 @@ def recalc_group(store, docs, order, freed):
                 raise Review("Užsakymas Shopify pasikeitė, suma nebesutampa")
             values = _sale_values(store, doc, order, sale)
             changed += _rewrite(store, doc, values, sale["lines"], 1, store.sf_series, freed)
-            doc.warnings = sale["warnings"]
+            doc.warnings = [store.branded(w) for w in sale["warnings"]]
             doc.save(update_fields=["warnings"])
         bases.append((doc.invoice, mapper.load_lines(doc.lines)))
 
@@ -348,7 +348,7 @@ def run_recalc(sync):
 
     def note(name, reason):
         if len(details) < DETAILS_LIMIT:
-            details.append({"order_name": name, "reason": reason})
+            details.append({"order_name": name, "reason": store.branded(reason)})
 
     try:
         if store.user_id is None or store.company_profile_id is None:

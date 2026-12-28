@@ -25,6 +25,7 @@ from .texts import country_name, text
 logger = logging.getLogger("docscanner_app")
 
 CREDIT_COST = Decimal("0.80")       # už kiekvieną sukurtą dokumentą
+DETAILS_LIMIT = 100                 # tiek įspėjimų saugoma prie vieno sinchronizavimo
 SHOPIFY_HISTORY_DAYS = 60           # senesnių užsakymų Shopify nerodo be read_all_orders
 VILNIUS = ZoneInfo("Europe/Vilnius")
 
@@ -74,6 +75,12 @@ def _light_orders(store, date_from=None, date_to=None):
     Shopify neleidžia filtruoti pagal apmokėjimo ar grąžinimo datą, todėl prašome platesnio
     rato: pasikeitę nuo pradžios ir sukurti iki pabaigos. Tikslias datas atrenka discover().
     """
+    if store.is_etsy:
+        from .etsy import load_orders
+
+        yield from load_orders(store)
+        return
+
     start = date_from or store.import_from or (timezone.localdate() - timedelta(days=SHOPIFY_HISTORY_DAYS))
     since = datetime.combine(start, time.min, VILNIUS)
     if not date_from and store.scan_from:
@@ -283,8 +290,21 @@ BUYER_AUTO = (
 )
 
 
-def buyer_snapshot(invoice):
-    return {f: getattr(invoice, f) for f in BUYER_AUTO}
+def buyer_snapshot(invoice, order=None):
+    out = {f: getattr(invoice, f) for f in BUYER_AUTO}
+    if order is not None:
+        bill, ship = order.get("billingAddress"), order.get("shippingAddress")
+        out["same_address"] = bool(ship) and (not bill or bill == ship)
+    return out
+
+
+def follow_address(order, doc):
+    """
+    Shopify leidžia pakeisti tik pristatymo adresą. Jei kuriant sąskaitą jis sutapo su mokėtojo
+    adresu, naujas adresas galioja abiem.
+    """
+    if doc.buyer.get("same_address") and order.get("shippingAddress"):
+        order["billingAddress"] = order["shippingAddress"]
 
 
 def _person_counterparty(store, fields):
@@ -524,6 +544,10 @@ def compute_sale(store, order, date, lines=None, base=None):
 
     is_payer, seller_vat = payer_status(store, date)
     ctx, vat_code, vat_status = vat_context(store, order, lines, is_payer)
+    if Decimal(order.get("marketplaceTax") or 0) and (is_payer or ctx.oss) and ctx.country in mapper.EU_COUNTRIES:
+        from .etsy import ETSY_VAT
+
+        raise Review(ETSY_VAT)
     if not is_payer and ctx.oss:
         # Registruotis OSS gali ir ne PVM mokėtojas: tada PVM yra tik pardavimuose kitų ES šalių gyventojams
         if not ctx.country:
@@ -533,11 +557,11 @@ def compute_sale(store, order, date, lines=None, base=None):
             seller_vat = invoice_vat_code(store)
     lines = mapper.price_lines(lines, ctx)
 
-    warnings, bad_vat_code = [], ""
+    warnings, bad_vat_code = list(order.get("notes") or []), ""
     if not is_payer and any(l["order_rate"] for l in lines):
         warnings.append("Shopify skaičiuoja PVM, nors įmonė ne PVM mokėtoja - patikrinkite Shopify mokesčius")
     if vat_code and not is_vat_format(vat_code):
-        warnings.append(f"Pirkėjo PVM kodas {vat_code} neteisingas, todėl į sąskaitą neįrašytas")
+        warnings.append(f"Pirkėjo PVM kodas {vat_code} neteisingo formato, todėl į sąskaitą neįrašytas")
         bad_vat_code, vat_code, vat_status = vat_code, "", ""
     elif vat_status == "invalid":
         warnings.append(f"Pirkėjo PVM kodas {vat_code} negalioja, pritaikytas įprastas tarifas")
@@ -611,6 +635,7 @@ def create_addition(store, order):
     base = next((d.invoice for d in docs if d.kind == "order"), None)
     if base is None or base.status == "cancelled":
         raise Review("Užsakymas papildytas, bet jo pirminės sąskaitos DokSkene nėra arba ji anuliuota")
+    follow_address(order, next(d for d in docs if d.kind == "order"))
     invoiced = mapper.merge_lines(mapper.load_lines(d.lines) for d in docs)
     lines = mapper.addition_lines(order, invoiced, store.invoice_language)
     if not lines:
@@ -689,15 +714,15 @@ def create_credit(store, order, refund):
     return credit, lines, []
 
 
-def _charge(user_id, order_name, invoice):
-    user = CustomUser.objects.select_for_update().get(pk=user_id)
+def _charge(store, order_name, invoice):
+    user = CustomUser.objects.select_for_update().get(pk=store.user_id)
     if available_credits(user) < CREDIT_COST:
         raise NoCredits
     user.credits -= CREDIT_COST
     user.save(update_fields=["credits"])
     CreditUsageLog.objects.create(
         user=user, credits_used=CREDIT_COST,
-        document_filename=f"Shopify {order_name} - {invoice.full_number}",
+        document_filename=store.branded(f"Shopify {order_name} - {invoice.full_number}"),
     )
 
 
@@ -728,6 +753,8 @@ def import_event(store, event, order):
                 refund = next((r for r in order["refunds"] if legacy_id(r["id"]) == event["id"]), None)
                 if refund is None:
                     raise Review("Grąžinimas Shopify nerastas")
+                if refund.get("review"):
+                    raise Review(refund["review"])
                 amount, pending = mapper.refund_money(refund)
                 if pending:
                     doc, _ = ShopifyDocument.objects.update_or_create(
@@ -757,14 +784,15 @@ def import_event(store, event, order):
                 invoice.refresh_from_db()
                 warnings.append("Nepavyko sukurti mokėjimo DK įrašo - pažymėkite apmokėjimą rankiniu būdu")
 
-            _charge(store.user_id, event["order_name"], invoice)
+            _charge(store, event["order_name"], invoice)
+            warnings = [store.branded(w) for w in warnings]
             doc, _ = ShopifyDocument.objects.update_or_create(**key, defaults={
                 **base, "status": "created", "reason": "", "warnings": warnings, "invoice": invoice,
-                "lines": mapper.dump_lines(lines), "buyer": buyer_snapshot(invoice), "credits_used": CREDIT_COST,
+                "lines": mapper.dump_lines(lines), "buyer": buyer_snapshot(invoice, order), "credits_used": CREDIT_COST,
             })
     except Review as e:
         doc, _ = ShopifyDocument.objects.update_or_create(
-            **key, defaults={**base, "status": "review", "reason": str(e)[:500]},
+            **key, defaults={**base, "status": "review", "reason": store.branded(str(e))[:500]},
         )
         return doc
 
@@ -825,6 +853,7 @@ def run_sync(sync_id):
                 sync.credit_count += doc.kind == "refund"
                 sync.credits_used += doc.credits_used
                 sync.details += [{"order_name": doc.order_name, "reason": w} for w in doc.warnings]
+                sync.details = sync.details[:DETAILS_LIMIT]
             elif doc and doc.status == "review":
                 sync.review_count += 1
             sync.save(update_fields=[

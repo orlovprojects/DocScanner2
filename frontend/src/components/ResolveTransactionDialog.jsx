@@ -650,10 +650,7 @@ const ResolveTransactionDialog = ({
   // DK visada EUR. Jei operacija kita valiuta — imam amount_eur.
   const eurAmount = () => {
     // Jei operacija dalinai paskirstyta — DK kuriamas tik likučiui.
-    if (jeData && num(jeData.remaining_eur) > 0.005
-        && num(jeData.remaining_eur) < num(jeData.txn_amount_eur) - 0.005) {
-      return num(jeData.remaining_eur);
-    }
+    if (isPartialDk()) return num(jeData.remaining_eur);
     const s = src();
     const cur = (s.currency || 'EUR').toUpperCase();
     if (cur === 'EUR') return num(s.amount);
@@ -661,16 +658,22 @@ const ResolveTransactionDialog = ({
   };
 
   const isPartialDk = () =>
-    !!jeData && num(jeData.remaining_eur) > 0.005
-    && num(jeData.remaining_eur) < num(jeData.txn_amount_eur) - 0.005;
+    !!jeData && num(src().allocated_amount) > 0.005 && num(jeData.remaining_eur) > 0.005;
 
-  const feeEur = () => {
+  // Kaip DK pasiskirsto suma ir komisinis:
+  //   PayPal — amount yra Gross, komisinis keičia banko pusę.
+  //   Valiutos keitimas EUR operacijoje — jau sumoje, keičia kitą pusę.
+  const dkSplit = () => {
+    const total = eurAmount();
     // Komisinis jau įtrauktas į pirmąjį įrašą — likučiui jo nekartojam.
-    if (isPartialDk()) return 0;
+    if (isPartialDk()) return { bank: total, other: total, fee: 0 };
     const s = src();
-    const cur = (s.currency || 'EUR').toUpperCase();
-    const fee = cur === 'EUR' ? num(s.fee_amount) : num(s.fee_amount_eur);
-    return fee + num(s.exchange_fee);
+    const isEur = (s.currency || 'EUR').toUpperCase() === 'EUR';
+    const fx = num(s.exchange_fee);
+    const outer = isEur ? num(s.fee_amount) : num(s.fee_amount_eur) + fx;
+    const inner = isEur ? fx : 0;
+    const k = isIncoming ? 1 : -1;
+    return { bank: total - k * outer, other: total + k * inner, fee: outer + inner };
   };
 
   const isForeign = () => (src().currency || 'EUR').toUpperCase() !== 'EUR';
@@ -684,24 +687,23 @@ const ResolveTransactionDialog = ({
 
   /**
    * Bankinė pusė = kiek realiai judėjo sąskaitoje.
-   * Antra pusė = suma be komisinio.
+   * Antra pusė = skolos / kitos sąskaitos suma.
    * Komisinis (valiutos keitimo / PayPal) — atskira D eilutė 6810.
    */
   function baseLines(otherCode = '', otherName = '') {
-    const total = eurAmount();
-    const fee = feeEur();
+    const { bank, other, fee } = dkSplit();
     const lines = [];
 
     if (isIncoming) {
       // Gavome neto, komisinis išskaičiuotas iš sumos.
-      lines.push(mkLine('debit', dkBank.code, dkBank.name, total - fee, 'bank'));
+      lines.push(mkLine('debit', dkBank.code, dkBank.name, bank, 'bank'));
       if (fee > 0) lines.push(mkLine('debit', '6810', 'Kitos finansinės sąnaudos', fee, 'fee'));
-      lines.push(mkLine('credit', otherCode, otherName, total));
+      lines.push(mkLine('credit', otherCode, otherName, other));
     } else {
       // Sumokėjome, komisinis nurašytas papildomai.
-      lines.push(mkLine('debit', otherCode, otherName, total - fee));
+      lines.push(mkLine('debit', otherCode, otherName, other));
       if (fee > 0) lines.push(mkLine('debit', '6810', 'Kitos finansinės sąnaudos', fee, 'fee'));
-      lines.push(mkLine('credit', dkBank.code, dkBank.name, total, 'bank'));
+      lines.push(mkLine('credit', dkBank.code, dkBank.name, bank, 'bank'));
     }
     return lines;
   }
@@ -715,8 +717,7 @@ const ResolveTransactionDialog = ({
    * šablonas atsakingas tik už "savo" sąskaitas.
    */
   const buildLines = (raw) => {
-    const total = eurAmount();
-    const fee = feeEur();
+    const { bank, other, fee } = dkSplit();
 
     // Iš šablono imam viską, išskyrus banko ir komisinio eilutes.
     const own = (raw || []).filter(l => {
@@ -726,7 +727,7 @@ const ResolveTransactionDialog = ({
 
     if (own.length === 0) return baseLines('', '');
 
-    const ownAmount = (total - fee) / own.length;
+    const ownAmount = other / own.length;
     const ownLines = own.map(l => mkLine(
       l.side,
       l.code || l.account_code || '',
@@ -735,8 +736,7 @@ const ResolveTransactionDialog = ({
     ));
 
     const bankSide = isIncoming ? 'debit' : 'credit';
-    const bankAmount = isIncoming ? total - fee : total;
-    const bankLine = mkLine(bankSide, dkBank.code, dkBank.name, bankAmount, 'bank');
+    const bankLine = mkLine(bankSide, dkBank.code, dkBank.name, bank, 'bank');
     const feeLine = fee > 0
       ? mkLine('debit', '6810', 'Kitos finansinės sąnaudos', fee, 'fee')
       : null;
@@ -797,13 +797,13 @@ const ResolveTransactionDialog = ({
       if (l.side === 'debit') d += a; else k += a;
       if (String(l.account_code).trim() === String(dkBank.code)) bank += a;
     }
-    const target = eurAmount();
+    const target = dkSplit().bank;
     return {
       d, k, bank, target,
       balanced: Math.abs(d - k) < 0.01 && d > 0,
       full: target > 0 && Math.abs(bank - target) < 0.01,
     };
-  }, [dkLines, dkBank.code, txnInfo, txn]);
+  }, [dkLines, dkBank.code, txnInfo, txn, jeData]);
 
   const dkError = useMemo(() => {
     if (noRate()) return 'Nėra valiutos kurso — DK įrašo sukurti negalima';
@@ -1563,9 +1563,9 @@ const ResolveTransactionDialog = ({
           </Box>
         )}
 
-        {feeEur() > 0 && (
+        {dkSplit().fee > 0 && (
           <Typography fontSize={10} color="text.disabled" sx={{ mb: 0.75, display: 'block' }}>
-            Įskaičiuotas mokestis: {f2(feeEur())} €
+            Įskaičiuotas mokestis: {f2(dkSplit().fee)} €
           </Typography>
         )}
 

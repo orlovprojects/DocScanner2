@@ -126,7 +126,23 @@ def txn_debt_amount(txn, is_incoming=False):
     Įplauka: mokesčiai išskaičiuoti IŠ sumos → pridedam.
     """
     amt = Decimal(str(txn.amount or "0"))
-    fee = Decimal(str(getattr(txn, "fee_amount", 0) or "0"))
-    fx_fee = Decimal(str(getattr(txn, "exchange_fee", 0) or "0"))
-    total = fee + fx_fee
+    # fee_amount (PayPal) nepridedam: amount yra Gross
+    total = Decimal(str(getattr(txn, "exchange_fee", 0) or "0"))
     return _q2(amt + total if is_incoming else amt - total)
+
+
+def bank_side_eur(txn, is_incoming=False):
+    """
+    Kiek EUR realiai judėjo banko / PayPal sąskaitoje.
+    PayPal: amount yra Gross → įplauka be komisinio, išlaida su komisiniu.
+    exchange_fee EUR operacijoje jau yra sumoje, valiutinėje – nurašomas atskirai.
+    Jei nėra valiutos kurso – grąžina 0.
+    """
+    foreign = (txn.currency or "EUR").upper() != "EUR"
+    eur = Decimal(str((txn.amount_eur if foreign else txn.amount) or "0"))
+    if eur <= 0:
+        return Decimal("0")
+    fee = Decimal(str((txn.fee_amount_eur if foreign else txn.fee_amount) or "0"))
+    if foreign:
+        fee += Decimal(str(txn.exchange_fee or "0"))
+    return _q2(eur - fee if is_incoming else eur + fee)

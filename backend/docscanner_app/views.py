@@ -11737,14 +11737,15 @@ class TransactionJournalEntriesView(APIView):
                     "lines": lines,
                 })
 
-        txn_eur = Decimal(str(txn.amount_eur or txn.amount or 0))
-        # Banko pusė apima ir komisinius, nurašytus papildomai
-        txn_eur += Decimal(str(txn.exchange_fee or 0))
+        from .services.allocation_fx import bank_side_eur
+        gross_eur = Decimal(str(txn.amount_eur or txn.amount or 0))
+        # Banko pusė — realiai judėjusi suma, įvertinus komisinį
+        txn_eur = bank_side_eur(txn, isinstance(txn, IncomingTransaction)) or gross_eur
         txn.recalc_allocation_state(save=False)
         remaining = txn.unallocated_amount
         rem_eur = remaining
         if (txn.currency or "EUR").upper() != "EUR" and txn.amount:
-            rem_eur = (remaining * txn_eur / Decimal(str(txn.amount))).quantize(
+            rem_eur = (remaining * gross_eur / Decimal(str(txn.amount))).quantize(
                 Decimal("0.01"),
             )
 

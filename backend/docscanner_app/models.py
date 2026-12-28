@@ -1287,6 +1287,7 @@ class CompanyProfile(models.Model):
         "woocommerce": "WooCommerce",
         "opencart": "OpenCart",
         "opay": "Opay",
+        "etsy": "Etsy",
     }
 
     @staticmethod
@@ -4434,9 +4435,8 @@ class BaseTransaction(models.Model):
         """
         from decimal import Decimal
         amt = Decimal(str(self.amount or "0"))
-        fee = Decimal(str(getattr(self, "fee_amount", 0) or "0"))
-        fx_fee = Decimal(str(getattr(self, "exchange_fee", 0) or "0"))
-        total_fee = fee + fx_fee
+        # fee_amount (PayPal) nepridedam: amount yra Gross
+        total_fee = Decimal(str(getattr(self, "exchange_fee", 0) or "0"))
         # Įplauka: mokestis išskaičiuotas IŠ sumos → skola buvo didesnė.
         # Išlaida: mokestis nurašytas PAPILDOMAI → skola buvo mažesnė.
         # Mokesčiai saugomi EUR. Jei operacija kita valiuta — mokestis

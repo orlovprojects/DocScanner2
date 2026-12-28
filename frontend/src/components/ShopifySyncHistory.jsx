@@ -53,7 +53,11 @@ const toRow = (s) => {
 
 const HEAD = ["Sąskaitos", "Kreditinės", "Praleista, jau sukurta", "Reikia patikrinti", "Kreditai"];
 
+const DETAILS_SHOWN = 3;
+
 function Notes({ row }) {
+  const [all, setAll] = useState(false);
+  const details = all ? row.details : row.details.slice(0, DETAILS_SHOWN);
   return (
     <>
       {row.recalc && (
@@ -65,11 +69,16 @@ function Notes({ row }) {
       {row.error && (
         <Typography variant="body2" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>{row.error}</Typography>
       )}
-      {row.details.map((d) => (
+      {details.map((d) => (
         <Typography key={`${d.order_name}${d.reason}`} variant="body2" color="text.secondary" sx={{ mt: 0.5, overflowWrap: "anywhere" }}>
           {d.order_name && <b>{d.order_name} </b>}{d.reason}
         </Typography>
       ))}
+      {row.details.length > DETAILS_SHOWN && (
+        <Button size="small" onClick={() => setAll(!all)} sx={{ ...textBtn, minHeight: 30, px: 1, ml: -1 }}>
+          {all ? "Rodyti mažiau" : `Rodyti visus (${row.details.length})`}
+        </Button>
+      )}
     </>
   );
 }
@@ -117,7 +126,7 @@ export default function ShopifySyncHistory({ store, refreshKey }) {
         <Box sx={{ display: "flex", justifyContent: "center", py: 6 }}><CircularProgress size={28} /></Box>
       )}
       {items?.length === 0 && (
-        <Typography color="text.secondary" sx={{ p: 3 }}>Sinchronizavimų dar nebuvo</Typography>
+        <Typography color="text.secondary" sx={{ p: 3 }}>{store.platform === "etsy" ? "Sąskaitų dar nekūrėte" : "Sinchronizavimų dar nebuvo"}</Typography>
       )}
 
       {rows.length > 0 && !isMobile && (

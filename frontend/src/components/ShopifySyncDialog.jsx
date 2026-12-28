@@ -51,9 +51,18 @@ const TEXT = {
   },
 };
 
+const ETSY_TEXT = {
+  import: {
+    ...TEXT.import, title: "Sukurti sąskaitas", action: "Sukurti", empty: "Šiuo laikotarpiu sąskaitų kurti nereikia",
+    failed: "Nepavyko patikrinti užsakymų", done: "Sąskaitos sukurtos",
+  },
+  recalc: TEXT.recalc,
+};
+
 export default function ShopifySyncDialog({ store, mode = "import", onClose, onDone }) {
   const recalc = mode === "recalc";
-  const text = TEXT[mode];
+  const etsy = store.platform === "etsy";
+  const text = (etsy ? ETSY_TEXT : TEXT)[mode];
   const [includeExported, setIncludeExported] = useState(false);
   const [period, setPeriod] = useState("all");
   const [range, setRange] = useState({ from: "", to: "" });
@@ -213,7 +222,7 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
 
             {recalc && (
               <Typography variant="caption" color="text.secondary" component="p" sx={{ mt: 1.5 }}>
-                Taikomi dabartiniai nustatymai ir naujausi pirkėjo duomenys iš Shopify. Ką pakeitėte patys, lieka
+                Taikomi dabartiniai nustatymai ir naujausi pirkėjo duomenys iš {etsy ? "įkeltų failų" : "Shopify"}. Ką pakeitėte patys, lieka
               </Typography>
             )}
             {recalc && exported > 0 && (
@@ -236,7 +245,7 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
             {short && (
               <Alert severity="warning" sx={{ mt: 2 }}>
                 {preview.affordable > 0
-                  ? `Kreditų užteks ${preview.affordable} iš ${total} dokumentų. Likusius galėsite sinchronizuoti papildę kreditus`
+                  ? `Kreditų užteks ${preview.affordable} iš ${total} dokumentų. Likusius galėsite ${etsy ? "sukurti" : "sinchronizuoti"} papildę kreditus`
                   : "Nepakanka kreditų"}
               </Alert>
             )}
@@ -273,7 +282,7 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
           <>
             {sync.status === "done" && <Alert severity="success" sx={{ mb: 1.5 }}>{text.done}</Alert>}
             {sync.status === "no_credits" && (
-              <Alert severity="warning" sx={{ mb: 1.5 }}>Pritrūko kreditų. Papildykite ir sinchronizuokite dar kartą</Alert>
+              <Alert severity="warning" sx={{ mb: 1.5 }}>Pritrūko kreditų. Papildykite ir {etsy ? "tęskite" : "sinchronizuokite dar kartą"}</Alert>
             )}
             {sync.status === "failed" && (
               <Alert severity="error" sx={{ mb: 1.5 }}>{sync.error || "Darbas nutrūko. Bandykite dar kartą"}</Alert>
@@ -286,11 +295,16 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
               <Row label={recalc ? "Nepakeista" : "Reikia patikrinti"} value={sync.review_count} strong color="warning.dark" />
             )}
             {!recalc && <Row label="Panaudota kreditų" value={credits(sync.credits_used)} />}
-            {sync.details?.map((item) => (
+            {sync.details?.slice(0, 5).map((item) => (
               <Typography key={`${item.order_name}${item.reason}`} variant="body2" color="text.secondary" sx={{ mt: 1 }}>
                 {item.order_name && <b>{item.order_name} </b>}{item.reason}
               </Typography>
             ))}
+            {sync.details?.length > 5 && (
+              <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+                Dar {sync.details.length - 5}. Visus rasite {etsy ? "istorijoje" : "sinchronizavimo istorijoje"}
+              </Typography>
+            )}
           </>
         )}
       </DialogContent>

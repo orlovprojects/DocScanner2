@@ -16,12 +16,13 @@ from django.utils.dateparse import parse_date
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 from rest_framework import serializers, status
-from rest_framework.decorators import api_view, authentication_classes, permission_classes
+from rest_framework.decorators import api_view, authentication_classes, parser_classes, permission_classes
+from rest_framework.parsers import MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from ..models import CompanyProfile, InvoiceSeries
-from . import importer, recalc
+from . import etsy, importer, recalc
 from .client import (
     SHOP_RE, ShopifyAuthError, ShopifyError, install_store, store_app, verify_session_token, verify_webhook,
 )
@@ -45,12 +46,12 @@ class ShopifyStoreSerializer(serializers.ModelSerializer):
     class Meta:
         model = ShopifyStore
         fields = [
-            "id", "shop_domain", "is_installed", "company_profile", "company_name", "linked_at",
+            "id", "platform", "title", "shop_domain", "is_installed", "company_profile", "company_name", "linked_at",
             "import_from", "sf_series", "credit_series", "invoice_language", "vat_payer_mode", "vat_payer_until",
             "former_vat_code", "vat_country_source", "oss_enabled",
             "last_sync_at", "review_count", "company_vat_code", "created_count",
         ]
-        read_only_fields = ["id", "shop_domain", "is_installed", "company_profile", "linked_at", "last_sync_at"]
+        read_only_fields = ["id", "platform", "title", "shop_domain", "is_installed", "company_profile", "linked_at", "last_sync_at"]
 
     def get_review_count(self, obj):
         return obj.documents.filter(company_profile_id=obj.company_profile_id, status="review").count()
@@ -158,7 +159,7 @@ def _settings_problem(store):
     problem = importer.settings_error(store)
     if problem:
         return Response(
-            {"detail": f"Pataisykite Shopify nustatymus. {problem[1]}"}, status=status.HTTP_400_BAD_REQUEST,
+            {"detail": store.branded(f"Pataisykite Shopify nustatymus. {problem[1]}")}, status=status.HTTP_400_BAD_REQUEST,
         )
     return None
 
@@ -254,7 +255,9 @@ def link_store(request):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def store_list(request):
-    qs = ShopifyStore.objects.filter(user=request.user, company_profile__isnull=False)
+    """?platform=etsy - Etsy parduotuvės, kitaip Shopify."""
+    platform = "etsy" if request.query_params.get("platform") == "etsy" else "shopify"
+    qs = ShopifyStore.objects.filter(user=request.user, company_profile__isnull=False, platform=platform)
     active_id = getattr(request.user, "active_company_profile_id", None)
     if active_id:
         qs = qs.filter(company_profile_id=active_id)
@@ -267,6 +270,7 @@ def store_detail(request, pk):
     store = _user_store(request, pk)
     if request.method == "DELETE":
         # Dokumentų istorija lieka, kad vėl susiejus neatsirastų dublių
+        store.etsy_orders.all().delete()
         store.user = None
         store.company_profile = None
         store.linked_at = None
@@ -312,7 +316,9 @@ def sync_preview(request, pk):
         "enough": available >= cost,
         "affordable": min(int(available // importer.CREDIT_COST), len(events)),
         # Dalies senų užsakymų Shopify galėjo nebeparodyti
-        "history_warning": bool(since and since < limit and not store.can_read_all_orders),
+        "history_warning": bool(
+            not store.is_etsy and since and since < limit and not store.can_read_all_orders
+        ),
     })
 
 
@@ -418,6 +424,49 @@ def document_skip(request, pk, doc_id):
     doc.status = "skipped"
     doc.save(update_fields=["status", "updated_at"])
     return Response(ShopifyDocumentSerializer(doc).data)
+
+
+# ── Etsy: parduotuvė ir jos failai ──────────────────────────
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def etsy_create(request):
+    """{title, company_profile_id} - nauja Etsy parduotuvė arba anksčiau pašalintos grąžinimas."""
+    title = " ".join(str(request.data.get("title") or "").split())
+    if not title or len(title) > 100:
+        return Response({"title": ["Įrašykite parduotuvės pavadinimą"]}, status=status.HTTP_400_BAD_REQUEST)
+    profile = get_object_or_404(
+        CompanyProfile, pk=request.data.get("company_profile_id"), user=request.user, archived_at__isnull=True,
+    )
+    with transaction.atomic():
+        # Etsy pavadinimai didžiųjų ir mažųjų raidžių neskiria
+        store, _created = ShopifyStore.objects.select_for_update().get_or_create(
+            shop_domain=f"etsy:{profile.id}:{title.lower()}",
+            defaults={"platform": "etsy", "title": title},
+        )
+        if store.user_id is not None:
+            return Response({"title": ["Tokia parduotuvė jau pridėta"]}, status=status.HTTP_400_BAD_REQUEST)
+        store.user, store.company_profile, store.title = request.user, profile, title
+        store.linked_at = timezone.now()
+        store.save()
+    return Response(ShopifyStoreSerializer(store).data, status=status.HTTP_201_CREATED)
+
+
+@api_view(["POST"])
+@parser_classes([MultiPartParser])
+@permission_classes([IsAuthenticated])
+def etsy_upload(request, pk):
+    """files - Orders, Order Items ir mėnesio ataskaitos. Sąskaitos čia dar nekuriamos."""
+    store = _user_store(request, pk)
+    if not store.is_etsy:
+        return Response(status=status.HTTP_404_NOT_FOUND)
+    files = request.FILES.getlist("files")
+    if sum(f.size for f in files) > etsy.MAX_SIZE:
+        return Response({"detail": "Failai per dideli, iš viso galima iki 15 MB"}, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        return Response(etsy.load_files(store, [(f.name, f.read()) for f in files[:etsy.MAX_FILES + 1]]))
+    except etsy.EtsyFileError as e:
+        return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
 
 # ── Shopify webhook: pašalinimas ir GDPR ────────────────────

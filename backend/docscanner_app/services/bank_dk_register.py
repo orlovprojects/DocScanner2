@@ -314,11 +314,10 @@ class BankDKRegisterService:
                 f"Debeto suma ({total_debit}) nesutampa su kredito suma ({total_credit})."
             )
 
-        # Banko pusė turi sutapti su operacijos suma EUR.
+        # Banko pusė turi sutapti su realiai judėjusia suma EUR (įvertinus komisinį).
+        from .allocation_fx import bank_side_eur
         bank_code, _bank_name = self._resolve_bank_account(txn)
-        txn_eur = Decimal(str(
-            txn.amount_eur if (txn.currency or "EUR").upper() != "EUR" else txn.amount
-        ) or "0")
+        txn_eur = bank_side_eur(txn, is_incoming=(direction == "incoming"))
 
         if txn_eur <= 0:
             raise ValueError("Nėra valiutos kurso — DK įrašo sukurti negalima.")

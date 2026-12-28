@@ -25,7 +25,7 @@ const monthStart = () => {
 };
 const dateTime = (v) => new Date(v).toLocaleString("lt-LT", { dateStyle: "short", timeStyle: "short" });
 
-const Loader = () => (
+export const Loader = () => (
   <Box sx={{ display: "flex", justifyContent: "center", py: 6 }}><CircularProgress size={28} /></Box>
 );
 
@@ -138,7 +138,10 @@ function ConnectStore({ profiles, activeId, onLinked, onCancel }) {
 }
 
 // ──── Ką reikia patikrinti ────
-function ReviewList({ store, refreshKey }) {
+const REVIEW_SHOWN = 5;
+
+export function ReviewList({ store, refreshKey }) {
+  const [all, setAll] = useState(false);
   const [docs, setDocs] = useState([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(null);
@@ -171,11 +174,11 @@ function ReviewList({ store, refreshKey }) {
       <Box sx={{ px: { xs: 2, sm: 3 }, py: 2 }}>
         <Typography component="h2" sx={heading}>Reikia patikrinti</Typography>
         <Typography sx={{ ...hint, mt: 0.5, maxWidth: 720 }}>
-          Šiems užsakymams sąskaitos nesukurtos. Pataisykite priežastį ir sinchronizuokite dar kartą, arba išrašykite sąskaitą patys ir užsakymą praleiskite
+          Šiems užsakymams sąskaitos nesukurtos. Pataisykite priežastį ir {store.platform === "etsy" ? "sukurkite sąskaitas" : "sinchronizuokite"} dar kartą, arba išrašykite sąskaitą patys ir užsakymą praleiskite
         </Typography>
         {error && <Alert severity="error" sx={{ mt: 1.5 }}>{error}</Alert>}
       </Box>
-      {docs.map((doc) => (
+      {(all ? docs : docs.slice(0, REVIEW_SHOWN)).map((doc) => (
         <Box
           key={doc.id}
           sx={{ display: "flex", alignItems: "center", gap: 2, px: { xs: 2, sm: 3 }, py: 1, borderTop: `1px solid ${C.line}` }}
@@ -189,6 +192,13 @@ function ReviewList({ store, refreshKey }) {
           <Button onClick={() => skip(doc)} disabled={busy === doc.id} sx={textBtn}>Praleisti</Button>
         </Box>
       ))}
+      {docs.length > REVIEW_SHOWN && (
+        <Box sx={{ p: 1, textAlign: "center", borderTop: `1px solid ${C.line}` }}>
+          <Button onClick={() => setAll(!all)} sx={textBtn}>
+            {all ? "Rodyti mažiau" : `Rodyti visus (${store.review_count > docs.length ? store.review_count : docs.length})`}
+          </Button>
+        </Box>
+      )}
     </Box>
   );
 }
@@ -243,6 +253,7 @@ function Section({ title, text, children }) {
 }
 
 function StoreSettings({ store, onSaved, onRecalc }) {
+  const etsy = store.platform === "etsy";
   const [form, setForm] = useState(() => toForm(store));
   const [payer, setPayer] = useState(() => payerStatus(store));
   const [series, setSeries] = useState([]);
@@ -340,19 +351,21 @@ function StoreSettings({ store, onSaved, onRecalc }) {
 
   return (
     <Box sx={{ ...card, ...inputs, mb: 3 }}>
-      <Section title="Sąskaitos" text="Kokia serija numeruoti, kokia kalba išrašyti ir nuo kurios dienos imti užsakymus">
+      <Section title="Sąskaitos" text={etsy ? "" : "Kokia serija numeruoti, kokia kalba išrašyti ir nuo kurios dienos imti užsakymus"}>
         <Grid2 container spacing={2}>
           <Grid2 size={{ xs: 12, sm: 6 }}>{seriesField("sf_series", "Sąskaitų serija", seriesTypes)}</Grid2>
           <Grid2 size={{ xs: 12, sm: 6 }}>{seriesField("credit_series", "Kreditinių serija", ["kreditine"])}</Grid2>
-          <Grid2 size={{ xs: 12, sm: 6 }}>
-            <LtDatePicker
-              label="Importuoti užsakymus nuo"
-              value={form.import_from}
-              onChange={(v) => set("import_from")(v || "")}
-              error={Boolean(errors.import_from)}
-              helperText={errors.import_from?.[0]}
-            />
-          </Grid2>
+          {!etsy && (
+            <Grid2 size={{ xs: 12, sm: 6 }}>
+              <LtDatePicker
+                label="Importuoti užsakymus nuo"
+                value={form.import_from}
+                onChange={(v) => set("import_from")(v || "")}
+                error={Boolean(errors.import_from)}
+                helperText={errors.import_from?.[0]}
+              />
+            </Grid2>
+          )}
           <Grid2 size={{ xs: 12, sm: 6 }}>
             <TextField select label="Sąskaitų kalba" slotProps={{ select: SELECT_PROPS }} {...field("invoice_language")}>
               {LANGUAGES.map(([code, name]) => <MenuItem key={code} value={code}>{name}</MenuItem>)}
@@ -361,7 +374,7 @@ function StoreSettings({ store, onSaved, onRecalc }) {
         </Grid2>
       </Section>
 
-      <Section title="Ar įmonė PVM mokėtoja?" text={PAYER_HINT[payer]}>
+      <Section title="Ar įmonė PVM mokėtoja?" text={etsy && payer !== "former" ? "" : PAYER_HINT[payer]}>
         <ToggleButtonGroup
           exclusive
           value={payer}
@@ -407,7 +420,7 @@ function StoreSettings({ store, onSaved, onRecalc }) {
         )}
       </Section>
 
-      {usesVat && (
+      {usesVat && !etsy && (
         <Section title="PVM tarifas" text="Įmonių PVM kodus užsakymuose randame ir VIES sistemoje patikriname automatiškai">
           <Grid2 container spacing={2}>
             <Grid2 size={{ xs: 12, sm: 6 }}>
@@ -503,7 +516,7 @@ function StoreCard({ store, onSync, onRecalc, onUnlinked }) {
 }
 
 // ──── Nustatymai ir istorija ────
-function StoreTabs({ store, refreshKey, onSaved, onRecalc }) {
+export function StoreTabs({ store, refreshKey, onSaved, onRecalc }) {
   const [tab, setTab] = useState("settings");
   return (
     <>
@@ -512,7 +525,7 @@ function StoreTabs({ store, refreshKey, onSaved, onRecalc }) {
         sx={{ ...segment, display: { xs: "flex", sm: "inline-flex" }, mb: 2, "& > button": { flex: { xs: 1, sm: "none" } } }}
       >
         <ToggleButton value="settings">Nustatymai</ToggleButton>
-        <ToggleButton value="history">Sinchronizavimo istorija</ToggleButton>
+        <ToggleButton value="history">{store.platform === "etsy" ? "Istorija" : "Sinchronizavimo istorija"}</ToggleButton>
       </ToggleButtonGroup>
       {/* Paslepiam, o ne pašalinam, kad nedingtų neišsaugoti pakeitimai */}
       <Box hidden={tab !== "settings"}>

@@ -125,6 +125,12 @@ def _load_rest(store, query, gid, root, conn):
 
 def fetch_order(store, order_id):
     """Pilnas užsakymas su visomis eilutėmis ir grąžinimais."""
+    if store.is_etsy:
+        saved = store.etsy_orders.filter(order_id=order_id).first()
+        if saved is None:
+            raise OrderNotFound("Užsakymo duomenų nebėra. Įkelkite jo Etsy failus iš naujo")
+        return saved.data
+
     gid = f"gid://shopify/Order/{order_id}"
     order = graphql(store, ORDER_FULL, {"id": gid})["order"]
     if not order:

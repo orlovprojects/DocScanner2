@@ -64,6 +64,24 @@ def _to_eur(amount, rate) -> Decimal:
     return (Decimal(str(amount)) / rate).quantize(Decimal("0.01"), ROUND_HALF_UP)
 
 
+def _fee_already_booked(allocation, txn) -> bool:
+    """
+    Ar operacijos komisinis (6810) jau yra kito jos susiejimo DK įraše.
+    Vienas mokėjimas už kelias SF — komisinis nurašomas tik vieną kartą.
+    """
+    from ..models import JournalEntryLine
+    je_ids = list(
+        txn.allocations.exclude(id=allocation.id)
+        .filter(journal_entry__isnull=False)
+        .values_list("journal_entry_id", flat=True)
+    )
+    if not je_ids:
+        return False
+    return JournalEntryLine.objects.filter(
+        entry_id__in=je_ids, side="D", account_code="6810",
+    ).exists()
+
+
 # ════════════════════════════════════════════════════════════
 # 1. Invoice → JournalEntry (при issue)
 # ════════════════════════════════════════════════════════════
@@ -310,6 +328,8 @@ def create_je_for_allocation(allocation):
             )
         if txn and txn.exchange_fee:
             fee_eur += Decimal(str(txn.exchange_fee))
+        if fee_eur > 0 and _fee_already_booked(allocation, txn):
+            fee_eur = Decimal("0")
 
         # Kreditinė rankiniu būdu — kojos apverstos (skola debete, bankas kredite),
         # tad sumos ir kurso skirtumas skaičiuojami kaip išeinančiam mokėjimui.
@@ -494,9 +514,28 @@ def create_je_for_classified_transaction(txn, company_profile):
 
     desc = f"{txn.get_transaction_category_display()} – {txn.counterparty_name or ''}"
 
+    # ── DK visada EUR. Komisinis — atskira D 6810 eilutė ──
+    #   PayPal: amount yra Gross, komisinis keičia banko pusę.
+    #   exchange_fee EUR operacijoje jau yra sumoje, valiutinėje — nurašomas atskirai.
+    txn_currency = (txn.currency or "EUR").upper()
+    is_foreign = txn_currency != "EUR"
+    fx_fee = Decimal(str(txn.exchange_fee or "0"))
+    if is_foreign:
+        _rate = rate_to_eur(txn_currency, payment_date)
+        total_eur = Decimal(str(txn.amount_eur or _to_eur(txn.amount, _rate)))
+        outer_fee = Decimal(str(txn.fee_amount_eur or _to_eur(txn.fee_amount, _rate))) + fx_fee
+        inner_fee = Decimal("0")
+    else:
+        total_eur = Decimal(str(txn.amount or "0"))
+        outer_fee = Decimal(str(txn.fee_amount or "0"))
+        inner_fee = fx_fee
+    if is_incoming:
+        d_amount, k_amount = total_eur - outer_fee, total_eur + inner_fee
+    else:
+        d_amount, k_amount = total_eur - inner_fee, total_eur + outer_fee
+    fee_total = outer_fee + inner_fee
+
     with db_transaction.atomic():
-        txn_currency = (txn.currency or "EUR").upper()
-        is_foreign = txn_currency != "EUR"
 
         je = JournalEntry.objects.create(
             user=txn.user,
@@ -516,22 +555,30 @@ def create_je_for_classified_transaction(txn, company_profile):
             status=JournalEntry.STATUS_POSTED,
         )
 
-        JournalEntryLine.objects.bulk_create([
+        je_lines = [
             JournalEntryLine(
                 entry=je, side="D",
                 account_code=d_code, account_name=d_name,
-                amount=txn.amount,
+                amount=d_amount,
                 description=desc[:255],
                 sort_order=0,
             ),
             JournalEntryLine(
                 entry=je, side="K",
                 account_code=k_code, account_name=k_name,
-                amount=txn.amount,
+                amount=k_amount,
                 description=desc[:255],
                 sort_order=1,
             ),
-        ])
+        ]
+        if fee_total > 0:
+            je_lines.append(JournalEntryLine(
+                entry=je, side="D",
+                account_code="6810", account_name="Kitos finansinės ir investicinės veiklos sąnaudos",
+                amount=fee_total, description=f"Komisinis mokestis: {desc}"[:255],
+                sort_order=2,
+            ))
+        JournalEntryLine.objects.bulk_create(je_lines)
 
         finalize_journal_entry(je)
 

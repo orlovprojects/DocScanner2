@@ -26,6 +26,7 @@ GATEWAYS = {
     "paysera": "paysera",
     "checkout.com": "checkout",
     "opay": "opay",
+    "etsy": "etsy",
 }
 
 
@@ -62,7 +63,7 @@ def create_payments(store, invoice, transactions, kinds, tz):
             continue
         left -= amount
         date = parse_datetime(at).astimezone(tz).date() if at else invoice.invoice_date
-        transit = store.company_profile.get_transit_account(TRANSIT_CHANNEL, provider)
+        transit = store.company_profile.get_transit_account(TRANSIT_CHANNEL, provider, label="Etsy" if provider == "etsy" else "")
         amount_eur = amount
         if currency != "EUR":
             amount_eur = (amount / rate_to_eur(currency, date)).quantize(Decimal("0.01"))
@@ -78,8 +79,8 @@ def create_payments(store, invoice, transactions, kinds, tz):
             payment_date=date,
             payment_account=transit["account"],
             confidence=Decimal("1.00"),
-            match_reasons={"shopify": True, "provider": provider},
-            note=f"Shopify: {transit['label']}",
+            match_reasons={store.platform: True, "provider": provider},
+            note=store.branded(f"Shopify: {transit['label']}"),
             confirmed_at=timezone.now(),
         )
         created = True

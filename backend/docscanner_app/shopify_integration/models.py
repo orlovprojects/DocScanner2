@@ -23,6 +23,11 @@ class ShopifyStore(models.Model):
         ("non_payer", "Ne PVM mokėtojas"),
     ]
 
+    PLATFORMS = [("shopify", "Shopify"), ("etsy", "Etsy")]
+
+    # Etsy parduotuvės užsakymai ateina iš įkeltų failų (etsy.py), visa kita bendra
+    platform = models.CharField(max_length=10, choices=PLATFORMS, default="shopify")
+    title = models.CharField("Pavadinimas (Etsy)", max_length=100, blank=True, default="")
     shop_domain = models.CharField(max_length=255, unique=True)
     api_key = models.CharField("Per kurią programėlę įdiegta", max_length=64, blank=True, default="")
 
@@ -50,6 +55,14 @@ class ShopifyStore(models.Model):
     linked_at = models.DateTimeField(null=True, blank=True)
     link_code = models.CharField("Susiejimo kodas", max_length=8, unique=True, null=True, blank=True)
     link_code_expires_at = models.DateTimeField(null=True, blank=True)
+
+    @property
+    def is_etsy(self):
+        return self.platform == "etsy"
+
+    def branded(self, text):
+        """Bendro kodo pranešimuose parašyta Shopify, o vartotojas turi matyti savo platformą."""
+        return text.replace("Shopify", self.get_platform_display())
 
     @property
     def can_read_all_orders(self):
@@ -181,6 +194,20 @@ class ShopifySync(models.Model):
         ordering = ["-id"]
 
 
+class EtsyOrder(models.Model):
+    """Užsakymas iš įkeltų Etsy failų. Reikalingas sąskaitai sukurti ir vėliau perskaičiuoti."""
+
+    store = models.ForeignKey(ShopifyStore, on_delete=models.CASCADE, related_name="etsy_orders")
+    order_id = models.CharField(max_length=32)
+    data = models.JSONField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "docscanner_app"
+        constraints = [models.UniqueConstraint(fields=["store", "order_id"], name="uq_etsy_order")]
+
+
 class ShopifyPrivacyRequest(models.Model):
     """GDPR užklausos iš Shopify. Įvykdyti per 30 dienų."""
 
@@ -192,3 +219,7 @@ class ShopifyPrivacyRequest(models.Model):
 
     class Meta:
         app_label = "docscanner_app"
+
+
+# Prijungia signalus (JAV mokestis PayPal užsakymuose)
+from . import etsy_tax  # noqa: E402,F401

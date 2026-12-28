@@ -6,6 +6,8 @@ urlpatterns = [
     path("app/session/", views.app_session),
     path("webhooks/", views.webhook),
     path("link/", views.link_store),
+    path("etsy/", views.etsy_create),
+    path("stores/<int:pk>/upload/", views.etsy_upload),
     path("stores/", views.store_list),
     path("stores/<int:pk>/", views.store_detail),
     path("stores/<int:pk>/preview/", views.sync_preview),
