@@ -14,7 +14,7 @@ from ..models import (
     InvoiceSettings, Product,
 )
 from . import mapper
-from .buyer_vat import buyer_countries, find_candidates
+from .buyer_vat import buyer_countries, find_candidates, is_vat_format
 from .client import ShopifyAuthError, ShopifyError, graphql
 from .mapper import Review
 from .payments import create_payments
@@ -212,11 +212,16 @@ def payer_status(store, on_date):
     return payer, code if payer else ""
 
 
+def _country_name(a):
+    # Lietuvos pirkėjui sąskaita lietuviška, o Shopify šalį atsiunčia angliškai
+    return "Lietuva" if a.get("countryCodeV2") == "LT" else (a.get("country") or "")
+
+
 def _address_text(a):
     if not a:
         return ""
     city = " ".join(x for x in (a["city"], a["provinceCode"], a["zip"]) if x)
-    return ", ".join(x for x in (a["address1"], a["address2"], city, a["country"]) if x)
+    return ", ".join(x for x in (a["address1"], a["address2"], city, _country_name(a)) if x)
 
 
 def buyer_fields(order, vat_code, vat_status):
@@ -232,7 +237,7 @@ def buyer_fields(order, vat_code, vat_status):
         "buyer_vat_code": vat_code,
         "buyer_vat_val": vat_status,
         "buyer_address": _address_text(main)[:255],
-        "buyer_country": (main.get("country") or "")[:50],
+        "buyer_country": _country_name(main)[:50],
         "buyer_country_iso": main.get("countryCodeV2") or "",
         "buyer_delivery_address": _address_text(ship) if ship and ship != main else "",
         "buyer_is_person": is_person,
@@ -285,7 +290,10 @@ def vat_context(store, order, lines, is_payer):
     if not needs_vies:
         # PVM nuo kodo nepriklauso, į sąskaitą rašome tik aiškiai pirkėjo kodą
         countries = buyer_countries(order)
-        code = next((c.code for c in candidates if c.explicit or c.code[:2] in countries), "")
+        codes = [c.code for c in candidates if c.explicit or c.code[:2] in countries]
+        code = next((c for c in codes if is_vat_format(c)), "")
+        if codes and not code:
+            return ctx, codes[0], "invalid_format"
         return ctx, code, ""
 
     from ..validators.vat_validator import validate_vat
@@ -491,7 +499,10 @@ def compute_sale(store, order, date):
     warnings = []
     if not is_payer and any(l["order_rate"] for l in lines):
         warnings.append("Shopify skaičiuoja PVM, nors įmonė ne PVM mokėtoja - patikrinkite Shopify mokesčius")
-    if vat_status in ("invalid", "invalid_format"):
+    if vat_code and not is_vat_format(vat_code):
+        warnings.append(f"Pirkėjo PVM kodas {vat_code} neteisingas, todėl į sąskaitą neįrašytas")
+        vat_code = vat_status = ""
+    elif vat_status == "invalid":
         warnings.append(f"Pirkėjo PVM kodas {vat_code} negalioja, pritaikytas įprastas tarifas")
 
     return {
@@ -721,10 +732,11 @@ def run_sync(sync_id):
                 sync.created_count += 1
                 sync.credit_count += doc.kind == "refund"
                 sync.credits_used += doc.credits_used
+                sync.details += [{"order_name": doc.order_name, "reason": w} for w in doc.warnings]
             elif doc and doc.status == "review":
                 sync.review_count += 1
             sync.save(update_fields=[
-                "processed", "created_count", "credit_count", "review_count", "credits_used", "updated_at",
+                "processed", "created_count", "credit_count", "review_count", "credits_used", "details", "updated_at",
             ])
 
         store.last_sync_at = timezone.now()

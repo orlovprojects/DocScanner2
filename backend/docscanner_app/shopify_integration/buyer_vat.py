@@ -35,6 +35,12 @@ def _vies_prefix(country):
     return "EL" if country == "GR" else country
 
 
+def is_vat_format(code):
+    """Ar kodas su šalies prefiksu ir tinkamo ilgio, pvz. LT + 9 arba 12 skaitmenų."""
+    pattern = VAT_FORMAT_PATTERNS.get(_vies_prefix(code[:2]))
+    return bool(pattern and re.fullmatch(pattern, code[2:]))
+
+
 def _words(key):
     key = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", key or "")
     return set(re.findall(r"[^\W\d_]+", key.lower()))

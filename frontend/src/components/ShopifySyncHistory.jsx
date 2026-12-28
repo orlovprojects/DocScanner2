@@ -40,6 +40,7 @@ const toRow = (s) => {
     date: `${day(s.created_at)} ${time(s.created_at)}`,
     period: period(s),
     changed: s.created_count,
+    details: s.details || [],
     values: [
       { label: "Sąskaitos", value: recalc ? "–" : s.created_count - (s.credit_count || 0) },
       { label: "Kreditinės", value: recalc ? "–" : num(s.credit_count) },
@@ -64,6 +65,11 @@ function Notes({ row }) {
       {row.error && (
         <Typography variant="body2" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>{row.error}</Typography>
       )}
+      {row.details.map((d) => (
+        <Typography key={`${d.order_name}${d.reason}`} variant="body2" color="text.secondary" sx={{ mt: 0.5, overflowWrap: "anywhere" }}>
+          {d.order_name && <b>{d.order_name} </b>}{d.reason}
+        </Typography>
+      ))}
     </>
   );
 }
