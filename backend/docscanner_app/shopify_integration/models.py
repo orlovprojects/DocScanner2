@@ -7,6 +7,8 @@ from decimal import Decimal
 from django.conf import settings
 from django.db import models
 
+from .texts import LANGUAGES
+
 
 class ShopifyStore(models.Model):
     """Shopify parduotuvė, kurioje įdiegta programėlė. Susiejama su viena įmone."""
@@ -63,6 +65,7 @@ class ShopifyStore(models.Model):
     import_from = models.DateField("Importuoti užsakymus nuo", null=True, blank=True)
     sf_series = models.CharField("SF serija", max_length=20, blank=True, default="")
     credit_series = models.CharField("Kreditinių serija", max_length=20, blank=True, default="")
+    invoice_language = models.CharField("Sąskaitų kalba", max_length=5, choices=LANGUAGES, default="lt")
     vat_payer_mode = models.CharField(max_length=10, choices=VAT_PAYER_CHOICES, default="auto")
     vat_payer_until = models.DateField(
         "PVM mokėtojas iki (imtinai)", null=True, blank=True,

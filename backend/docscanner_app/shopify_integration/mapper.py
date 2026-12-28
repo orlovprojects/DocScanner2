@@ -9,6 +9,8 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from ..validators.vat_klas import EU_COUNTRIES
 
+from .texts import text
+
 ZERO = Decimal("0")
 CENT = Decimal("0.01")
 PREKE, PASLAUGA = "1", "2"
@@ -130,17 +132,18 @@ def _raw_line(item, tax_included, qty):
     }
 
 
-def _shipping_line(ship, tax_included):
+def _shipping_line(ship, tax_included, language):
     tax, rate = _tax(ship["taxLines"])
     gross = money(ship["discountedPriceSet"])
     discount = money(ship["originalPriceSet"]) - gross
     if not tax_included:
         gross += tax
         discount *= 1 + (rate or ZERO) / 100
+    title = text("shipping", language)
     return {
         "key": ship["id"].rsplit("/", 1)[-1],
         "sku": "",
-        "title": f"Pristatymas: {ship['title']}" if ship.get("title") else "Pristatymas",
+        "title": f"{title}: {ship['title']}" if ship.get("title") else title,
         "kind": PASLAUGA,
         "shipping": True,
         "gift_card": False,
@@ -166,14 +169,14 @@ def refund_money(refund):
     return done, pending
 
 
-def order_lines(order):
+def order_lines(order, language="lt"):
     """
     Užsakymo eilutės su sumomis. Dovanų kuponai neįtraukiami: jų pardavimas dar nėra pajamos.
     Jei suma nesutampa su Shopify, keliama Review.
     """
     items = _nodes(order["lineItems"])
     tax_included = order["taxesIncluded"]
-    shipping = [_shipping_line(s, tax_included) for s in _nodes(order["shippingLines"])]
+    shipping = [_shipping_line(s, tax_included, language) for s in _nodes(order["shippingLines"])]
     lines = [_raw_line(i, tax_included, i["quantity"]) for i in items] + shipping
     total = money(order["totalPriceSet"])
 

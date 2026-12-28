@@ -20,6 +20,7 @@ from .mapper import Review
 from .payments import create_payments
 from .models import ShopifyDocument, ShopifyStore, ShopifySync
 from .queries import ORDERS_BY_ID, ORDERS_LIGHT, fetch_order
+from .texts import country_name, text
 
 logger = logging.getLogger("docscanner_app")
 
@@ -212,41 +213,42 @@ def payer_status(store, on_date):
     return payer, code if payer else ""
 
 
-def _country_name(a):
-    # Lietuvos pirkėjui sąskaita lietuviška, o Shopify šalį atsiunčia angliškai
-    return "Lietuva" if a.get("countryCodeV2") == "LT" else (a.get("country") or "")
+def _country_name(a, language):
+    # Shopify šalį visada atsiunčia angliškai
+    return country_name(a.get("countryCodeV2"), language, a.get("country") or "")
 
 
-def _address_text(a):
+def _address_text(a, language):
     if not a:
         return ""
     city = " ".join(x for x in (a["city"], a["provinceCode"], a["zip"]) if x)
-    return ", ".join(x for x in (a["address1"], a["address2"], city, _country_name(a)) if x)
+    return ", ".join(x for x in (a["address1"], a["address2"], city, _country_name(a, language)) if x)
 
 
-def buyer_fields(order, vat_code, vat_status):
+def buyer_fields(order, vat_code, vat_status, language="lt"):
     bill, ship = order.get("billingAddress") or {}, order.get("shippingAddress") or {}
     main = bill or ship
     company = (main.get("company") or "").strip()
     is_person = not (vat_code or company)
-    name = (company or main.get("name") or ship.get("name") or "Privatus asmuo").strip()[:255]
+    known = (company or main.get("name") or ship.get("name") or "").strip()[:255]
+    name = known or text("person", language)
 
     fields = {
         "buyer_name": name,
         "buyer_name_normalized": name.upper(),
         "buyer_vat_code": vat_code,
         "buyer_vat_val": vat_status,
-        "buyer_address": _address_text(main)[:255],
-        "buyer_country": _country_name(main)[:50],
+        "buyer_address": _address_text(main, language)[:255],
+        "buyer_country": _country_name(main, language)[:50],
         "buyer_country_iso": main.get("countryCodeV2") or "",
-        "buyer_delivery_address": _address_text(ship) if ship and ship != main else "",
+        "buyer_delivery_address": _address_text(ship, language) if ship and ship != main else "",
         "buyer_is_person": is_person,
         "buyer_id": "",
         "buyer_id_programoje": "",
     }
     if is_person:
         # Pastovus kodas eksportui: tas pats žmogus tuo pačiu adresu - ta pati kortelė
-        raw = "|".join([name.upper(), (main.get("zip") or "").upper(), fields["buyer_country_iso"]])
+        raw = "|".join([(known or text("person", "lt")).upper(), (main.get("zip") or "").upper(), fields["buyer_country_iso"]])
         fields["buyer_id_programoje"] = f"S{int(hashlib.sha256(raw.encode()).hexdigest(), 16) % 10**9:09d}"
     return fields
 
@@ -469,19 +471,19 @@ def _header(store, invoice_type, date, lines, sign):
     }
 
 
-def _vat_note(lines, ctx):
+def _vat_note(lines, ctx, language):
     if not ctx.is_payer or not any(l["rate"] == 0 for l in lines):
         return ""
     if ctx.country not in mapper.EU_COUNTRIES:
-        return "Taikomas 0 % PVM tarifas pagal PVM įstatymo 41 straipsnį"
+        return text("export", language)
     if ctx.buyer_vat_valid:
-        return "Taikomas 0 % PVM tarifas pagal PVM įstatymo 49 straipsnį"
+        return text("eu_company", language)
     return ""
 
 
 def compute_sale(store, order, date):
     """Sąskaitos eilutės, PVM ir tipas pagal dabartinius nustatymus. None, jei sąskaitos nereikia."""
-    lines = mapper.order_lines(order)
+    lines = mapper.order_lines(order, store.invoice_language)
     if sum((l["gross"] for l in lines), Decimal("0")) == 0:
         return None
 
@@ -496,12 +498,12 @@ def compute_sale(store, order, date):
             seller_vat = invoice_vat_code(store)
     lines = mapper.price_lines(lines, ctx)
 
-    warnings = []
+    warnings, bad_vat_code = [], ""
     if not is_payer and any(l["order_rate"] for l in lines):
         warnings.append("Shopify skaičiuoja PVM, nors įmonė ne PVM mokėtoja - patikrinkite Shopify mokesčius")
     if vat_code and not is_vat_format(vat_code):
         warnings.append(f"Pirkėjo PVM kodas {vat_code} neteisingas, todėl į sąskaitą neįrašytas")
-        vat_code = vat_status = ""
+        bad_vat_code, vat_code, vat_status = vat_code, "", ""
     elif vat_status == "invalid":
         warnings.append(f"Pirkėjo PVM kodas {vat_code} negalioja, pritaikytas įprastas tarifas")
 
@@ -514,7 +516,9 @@ def compute_sale(store, order, date):
         "seller_vat_code": seller_vat,
         "vat_code": vat_code,
         "vat_status": vat_status,
-        "note": _vat_note(lines, ctx),
+        "note": _vat_note(lines, ctx, store.invoice_language),
+        "language": store.invoice_language,
+        "bad_vat_code": bad_vat_code,
     }
 
 
@@ -534,7 +538,7 @@ def create_invoice(store, order):
         raise Review("Užpildykite įmonės pavadinimą ir kodą nustatymuose")
 
     prefix, number = _allocate_number(store, sale["invoice_type"], store.sf_series)
-    fields = buyer_fields(order, sale["vat_code"], sale["vat_status"])
+    fields = buyer_fields(order, sale["vat_code"], sale["vat_status"], sale["language"])
     invoice = Invoice.objects.create(
         **_header(store, sale["invoice_type"], date, lines, 1),
         **sale["discount"],
@@ -546,7 +550,7 @@ def create_invoice(store, order):
         operation_date=date,
         order_number=order["name"][:100],
         currency=order["presentmentCurrencyCode"],
-        language="lt" if fields["buyer_country_iso"] in ("LT", "") else "en",
+        language=sale["language"],
         pvm_tipas=sale["pvm_tipas"],
         seller_name_normalized=seller["seller_name"].strip().upper(),
         seller_country="Lietuva",

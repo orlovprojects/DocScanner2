@@ -2,7 +2,7 @@
 Sukurtų sąskaitų perskaičiavimas pagal naujus nustatymus. Kreditų nekainuoja.
 
 SF ir visos jos kreditinės keičiamos kartu arba nekeičiamos visai. Bendra suma, data, pirkėjas ir
-apmokėjimai lieka tie patys. Numeris keičiasi tik tada, kai nustatymuose parinkta kita serija.
+apmokėjimai lieka tie patys, keičiasi tik automatiškai įrašytų tekstų kalba. Numeris keičiasi tik tada, kai nustatymuose parinkta kita serija.
 """
 import logging
 import re
@@ -16,6 +16,7 @@ from .client import ShopifyError
 from .importer import legacy_id
 from .mapper import Review
 from .models import ShopifyDocument, ShopifyStore
+from .texts import CODES, TEXTS
 
 logger = logging.getLogger("docscanner_app")
 
@@ -200,17 +201,34 @@ def _recreate(store, doc, order, refund=None):
     doc.save(update_fields=["invoice", "lines", "warnings", "updated_at"])
 
 
+# Pirkėjo laukai, kurių tekstas priklauso nuo sąskaitos kalbos
+BUYER_TEXTS = ("buyer_name", "buyer_name_normalized", "buyer_address", "buyer_country", "buyer_delivery_address")
+
+
+def _buyer_texts(order, invoice, language):
+    """Išversti tik tie laukai, kurių vartotojas nekeitė."""
+    variants = [importer.buyer_fields(order, "", "", code) for code in CODES]
+    raw = importer.buyer_fields(order, "", "", "")      # taip, kaip atsiuntė Shopify
+    new = variants[CODES.index(language)]
+    return {
+        f: new[f] for f in BUYER_TEXTS if getattr(invoice, f) in {v[f] for v in (*variants, raw)}
+    }
+
+
 def _sale_values(store, doc, order, sale):
     invoice = doc.invoice
-    values = {k: sale[k] for k in ("invoice_type", "pvm_tipas", "seller_vat_code")}
+    values = {k: sale[k] for k in ("invoice_type", "pvm_tipas", "seller_vat_code", "language")}
+    values.update(_buyer_texts(order, invoice, sale["language"]))
     if any(sale["discount"].values()) or invoice.invoice_discount_with_vat:
         values.update(sale["discount"])
     # Pastabą keičiame tik jei ji automatinė
-    auto = ("Shopify užsakymas #", "Taikomas 0 % PVM")
+    auto = ("Shopify užsakymas #", *TEXTS["export"].values(), *TEXTS["eu_company"].values())
     if all(row.startswith(auto) for row in (invoice.note or "").split("\n") if row):
         values["note"] = sale["note"]
     if sale["vat_code"] and sale["vat_code"] != invoice.buyer_vat_code:
-        values.update(importer.buyer_fields(order, sale["vat_code"], sale["vat_status"]))
+        values.update(importer.buyer_fields(order, sale["vat_code"], sale["vat_status"], sale["language"]))
+    elif sale["bad_vat_code"] and sale["bad_vat_code"] == invoice.buyer_vat_code:
+        values.update(buyer_vat_code="", buyer_vat_val="")
     return values
 
 
@@ -247,6 +265,8 @@ def recalc_group(store, docs, order, freed):
             values = {
                 "invoice_type": "kreditine",
                 "pvm_tipas": original.pvm_tipas,
+                "language": original.language,
+                **_buyer_texts(order, doc.invoice, original.language),
                 "note": credit_note_text(get_lang(original), original.full_number, str(original.invoice_date)),
                 **{f: getattr(original, f) for f in ("seller_vat_code", "buyer_vat_code", "buyer_vat_val")},
             }

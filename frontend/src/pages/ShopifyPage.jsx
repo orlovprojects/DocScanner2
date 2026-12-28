@@ -195,13 +195,15 @@ function ReviewList({ store, refreshKey }) {
 
 // ──── Nustatymai ────
 const FIELDS = [
-  "import_from", "sf_series", "credit_series", "vat_payer_mode", "vat_payer_until", "former_vat_code",
-  "vat_country_source", "oss_enabled",
+  "import_from", "sf_series", "credit_series", "invoice_language", "vat_payer_mode", "vat_payer_until",
+  "former_vat_code", "vat_country_source", "oss_enabled",
 ];
 const toForm = (store) => ({
   ...Object.fromEntries(FIELDS.map((k) => [k, store[k] ?? ""])),
   former_vat_code: store.former_vat_code || store.company_vat_code || "",
+  invoice_language: store.invoice_language || "lt",
 });
+const LANGUAGES = [["lt", "Lietuvių"], ["en", "Anglų"], ["pl", "Lenkų"], ["de", "Vokiečių"]];
 // Kas keičia pačias sąskaitas
 const INVOICE_FIELDS = FIELDS.filter((k) => k !== "import_from");
 
@@ -338,7 +340,7 @@ function StoreSettings({ store, onSaved, onRecalc }) {
 
   return (
     <Box sx={{ ...card, ...inputs, mb: 3 }}>
-      <Section title="Sąskaitos" text="Kokia serija numeruoti ir nuo kurios dienos imti užsakymus">
+      <Section title="Sąskaitos" text="Kokia serija numeruoti, kokia kalba išrašyti ir nuo kurios dienos imti užsakymus">
         <Grid2 container spacing={2}>
           <Grid2 size={{ xs: 12, sm: 6 }}>{seriesField("sf_series", "Sąskaitų serija", seriesTypes)}</Grid2>
           <Grid2 size={{ xs: 12, sm: 6 }}>{seriesField("credit_series", "Kreditinių serija", ["kreditine"])}</Grid2>
@@ -350,6 +352,11 @@ function StoreSettings({ store, onSaved, onRecalc }) {
               error={Boolean(errors.import_from)}
               helperText={errors.import_from?.[0]}
             />
+          </Grid2>
+          <Grid2 size={{ xs: 12, sm: 6 }}>
+            <TextField select label="Sąskaitų kalba" slotProps={{ select: SELECT_PROPS }} {...field("invoice_language")}>
+              {LANGUAGES.map(([code, name]) => <MenuItem key={code} value={code}>{name}</MenuItem>)}
+            </TextField>
           </Grid2>
         </Grid2>
       </Section>

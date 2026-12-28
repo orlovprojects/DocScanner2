@@ -46,7 +46,7 @@ class ShopifyStoreSerializer(serializers.ModelSerializer):
         model = ShopifyStore
         fields = [
             "id", "shop_domain", "is_installed", "company_profile", "company_name", "linked_at",
-            "import_from", "sf_series", "credit_series", "vat_payer_mode", "vat_payer_until",
+            "import_from", "sf_series", "credit_series", "invoice_language", "vat_payer_mode", "vat_payer_until",
             "former_vat_code", "vat_country_source", "oss_enabled",
             "last_sync_at", "review_count", "company_vat_code", "created_count",
         ]
