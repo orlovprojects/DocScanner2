@@ -6976,6 +6976,12 @@ def invoice_list(request):
                     store__platform="shopify",
                 )
             ),
+            is_woo=Exists(
+                ShopifyDocument.objects.filter(
+                    invoice=OuterRef("pk"),
+                    store__platform="woo",
+                )
+            ),
             is_etsy=Exists(
                 ShopifyDocument.objects.filter(
                     invoice=OuterRef("pk"),

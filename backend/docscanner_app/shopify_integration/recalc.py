@@ -224,9 +224,13 @@ def _buyer_values(store, doc, new):
     for main, extra in (("buyer_vat_code", "buyer_vat_val"), ("buyer_name", "buyer_name_normalized")):
         if main not in values:
             values.pop(extra, None)
+    for f in ("buyer_id", "buyer_email"):
+        # Papildome tik tuščius laukus
+        if new.get(f) and not getattr(invoice, f):
+            values[f] = new[f]
     doc.buyer = {**saved, **values}
 
-    if any(f in values and values[f] != getattr(invoice, f) for f in ("buyer_name", "buyer_vat_code", "buyer_id_programoje")):
+    if any(f in values and values[f] != getattr(invoice, f) for f in ("buyer_name", "buyer_vat_code", "buyer_id_programoje", "buyer_id")):
         # Kitas pirkėjas - kita kortelė. Įmonės kortelę suranda importer._finish
         is_person = values.get("buyer_is_person", invoice.buyer_is_person)
         values["buyer_counterparty"] = importer._person_counterparty(store, new) if is_person else None
@@ -239,7 +243,9 @@ def _sale_values(store, doc, order, sale):
     if any(sale["discount"].values()) or invoice.invoice_discount_with_vat:
         values.update(sale["discount"])
     # Pastabą keičiame tik jei ji automatinė
-    auto = ("Shopify užsakymas #", *TEXTS["addition"].values(), *TEXTS["export"].values(), *TEXTS["eu_company"].values())
+    auto = ("Shopify užsakymas #", *(
+        t for k in ("addition", "export", "eu_company", "eu_service", "foreign_service") for t in TEXTS[k].values()
+    ))
     if all(row.startswith(auto) for row in (invoice.note or "").split("\n") if row):
         values["note"] = sale["note"]
     if doc.buyer:
@@ -303,7 +309,7 @@ def recalc_group(store, docs, order, freed):
                 "seller_vat_code": original.seller_vat_code,
             }
             if doc.buyer:
-                values.update(_buyer_values(store, doc, importer.buyer_snapshot(original)))
+                values.update(_buyer_values(store, doc, {**importer.buyer_snapshot(original), "buyer_email": original.buyer_email}))
             else:
                 values.update(
                     _buyer_texts(order, doc.invoice, original.language),
@@ -342,7 +348,7 @@ def _release_numbers(store, freed):
 
 
 def run_recalc(sync):
-    from .queries import OrderNotFound, fetch_order
+    from .queries import OrderLoader, OrderNotFound
 
     store, freed, details = sync.store, [], []
 
@@ -361,10 +367,11 @@ def run_recalc(sync):
         sync.total = sum(len(d) for d in work)
         sync.save(update_fields=["total", "updated_at"])
 
+        loader = OrderLoader(store, [d[0].order_id for d in work])
         for docs in work:
             name = docs[0].order_name
             try:
-                order = fetch_order(store, docs[0].order_id)
+                order = loader.get(docs[0].order_id)
                 group_freed = []
                 with transaction.atomic():
                     ShopifyStore.objects.select_for_update().get(pk=store.pk)

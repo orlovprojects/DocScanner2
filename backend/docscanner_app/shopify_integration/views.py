@@ -2,8 +2,10 @@ import json
 import re
 import logging
 import secrets
+import time
 from datetime import timedelta
 from decimal import Decimal
+from urllib.parse import urlencode
 
 from django.conf import settings
 from django.core.cache import cache
@@ -22,11 +24,12 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from ..models import CompanyProfile, InvoiceSeries
-from . import etsy, importer, recalc
+from ..services.encryption import decrypt_value, encrypt_value
+from . import etsy, importer, recalc, woo
 from .client import (
     SHOP_RE, ShopifyAuthError, ShopifyError, install_store, store_app, verify_session_token, verify_webhook,
 )
-from .models import ShopifyDocument, ShopifyPrivacyRequest, ShopifyStore, ShopifySync
+from .models import ShopifyDocument, ShopifyPrivacyRequest, ShopifyStore, ShopifySync, WooConnect
 from .tasks import shopify_sync_task
 
 logger = logging.getLogger("docscanner_app")
@@ -48,7 +51,7 @@ class ShopifyStoreSerializer(serializers.ModelSerializer):
         fields = [
             "id", "platform", "title", "shop_domain", "is_installed", "company_profile", "company_name", "linked_at",
             "import_from", "sf_series", "credit_series", "invoice_language", "vat_payer_mode", "vat_payer_until",
-            "former_vat_code", "vat_country_source", "oss_enabled",
+            "former_vat_code", "vat_country_source", "use_shop_vat", "oss_enabled",
             "last_sync_at", "review_count", "company_vat_code", "created_count",
         ]
         read_only_fields = ["id", "platform", "title", "shop_domain", "is_installed", "company_profile", "linked_at", "last_sync_at"]
@@ -255,8 +258,9 @@ def link_store(request):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def store_list(request):
-    """?platform=etsy - Etsy parduotuvės, kitaip Shopify."""
-    platform = "etsy" if request.query_params.get("platform") == "etsy" else "shopify"
+    """?platform=etsy arba woo, kitaip Shopify."""
+    platform = request.query_params.get("platform")
+    platform = platform if platform in ("etsy", "woo") else "shopify"
     qs = ShopifyStore.objects.filter(user=request.user, company_profile__isnull=False, platform=platform)
     active_id = getattr(request.user, "active_company_profile_id", None)
     if active_id:
@@ -274,7 +278,11 @@ def store_detail(request, pk):
         store.user = None
         store.company_profile = None
         store.linked_at = None
-        store.save(update_fields=["user", "company_profile", "linked_at", "updated_at"])
+        if store.is_woo:
+            store.access_token_encrypted = store.refresh_token_encrypted = ""
+        store.save(update_fields=[
+            "user", "company_profile", "linked_at", "access_token_encrypted", "refresh_token_encrypted", "updated_at",
+        ])
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     ser = ShopifyStoreSerializer(store, data=request.data, partial=True)
@@ -293,6 +301,7 @@ def sync_preview(request, pk):
         return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
     if problem := _settings_problem(store):
         return problem
+    store.deadline = time.monotonic() + woo.PREVIEW_LIMIT       # vartotojas laukia atsakymo
     try:
         events = importer.discover(store, date_from, date_to)
     except ShopifyError as e:
@@ -310,6 +319,9 @@ def sync_preview(request, pk):
         "refunds": sum(e["kind"] == "refund" for e in events),
         "additions": sum(e["kind"] == "edit" for e in events),
         "review": sum(e["review"] for e in events),
+        # Šiems užsakymams sąskaitą jau išrašė parduotuvės įskiepis
+        "shop_invoices": sum(e["kind"] == "order" and bool(e["shop_invoice"]) for e in events),
+        **importer.vat_mismatch(store, events),
         "credit_cost": importer.CREDIT_COST,
         "credits_needed": cost,
         "credits_available": available,
@@ -317,7 +329,7 @@ def sync_preview(request, pk):
         "affordable": min(int(available // importer.CREDIT_COST), len(events)),
         # Dalies senų užsakymų Shopify galėjo nebeparodyti
         "history_warning": bool(
-            not store.is_etsy and since and since < limit and not store.can_read_all_orders
+            store.platform == "shopify" and since and since < limit and not store.can_read_all_orders
         ),
     })
 
@@ -467,6 +479,132 @@ def etsy_upload(request, pk):
         return Response(etsy.load_files(store, [(f.name, f.read()) for f in files[:etsy.MAX_FILES + 1]]))
     except etsy.EtsyFileError as e:
         return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+# ── WooCommerce: prijungimas ────────────────────────────────
+
+WOO_CONNECT_AGE = timedelta(minutes=30)
+
+
+def _woo_error(e):
+    return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+def _woo_link(request, profile, base, import_from, key, secret):
+    """Patikrina raktus ir susieja parduotuvę. Ta pati parduotuvė atgauna savo istoriją, todėl dublių nebus."""
+    mode = woo.check_keys(base, key, secret)
+    with transaction.atomic():
+        store, created = ShopifyStore.objects.select_for_update().get_or_create(
+            shop_domain=f"woo:{base}", defaults={"platform": "woo", "title": base[:100]},
+        )
+        if store.user_id is not None and (store.user_id != request.user.id or store.company_profile_id != profile.id):
+            raise woo.WooError(
+                f"Ši parduotuvė jau prijungta prie įmonės {store.company_profile.name}. Pirmiausia ją ten pašalinkite"
+                if store.user_id == request.user.id and store.company_profile
+                else "Ši parduotuvė jau prijungta prie kitos DokSkeno paskyros"
+            )
+        if store.user_id is None:
+            store.import_from, store.linked_at, store.scan_from = import_from, timezone.now(), None
+        store.user, store.company_profile = request.user, profile
+        store.access_token_encrypted, store.refresh_token_encrypted = encrypt_value(key), encrypt_value(secret)
+        store.scopes, store.is_installed = mode, True
+        store.save()
+    return Response(ShopifyStoreSerializer(store).data, status=status.HTTP_201_CREATED)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def woo_connect(request):
+    """
+    {url, company_profile_id, import_from, consumer_key?, consumer_secret?}
+    Su raktais prijungia iš karto, be jų grąžina adresą, kuriame parduotuvės savininkas suteikia prieigą.
+    """
+    attempts_key = f"woo-connect-attempts:{request.user.id}"
+    attempts = cache.get(attempts_key, 0)
+    if attempts >= LINK_ATTEMPTS * 2:
+        return Response(
+            {"detail": "Per daug bandymų. Pabandykite po 15 minučių"}, status=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+    cache.set(attempts_key, attempts + 1, int(LINK_CODE_AGE.total_seconds()))
+
+    data = request.data
+    profile = get_object_or_404(
+        CompanyProfile, pk=data.get("company_profile_id"), user=request.user, archived_at__isnull=True,
+    )
+    try:
+        import_from = parse_date(str(data.get("import_from") or "")) or timezone.localdate()
+    except ValueError:
+        return Response({"detail": "Neteisinga data"}, status=status.HTTP_400_BAD_REQUEST)
+    key, secret = (str(data.get(n) or "").strip() for n in ("consumer_key", "consumer_secret"))
+    try:
+        base = woo.find_store(data.get("url"))
+        if len(base) > 240:
+            raise woo.WooError("Per ilgas parduotuvės adresas")
+        if key or secret:
+            return _woo_link(request, profile, base, import_from, key, secret)
+    except ShopifyError as e:
+        return _woo_error(e)
+
+    WooConnect.objects.filter(created_at__lt=timezone.now() - WOO_CONNECT_AGE).delete()
+    WooConnect.objects.filter(user=request.user).delete()
+    pending = WooConnect.objects.create(
+        token=secrets.token_hex(24), user=request.user, company_profile=profile, base=base, import_from=import_from,
+    )
+    site = settings.SHOPIFY_FRONTEND_URL.rstrip("/")
+    query = urlencode({
+        "app_name": "DokSkenas", "scope": "read", "user_id": pending.token,
+        "return_url": f"{site}/integracijos/woocommerce",
+        "callback_url": f"{site}{request.path.replace('/woo/connect/', '/woo/callback/')}",
+    })
+    return Response({"authorize_url": f"https://{base}/wc-auth/v1/authorize?{query}"})
+
+
+@csrf_exempt
+@require_POST
+def woo_callback(request):
+    """
+    Raktus atsiunčia pati parduotuvė. Jei atsakymas ne 200, WooCommerce juos iš karto ištrina.
+    Kam jie priklauso, žinome tik iš vienkartinio kodo, todėl siuntėju nepasitikime: raktus dar tikrina woo_finish.
+    """
+    try:
+        data = json.loads(request.body[:10_000])
+        token, key, secret = (str(data[n]) for n in ("user_id", "consumer_key", "consumer_secret"))
+    except (ValueError, KeyError, TypeError):
+        return HttpResponse(status=400)
+    with transaction.atomic():
+        pending = WooConnect.objects.select_for_update().filter(
+            token=token, created_at__gte=timezone.now() - WOO_CONNECT_AGE,
+        ).first()
+        if pending is None or len(key) > 100 or len(secret) > 100:
+            return HttpResponse(status=404)
+        if pending.key_encrypted and decrypt_value(pending.key_encrypted) != key:
+            return HttpResponse(status=409)
+        pending.key_encrypted, pending.secret_encrypted = encrypt_value(key), encrypt_value(secret)
+        pending.save(update_fields=["key_encrypted", "secret_encrypted"])
+    return HttpResponse(status=200)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def woo_finish(request):
+    """{token} - vartotojas grįžo iš parduotuvės."""
+    pending = WooConnect.objects.select_related("company_profile").filter(
+        token=str(request.data.get("token") or ""), user=request.user,
+        created_at__gte=timezone.now() - WOO_CONNECT_AGE,
+    ).first()
+    if pending is None:
+        return Response({"detail": "Prijungimo laikas baigėsi. Bandykite dar kartą"}, status=status.HTTP_400_BAD_REQUEST)
+    if not pending.key_encrypted:
+        return Response({"detail": "Parduotuvė prieigos nesuteikė. Bandykite dar kartą"}, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        response = _woo_link(
+            request, pending.company_profile, pending.base, pending.import_from,
+            decrypt_value(pending.key_encrypted), decrypt_value(pending.secret_encrypted),
+        )
+    except ShopifyError as e:
+        return _woo_error(e)
+    pending.delete()
+    return response
 
 
 # ── Shopify webhook: pašalinimas ir GDPR ────────────────────

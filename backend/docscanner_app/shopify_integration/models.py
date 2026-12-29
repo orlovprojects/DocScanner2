@@ -23,15 +23,15 @@ class ShopifyStore(models.Model):
         ("non_payer", "Ne PVM mokėtojas"),
     ]
 
-    PLATFORMS = [("shopify", "Shopify"), ("etsy", "Etsy")]
+    PLATFORMS = [("shopify", "Shopify"), ("etsy", "Etsy"), ("woo", "WooCommerce")]
 
-    # Etsy parduotuvės užsakymai ateina iš įkeltų failų (etsy.py), visa kita bendra
+    # Etsy užsakymai ateina iš įkeltų failų (etsy.py), WooCommerce - per REST API (woo.py), visa kita bendra
     platform = models.CharField(max_length=10, choices=PLATFORMS, default="shopify")
-    title = models.CharField("Pavadinimas (Etsy)", max_length=100, blank=True, default="")
+    title = models.CharField("Pavadinimas (Etsy, WooCommerce)", max_length=100, blank=True, default="")
     shop_domain = models.CharField(max_length=255, unique=True)
     api_key = models.CharField("Per kurią programėlę įdiegta", max_length=64, blank=True, default="")
 
-    # Raktai saugomi šifruoti (services.encryption)
+    # Raktai saugomi šifruoti (services.encryption). WooCommerce: ck_ ir cs_, o scopes - prisijungimo būdas
     access_token_encrypted = models.TextField(blank=True, default="")
     refresh_token_encrypted = models.TextField(blank=True, default="")
     token_expires_at = models.DateTimeField(null=True, blank=True)
@@ -59,6 +59,10 @@ class ShopifyStore(models.Model):
     @property
     def is_etsy(self):
         return self.platform == "etsy"
+
+    @property
+    def is_woo(self):
+        return self.platform == "woo"
 
     def branded(self, text):
         """Bendro kodo pranešimuose parašyta Shopify, o vartotojas turi matyti savo platformą."""
@@ -89,6 +93,10 @@ class ShopifyStore(models.Model):
         help_text="Rodomas PVM sąskaitose. Jei tuščias, imamas iš įmonės profilio",
     )
     vat_country_source = models.CharField(max_length=10, choices=VAT_COUNTRY_CHOICES, default="shipping")
+    use_shop_vat = models.BooleanField(
+        "Naudoti parduotuvės PVM tarifus", default=True,
+        help_text="Jei išjungta, užsakymo PVM nepaisoma ir tarifą visada parenka DokSkenas",
+    )
     oss_enabled = models.BooleanField("Taikau OSS", default=False)
 
     # Nuo kada tikrinti pasikeitusius užsakymus
@@ -206,6 +214,22 @@ class EtsyOrder(models.Model):
     class Meta:
         app_label = "docscanner_app"
         constraints = [models.UniqueConstraint(fields=["store", "order_id"], name="uq_etsy_order")]
+
+
+class WooConnect(models.Model):
+    """Pradėtas WooCommerce prijungimas: laukiame, kol parduotuvė atsiųs raktus."""
+
+    token = models.CharField(max_length=64, unique=True)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="+")
+    company_profile = models.ForeignKey("docscanner_app.CompanyProfile", on_delete=models.CASCADE, related_name="+")
+    base = models.CharField("Parduotuvės adresas", max_length=250)
+    import_from = models.DateField()
+    key_encrypted = models.TextField(blank=True, default="")
+    secret_encrypted = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        app_label = "docscanner_app"
 
 
 class ShopifyPrivacyRequest(models.Model):

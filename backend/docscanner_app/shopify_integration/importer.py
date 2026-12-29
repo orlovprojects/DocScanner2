@@ -19,7 +19,7 @@ from .client import ShopifyAuthError, ShopifyError, graphql
 from .mapper import Review
 from .payments import create_payments
 from .models import ShopifyDocument, ShopifyStore, ShopifySync
-from .queries import ORDERS_BY_ID, ORDERS_LIGHT, fetch_order
+from .queries import ORDERS_BY_ID, ORDERS_LIGHT, OrderLoader
 from .texts import country_name, text
 
 logger = logging.getLogger("docscanner_app")
@@ -37,7 +37,7 @@ SELLER_COPY = (
 BUYER_COPY = (
     "buyer_counterparty_id", "buyer_id_programoje", "buyer_name", "buyer_name_normalized",
     "buyer_id", "buyer_vat_code", "buyer_address", "buyer_country", "buyer_country_iso",
-    "buyer_is_person", "buyer_vat_val", "buyer_delivery_address",
+    "buyer_is_person", "buyer_vat_val", "buyer_delivery_address", "buyer_email",
 )
 
 
@@ -79,6 +79,11 @@ def _light_orders(store, date_from=None, date_to=None):
         from .etsy import load_orders
 
         yield from load_orders(store)
+        return
+    if store.is_woo:
+        from .woo import load_orders
+
+        yield from load_orders(store, date_from, date_to)
         return
 
     start = date_from or store.import_from or (timezone.localdate() - timedelta(days=SHOPIFY_HISTORY_DAYS))
@@ -157,7 +162,9 @@ def discover(store, date_from=None, date_to=None):
         if o["test"] or o["displayFinancialStatus"] not in mapper.PAID_STATUSES:
             continue
         order_id, paid = legacy_id(o["id"]), paid_at(o)
-        base = {"order_id": order_id, "order_name": o["name"]}
+        base = {"order_id": order_id, "order_name": o["name"], "shop_invoice": o.get("shopInvoice", "")}
+        if "shopTax" in o:
+            base.update(shop_tax=o["shopTax"], country=mapper.vat_country(o, store.vat_country_source))
 
         status = known.get(("order", order_id))
         if in_period(paid) and status not in ("created", "skipped"):
@@ -179,6 +186,21 @@ def discover(store, date_from=None, date_to=None):
 
     events.sort(key=lambda e: (parse_datetime(e["at"]), e["kind"] == "refund"))
     return events
+
+
+def vat_mismatch(store, events):
+    """Ar parduotuvės PVM sutampa su nustatymais: kad klaida paaiškėtų dar prieš sukuriant sąskaitas."""
+    extra = missing = 0
+    for e in events:
+        if e["kind"] != "order" or "shop_tax" not in e:
+            continue
+        payer = payer_status(store, local_date(e["at"]))[0]
+        abroad = e["country"] in mapper.EU_COUNTRIES and e["country"] != "LT"
+        if e["shop_tax"]:
+            extra += not payer and not (store.oss_enabled and abroad)
+        else:
+            missing += payer and store.use_shop_vat and e["country"] == "LT"
+    return {"vat_unexpected": extra, "vat_missing": missing}
 
 
 def existing_count(store, date_from=None, date_to=None):
@@ -260,7 +282,8 @@ def buyer_fields(order, vat_code, vat_status, language="lt"):
     bill, ship = order.get("billingAddress") or {}, order.get("shippingAddress") or {}
     main = bill or ship
     company = (main.get("company") or "").strip()
-    is_person = not (vat_code or company)
+    code = (order.get("buyerCode") or "")[:50]      # įmonės kodas, kol kas tik iš WooCommerce
+    is_person = not (vat_code or company or code)
     known = (company or main.get("name") or ship.get("name") or "").strip()[:255]
     name = known or text("person", language)
 
@@ -274,7 +297,8 @@ def buyer_fields(order, vat_code, vat_status, language="lt"):
         "buyer_country_iso": main.get("countryCodeV2") or "",
         "buyer_delivery_address": _address_text(ship, language) if ship and ship != main else "",
         "buyer_is_person": is_person,
-        "buyer_id": "",
+        "buyer_id": code,
+        "buyer_email": order.get("buyerEmail") or "",
         "buyer_id_programoje": "",
     }
     if is_person:
@@ -326,6 +350,7 @@ def vat_context(store, order, lines, is_payer):
         is_payer=is_payer,
         country=mapper.vat_country(order, store.vat_country_source),
         oss=store.oss_enabled,
+        use_shop_vat=store.use_shop_vat,
     )
     skus = {l["sku"] for l in lines if l["sku"]}
     products = Product.objects.filter(
@@ -454,7 +479,10 @@ def _create_lines(invoice, lines, sign):
         InvoiceLineItem.objects.create(
             invoice=invoice,
             line_id=f"shopify-shipping-{l['key']}" if l["shipping"] else f"shopify-{l['key']}",
-            prekes_kodas=(l["sku"] or ("PRISTATYMAS" if l["shipping"] else l["key"]))[:128],
+            prekes_kodas=(
+                "KOREKCIJA" if str(l["key"]).startswith("correction")
+                else l["sku"] or ("PRISTATYMAS" if l["shipping"] else l["key"])
+            )[:128],
             prekes_pavadinimas=l["title"][:255],
             preke_paslauga=l["kind"],
             unit="vnt",
@@ -528,10 +556,11 @@ def _header(store, invoice_type, date, lines, sign):
 def _vat_note(lines, ctx, language):
     if not ctx.is_payer or not any(l["rate"] == 0 for l in lines):
         return ""
+    services = all(l["kind"] == mapper.PASLAUGA for l in lines)
     if ctx.country not in mapper.EU_COUNTRIES:
-        return text("export", language)
+        return text("foreign_service" if services else "export", language)
     if ctx.buyer_vat_valid:
-        return text("eu_company", language)
+        return text("eu_service" if services else "eu_company", language)
     return ""
 
 
@@ -558,13 +587,37 @@ def compute_sale(store, order, date, lines=None, base=None):
     lines = mapper.price_lines(lines, ctx)
 
     warnings, bad_vat_code = list(order.get("notes") or []), ""
+    warnings += ctx.warnings
     if not is_payer and any(l["order_rate"] for l in lines):
-        warnings.append("Shopify skaičiuoja PVM, nors įmonė ne PVM mokėtoja - patikrinkite Shopify mokesčius")
+        warnings.append(
+            "Užsakyme yra PVM, nors įmonė ne PVM mokėtoja. Sąskaita išrašyta visai sumai be PVM - patikrinkite Shopify mokesčius"
+        )
     if vat_code and not is_vat_format(vat_code):
         warnings.append(f"Pirkėjo PVM kodas {vat_code} neteisingo formato, todėl į sąskaitą neįrašytas")
         bad_vat_code, vat_code, vat_status = vat_code, "", ""
     elif vat_status == "invalid":
         warnings.append(f"Pirkėjo PVM kodas {vat_code} negalioja, pritaikytas įprastas tarifas")
+
+    if is_payer:
+        zero = [l for l in lines if l.get("shop_zero") and l["gross"]]
+        if ctx.country == "LT" and zero:
+            if vat_code and any(l.get("zero") == "zero" for l in zero):
+                raise Review(
+                    "Parduotuvė pritaikė 0 % PVM Lietuvos PVM mokėtojui. Jei tai atvirkštinis apmokestinimas "
+                    "(96 straipsnis), sąskaitą išrašykite patys"
+                )
+            names = ", ".join(dict.fromkeys(l["title"] for l in zero))[:150]
+            warnings.append(f"Be PVM (0 %), nes taip nurodyta parduotuvėje: {names}. Patikrinkite, ar tai teisinga")
+        elif any(l.get("zero") == "zero" and l["rate"] for l in lines):
+            if ctx.country != "LT":
+                warnings.append("Parduotuvė PVM nepritaikė, bet galiojančio pirkėjo PVM kodo nėra, todėl PVM išskaičiuotas")
+            elif vat_code:
+                warnings.append(
+                    "Parduotuvė pritaikė 0 % PVM Lietuvos PVM mokėtojui, o sąskaitoje PVM yra. "
+                    "Patikrinkite, ar tai ne atvirkštinis apmokestinimas (96 straipsnis)"
+                )
+        if not ctx.use_shop_vat and any(l["order_rate"] and l["rate"] == 0 for l in lines):
+            warnings.append("Parduotuvė iš pirkėjo paėmė PVM, o sąskaitoje pritaikytas 0 %")
 
     return {
         "lines": lines,
@@ -839,9 +892,10 @@ def run_sync(sync_id):
         sync.save(update_fields=["total", "updated_at"])
 
         order, status = None, "done"
+        loader = OrderLoader(store, [e["order_id"] for e in batch])
         for event in batch:
             if order is None or legacy_id(order["id"]) != event["order_id"]:
-                order = fetch_order(store, event["order_id"])
+                order = loader.get(event["order_id"])
             try:
                 doc = import_event(store, event, order)
             except NoCredits:

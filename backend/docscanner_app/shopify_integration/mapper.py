@@ -16,6 +16,7 @@ CENT = Decimal("0.01")
 PREKE, PASLAUGA = "1", "2"
 PAID_STATUSES = {"PAID", "PARTIALLY_REFUNDED", "REFUNDED"}
 
+LT_STANDARD_RATE = Decimal("21")
 LT_RATES = {Decimal("21"), Decimal("12"), Decimal("9"), Decimal("5")}
 
 # Standartiniai ES tarifai (2026 m.). Pasikeitus tarifui, keisti čia.
@@ -43,6 +44,12 @@ class VatContext:
     product_rates: dict = field(default_factory=dict)   # sku -> tarifas iš katalogo
     product_kinds: dict = field(default_factory=dict)   # sku -> "1" / "2"
     order_has_tax: bool = False
+    use_shop_vat: bool = True         # ar imti tarifus iš užsakymo
+    warnings: list = field(default_factory=list)
+
+    def warn(self, message):
+        if message not in self.warnings:
+            self.warnings.append(message)
 
 
 def money(bag):
@@ -124,6 +131,7 @@ def _raw_line(item, tax_included, qty):
         "shipping": False,
         "gift_card": item["isGiftCard"],
         "taxable": item["taxable"],
+        "zero": item.get("zeroTax") or "",
         "qty": qty,
         "gross": cents(gross),
         "discount": cents(discount),
@@ -320,36 +328,50 @@ def vat_country(order, source):
     return (first.get("countryCodeV2") or second.get("countryCodeV2") or "").upper()
 
 
-def _line_rate(line, ctx):
-    rate, country = line["order_rate"], ctx.country
-    fallback = ctx.product_rates.get(line["sku"])
-    fallback = ctx.default_rate if fallback is None else fallback
+def _own_rate(line, ctx):
+    """Tarifas, kurį parenkame patys, nežiūrėdami į parduotuvės PVM."""
+    country, known = ctx.country, ctx.product_rates.get(line["sku"])
+    if country not in EU_COUNTRIES or (country != "LT" and ctx.buyer_vat_valid):
+        return ZERO
+    if country != "LT" and ctx.oss:
+        if known is not None and known != LT_STANDARD_RATE:
+            ctx.warn(
+                f"Prekei „{line['title']}“ Lietuvoje taikomas {known:f} % PVM, o į {country} pritaikytas "
+                f"standartinis {EU_STANDARD_RATES[country]:f} %. Patikrinkite, ar ten nėra lengvatos"
+            )
+        return EU_STANDARD_RATES[country]
+    return ctx.default_rate if known is None else known
 
+
+def _line_rate(line, ctx):
+    """Pirmiausia parduotuvės tarifas, o jei jo nėra arba jis netinka - mūsų parinktas."""
+    rate, country = line["order_rate"] if ctx.use_shop_vat else None, ctx.country
     if rate:
         if country not in EU_COUNTRIES:
             raise Review(f"Užsakyme į {country} pritaikytas {rate:f} % mokestis - patikrinkite Shopify mokesčius")
-        if country == "LT" or not ctx.oss:
-            if rate not in LT_RATES:
-                raise Review(
-                    f"Užsakyme į {country} pritaikytas {rate:f} % PVM, o OSS neįjungta"
-                    if country != "LT" else f"Nežinomas Lietuvos PVM tarifas {rate:f} %"
-                )
-        elif rate in LT_RATES and rate != EU_STANDARD_RATES[country] and rate == ctx.default_rate:
-            raise Review(f"OSS įjungta, bet užsakyme į {country} pritaikytas lietuviškas {rate:f} % PVM")
-        return rate
+        if country != "LT" and not ctx.oss and rate not in LT_RATES:
+            raise Review(f"Užsakyme į {country} pritaikytas {rate:f} % PVM, o OSS neįjungta")
+        foreign = country != "LT" and ctx.oss
+        if foreign and rate in LT_RATES and rate != EU_STANDARD_RATES[country] and rate == ctx.default_rate:
+            if ctx.buyer_vat_valid:
+                raise Review(f"OSS įjungta, bet užsakyme į {country} pritaikytas lietuviškas {rate:f} % PVM")
+        elif foreign or rate in LT_RATES:
+            return rate
+        own = _own_rate(line, ctx)
+        ctx.warn(f"Užsakyme į {country} nurodytas netinkamas {rate:f} % PVM tarifas, todėl pritaikytas {own:f} %")
+        return own
 
-    # Kitos eilutės su PVM, o ši Shopify pažymėta kaip neapmokestinama
-    if ctx.order_has_tax and not line["taxable"]:
-        return ZERO
-    if country not in EU_COUNTRIES:
-        return ZERO
-    if country == "LT":
-        return fallback
-    if ctx.buyer_vat_valid:
-        return ZERO
-    if ctx.oss:
-        return EU_STANDARD_RATES[country]
-    return fallback
+    if ctx.use_shop_vat:
+        # 0 % nustatė pati parduotuvė arba kitos eilutės su PVM, o ši pažymėta kaip neapmokestinama
+        if (country == "LT" and line.get("zero") == "zero") or (ctx.order_has_tax and not line["taxable"]):
+            line["shop_zero"] = True
+            return ZERO
+        if country == "LT" and line.get("zero") == "class" and line["sku"] not in ctx.product_rates:
+            ctx.warn(
+                f"Prekei „{line['title']}“ parduotuvėje parinkta mokesčio klasė be PVM tarifo, "
+                f"todėl pritaikytas {ctx.default_rate:f} %"
+            )
+    return _own_rate(line, ctx)
 
 
 def price_lines(lines, ctx):
@@ -371,7 +393,7 @@ def price_lines(lines, ctx):
         main = max(goods, key=lambda l: l["gross"], default=None)
         for l in out:
             if l["shipping"]:
-                l["rate"] = _line_rate(l, ctx) if l["order_rate"] or main is None else main["rate"]
+                l["rate"] = _line_rate(l, ctx) if (l["order_rate"] and ctx.use_shop_vat) or main is None else main["rate"]
 
     for l in out:
         finish_line(l)
@@ -398,6 +420,10 @@ def refund_lines(refund, sold, credited, language="lt"):
 
     done_qty, done_gross = {}, {}
     for l in credited:
+        key = l["key"].split("-", 2)
+        if key[0] == "correction" and len(key) == 3:
+            done_gross[key[2]] = done_gross.get(key[2], ZERO) + l["gross"]     # grąžinta dalis tos eilutės sumos
+            continue
         done_qty[l["key"]] = done_qty.get(l["key"], 0) + l["qty"]
         done_gross[l["key"]] = done_gross.get(l["key"], ZERO) + l["gross"]
 
@@ -414,13 +440,23 @@ def refund_lines(refund, sold, credited, language="lt"):
             amount -= money(rl["subtotalSet"])
             continue
         src = by_key.get(item["id"].rsplit("/", 1)[-1])
-        if src is None or not rl["quantity"]:
+        if src is None:
+            continue
+        if rl.get("gross") and not rl["quantity"]:
+            # WooCommerce: grąžinta dalis eilutės sumos, bet ne pati prekė
+            lines.append({
+                **src, "key": f"correction-{src['rate']:f}-{src['key']}", "sku": "", "title": text("correction", language),
+                "qty": 1, "gross": min(Decimal(rl["gross"]), left_gross(src)),
+            })
+            continue
+        if not rl["quantity"]:
             continue
         left_qty = src["qty"] - done_qty.get(src["key"], 0)
         qty = rl["quantity"]
         if qty > left_qty:
             raise Review("Grąžinta daugiau vienetų, nei yra sąskaitoje")
-        lines.append({**src, "qty": qty, "gross": cents(left_gross(src) * qty / left_qty)})
+        gross = min(Decimal(rl["gross"]), left_gross(src)) if rl.get("gross") else cents(left_gross(src) * qty / left_qty)
+        lines.append({**src, "qty": qty, "gross": gross})
 
     if amount <= 0:
         return []
@@ -432,7 +468,8 @@ def refund_lines(refund, sold, credited, language="lt"):
     if 0 < rest <= CENT * sum(l["qty"] for l in lines):
         # Vieneto kainos apvalinimas
         for l in lines:
-            part = min(rest, left_gross(by_key[l["key"]]) - l["gross"])
+            src = by_key.get(l["key"])
+            part = min(rest, left_gross(src) - l["gross"]) if src else ZERO
             if part > 0:
                 l["gross"] += part
                 rest -= part

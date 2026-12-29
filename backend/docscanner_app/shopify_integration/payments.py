@@ -27,6 +27,7 @@ GATEWAYS = {
     "checkout.com": "checkout",
     "opay": "opay",
     "etsy": "etsy",
+    "woocommerce": "woocommerce",
 }
 
 

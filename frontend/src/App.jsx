@@ -123,6 +123,7 @@ const DarboUzmokestisPage = lazy(() => import("./pages/payroll/DarboUzmokestisPa
 const GrafikaiTabeliaiPage = lazy(() => import("./pages/payroll/GrafikaiTabeliaiPage"));
 const ShopifyPage = lazy(() => import("./pages/ShopifyPage"));
 const EtsyPage = lazy(() => import("./pages/EtsyPage"));
+const WooPage = lazy(() => import("./pages/WooPage"));
 
 
 // ─── Sidebar - Toolbar ───
@@ -321,6 +322,7 @@ function App() {
                 <Route path="/profiliai" element={<PrivateRoute><OnboardingCompanyProfiles /></PrivateRoute>} />
                 <Route path="/integracijos/shopify" element={<PrivateRoute><ShopifyPage /></PrivateRoute>} />
                 <Route path="/integracijos/etsy" element={<PrivateRoute><EtsyPage /></PrivateRoute>} />
+                <Route path="/integracijos/woocommerce" element={<PrivateRoute><WooPage /></PrivateRoute>} />
                 <Route path="/perejimas" element={<PrivateRoute><PerejimasPage /></PrivateRoute>} />
                 <Route path="/ilgalaikis-turtas" element={<PrivateRoute><IlgalaikisTurtasPage /></PrivateRoute>} />
 

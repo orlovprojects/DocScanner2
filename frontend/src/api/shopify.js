@@ -16,6 +16,9 @@ export const shopifyApi = {
     files.forEach((f) => form.append("files", f));
     return data(api.post(`${store(id)}upload/`, form, { headers: { "Content-Type": "multipart/form-data" } }));
   },
+  wooStores: () => data(api.get("/shopify/stores/", { params: { platform: "woo" } })),
+  wooConnect: (body) => data(api.post("/shopify/woo/connect/", body)),
+  wooFinish: (token) => data(api.post("/shopify/woo/finish/", { token })),
   update: (id, body) => data(api.patch(store(id), body)),
   unlink: (id) => data(api.delete(store(id))),
   preview: (id, params, signal) => data(api.get(`${store(id)}preview/`, { params, signal })),

@@ -60,7 +60,8 @@ import DoNotDisturbIcon from '@mui/icons-material/DoNotDisturb';
 import { HiDocumentCheck } from 'react-icons/hi2';
 import { IoIosTimer } from 'react-icons/io';
 import { MdOutlinePaid } from 'react-icons/md';
-import { FaShopify } from 'react-icons/fa';
+import { FaEtsy, FaShopify } from 'react-icons/fa';
+import { SiWoocommerce } from 'react-icons/si';
 import { useNavigate } from 'react-router-dom';
 import { invoicingApi } from '../api/invoicingApi';
 import { api } from '../api/endpoints';
@@ -1363,7 +1364,7 @@ const InvoiceListPage = () => {
       if (inv.can_create_credit) a.push('create_credit');
       // Dalinai apmokėta — leidžiam pridėti dar vieną mokėjimą.
       if (hasRemaining(inv)) a.push('mark_paid');
-      a.push('duplicate', 'pdf', 'cancel');
+      a.push('send_email', 'duplicate', 'pdf', 'cancel');
     } else {
       if (inv.status === 'draft') {
         a.push('edit');
@@ -1379,7 +1380,7 @@ const InvoiceListPage = () => {
         if (inv.can_create_pvm_sf) a.push('convert_sf');
         if (inv.can_create_credit) a.push('create_credit');
         if (hasRemaining(inv)) a.push('mark_paid');
-        a.push('duplicate', 'pdf', 'cancel');
+        a.push('send_email', 'duplicate', 'pdf', 'cancel');
       } else if (inv.status === 'cancelled') {
         a.push('duplicate', 'pdf');
       }
@@ -1438,6 +1439,8 @@ const InvoiceListPage = () => {
           <IconButton size="small" color="primary" onClick={async () => {
             const isFromIsankstine = inv.source_invoice && inv.invoice_type !== 'isankstine';
             const isUnpaid = !['paid'].includes(inv.status);
+            // Apmokėtai sąskaitai mokėti neprašome, siunčiame tik PDF
+            const infoOnly = !isUnpaid && (!inv.source_invoice || inv.invoice_type === 'kreditine');
 
             if (isFromIsankstine && isUnpaid) {
               setEmailTypeDialog({ open: true, invoiceId: inv.id, email: inv.buyer_email });
@@ -1446,7 +1449,9 @@ const InvoiceListPage = () => {
 
             setActionLoading(inv.id);
             try {
-              const { data } = await invoicingApi.sendInvoiceEmail(inv.id, inv.buyer_email);
+              const { data } = infoOnly
+                ? await api.post(`/invoicing/invoices/${inv.id}/send-email/`, { email: inv.buyer_email, email_type: 'invoice_info' }, { withCredentials: true })
+                : await invoicingApi.sendInvoiceEmail(inv.id, inv.buyer_email);
               if (data.needs_confirm) {
                 setActionLoading(null);
                 const sentDate = data.last_sent_at ? new Date(data.last_sent_at).toLocaleString('lt-LT') : '';
@@ -1456,7 +1461,7 @@ const InvoiceListPage = () => {
                   async () => {
                     setActionLoading(inv.id);
                     try {
-                      const res = await api.post(`/invoicing/invoices/${inv.id}/send-email/`, { email: inv.buyer_email, force: true }, { withCredentials: true });
+                      const res = await api.post(`/invoicing/invoices/${inv.id}/send-email/`, { email: inv.buyer_email, force: true, ...(infoOnly ? { email_type: 'invoice_info' } : {}) }, { withCredentials: true });
                       const sd = res.data || {};
                       if (sd.inv_status === 'free' && sd.emails_used != null) {
                         if (sd.emails_used >= sd.emails_max) {
@@ -1857,7 +1862,23 @@ const InvoiceListPage = () => {
                   </Tooltip>
                 )}
 
-                {inv.is_shopify && (
+                {inv.is_etsy && (
+                  <Tooltip title="Etsy" arrow>
+                    <Box component="span" sx={{ display: 'inline-flex' }}>
+                      <FaEtsy size={15} color="#d5560f" />
+                    </Box>
+                  </Tooltip>
+                )}
+
+                {inv.is_woo && (
+                  <Tooltip title="WooCommerce" arrow>
+                    <Box component="span" sx={{ display: 'inline-flex' }}>
+                      <SiWoocommerce size={18} color="#7f54b3" />
+                    </Box>
+                  </Tooltip>
+                )}
+
+                {inv.is_shopify && !inv.is_etsy && (
                   <Tooltip title="Shopify" arrow>
                     <Box component="span" sx={{ display: 'inline-flex' }}>
                       <FaShopify size={16} color="#5e8e3e" />
@@ -2315,7 +2336,23 @@ const InvoiceListPage = () => {
                         </Tooltip>
                       )}
 
-                      {inv.is_shopify && (
+                      {inv.is_etsy && (
+                        <Tooltip title="Etsy" arrow>
+                          <Box component="span" sx={{ display: 'inline-flex' }}>
+                            <FaEtsy size={18} color="#d5560f" />
+                          </Box>
+                        </Tooltip>
+                      )}
+
+                      {inv.is_woo && (
+                        <Tooltip title="WooCommerce" arrow>
+                          <Box component="span" sx={{ display: 'inline-flex' }}>
+                            <SiWoocommerce size={22} color="#7f54b3" />
+                          </Box>
+                        </Tooltip>
+                      )}
+
+                      {inv.is_shopify && !inv.is_etsy && (
                         <Tooltip title="Shopify" arrow>
                           <Box component="span" sx={{ display: 'inline-flex' }}>
                             <FaShopify size={20} color="#5e8e3e" />

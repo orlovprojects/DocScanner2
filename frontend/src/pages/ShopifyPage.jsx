@@ -7,6 +7,7 @@ import {
 import AddIcon from "@mui/icons-material/Add";
 import SyncIcon from "@mui/icons-material/Sync";
 import { FaShopify } from "react-icons/fa";
+import HelpButton from "../components/HelpButton";
 import LtDatePicker from "../components/LtDatePicker";
 import ShopifySyncDialog from "../components/ShopifySyncDialog";
 import ShopifySyncHistory from "../components/ShopifySyncHistory";
@@ -206,7 +207,7 @@ export function ReviewList({ store, refreshKey }) {
 // ──── Nustatymai ────
 const FIELDS = [
   "import_from", "sf_series", "credit_series", "invoice_language", "vat_payer_mode", "vat_payer_until",
-  "former_vat_code", "vat_country_source", "oss_enabled",
+  "former_vat_code", "vat_country_source", "use_shop_vat", "oss_enabled",
 ];
 const toForm = (store) => ({
   ...Object.fromEntries(FIELDS.map((k) => [k, store[k] ?? ""])),
@@ -225,13 +226,19 @@ const payerStatus = (store) => {
 };
 const PAYER_HINT = {
   yes: "PVM išskaičiuojamas iš sumos, kurią sumokėjo pirkėjas, net jei Shopify jo nerodo",
-  no: "Sąskaitos išrašomos be PVM",
+  no: "Sąskaitos išrašomos be PVM, net jei parduotuvė jį skaičiuoja",
   former: "Iki nurodytos datos sąskaitos su PVM, vėliau - be PVM",
 };
 const OSS_HINT = {
   no: "PVM taikomas tik pardavimams kitų ES šalių gyventojams, visos kitos sąskaitos be PVM",
   former: "Po išregistravimo PVM taikomas tik pardavimams kitų ES šalių gyventojams",
 };
+const SHOP_VAT_HELP = (source) => [
+  ["Įjungta", `PVM % imame iš ${source} užsakymo. Jei jo nėra, parenkame patys. Jei jis netinka, taip pat parenkame patys ir istorijoje parašome įspėjimą`],
+  ["Išjungta", `Į ${source} PVM nežiūrime ir jį visada parenkame patys. Rinkitės, jei parduotuvėje PVM nustatytas neteisingai`],
+  ["Kaip parenkame patys", "Pagal prekės kodą DokSkeno kataloge, o jei ten jos nėra - pagal numatytąjį tarifą. ES gyventojams su OSS - standartinis jų šalies tarifas, ES įmonėms su galiojančiu PVM kodu - 0 %"],
+  ["Suma nesikeičia", "Ji visada tokia, kokią sumokėjo pirkėjas. Keičiasi tik tai, kiek joje PVM"],
+];
 const SERIES_TYPES = { yes: ["pvm_saskaita"], no: ["saskaita"], former: ["pvm_saskaita", "saskaita"] };
 
 function Section({ title, text, children }) {
@@ -254,6 +261,8 @@ function Section({ title, text, children }) {
 
 function StoreSettings({ store, onSaved, onRecalc }) {
   const etsy = store.platform === "etsy";
+  const compact = store.platform !== "shopify";
+  const source = compact ? "WooCommerce" : "Shopify";
   const [form, setForm] = useState(() => toForm(store));
   const [payer, setPayer] = useState(() => payerStatus(store));
   const [series, setSeries] = useState([]);
@@ -351,7 +360,7 @@ function StoreSettings({ store, onSaved, onRecalc }) {
 
   return (
     <Box sx={{ ...card, ...inputs, mb: 3 }}>
-      <Section title="Sąskaitos" text={etsy ? "" : "Kokia serija numeruoti, kokia kalba išrašyti ir nuo kurios dienos imti užsakymus"}>
+      <Section title="Sąskaitos" text={compact ? "" : "Kokia serija numeruoti, kokia kalba išrašyti ir nuo kurios dienos imti užsakymus"}>
         <Grid2 container spacing={2}>
           <Grid2 size={{ xs: 12, sm: 6 }}>{seriesField("sf_series", "Sąskaitų serija", seriesTypes)}</Grid2>
           <Grid2 size={{ xs: 12, sm: 6 }}>{seriesField("credit_series", "Kreditinių serija", ["kreditine"])}</Grid2>
@@ -374,7 +383,7 @@ function StoreSettings({ store, onSaved, onRecalc }) {
         </Grid2>
       </Section>
 
-      <Section title="Ar įmonė PVM mokėtoja?" text={etsy && payer !== "former" ? "" : PAYER_HINT[payer]}>
+      <Section title="Ar įmonė PVM mokėtoja?" text={compact && payer === "yes" ? "" : PAYER_HINT[payer]}>
         <ToggleButtonGroup
           exclusive
           value={payer}
@@ -421,7 +430,15 @@ function StoreSettings({ store, onSaved, onRecalc }) {
       </Section>
 
       {usesVat && !etsy && (
-        <Section title="PVM tarifas" text="Įmonių PVM kodus užsakymuose randame ir VIES sistemoje patikriname automatiškai">
+        <Section title="PVM tarifas" text={compact ? "" : "Įmonių PVM kodus užsakymuose randame ir VIES sistemoje patikriname automatiškai"}>
+          <Box sx={{ display: "flex", alignItems: "center", gap: 0.5, mb: 2 }}>
+            <FormControlLabel
+              sx={{ mr: 0, "& .MuiFormControlLabel-label": { fontSize: 15, color: C.text } }}
+              control={<Switch checked={Boolean(form.use_shop_vat)} onChange={(e) => set("use_shop_vat")(e.target.checked)} sx={darkSwitch} />}
+              label={`Naudoti PVM tarifus iš ${source}`}
+            />
+            <HelpButton label="Kaip parenkamas PVM tarifas" items={SHOP_VAT_HELP(source)} />
+          </Box>
           <Grid2 container spacing={2}>
             <Grid2 size={{ xs: 12, sm: 6 }}>
               <TextField select label="PVM tarifas pagal" slotProps={{ select: SELECT_PROPS }} {...field("vat_country_source")}>
@@ -525,7 +542,7 @@ export function StoreTabs({ store, refreshKey, onSaved, onRecalc }) {
         sx={{ ...segment, display: { xs: "flex", sm: "inline-flex" }, mb: 2, "& > button": { flex: { xs: 1, sm: "none" } } }}
       >
         <ToggleButton value="settings">Nustatymai</ToggleButton>
-        <ToggleButton value="history">{store.platform === "etsy" ? "Istorija" : "Sinchronizavimo istorija"}</ToggleButton>
+        <ToggleButton value="history">{store.platform === "shopify" ? "Sinchronizavimo istorija" : "Istorija"}</ToggleButton>
       </ToggleButtonGroup>
       {/* Paslepiam, o ne pašalinam, kad nedingtų neišsaugoti pakeitimai */}
       <Box hidden={tab !== "settings"}>

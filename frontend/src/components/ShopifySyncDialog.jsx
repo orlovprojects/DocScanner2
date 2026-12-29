@@ -40,7 +40,7 @@ const TEXT = {
   import: {
     title: "Sinchronizuoti užsakymus", all: "Visi nauji", action: "Sinchronizuoti",
     loading: "Ieškome naujų užsakymų...", empty: "Šiuo laikotarpiu naujų užsakymų nėra",
-    failed: "Nepavyko gauti užsakymų iš Shopify", progress: "Kuriamos sąskaitos",
+    failed: "Nepavyko gauti užsakymų iš parduotuvės", progress: "Kuriamos sąskaitos",
     done: "Sinchronizavimas baigtas",
   },
   recalc: {
@@ -63,6 +63,7 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
   const recalc = mode === "recalc";
   const etsy = store.platform === "etsy";
   const text = (etsy ? ETSY_TEXT : TEXT)[mode];
+  const source = store.platform === "woo" ? "WooCommerce" : "Shopify";
   const [includeExported, setIncludeExported] = useState(false);
   const [period, setPeriod] = useState("all");
   const [range, setRange] = useState({ from: "", to: "" });
@@ -222,7 +223,7 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
 
             {recalc && (
               <Typography variant="caption" color="text.secondary" component="p" sx={{ mt: 1.5 }}>
-                Taikomi dabartiniai nustatymai ir naujausi pirkėjo duomenys iš {etsy ? "įkeltų failų" : "Shopify"}. Ką pakeitėte patys, lieka
+                Taikomi dabartiniai nustatymai ir naujausi pirkėjo duomenys iš {etsy ? "įkeltų failų" : source}. Ką pakeitėte patys, lieka
               </Typography>
             )}
             {recalc && exported > 0 && (
@@ -247,6 +248,21 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
                 {preview.affordable > 0
                   ? `Kreditų užteks ${preview.affordable} iš ${total} dokumentų. Likusius galėsite ${etsy ? "sukurti" : "sinchronizuoti"} papildę kreditus`
                   : "Nepakanka kreditų"}
+              </Alert>
+            )}
+            {!recalc && preview?.shop_invoices > 0 && (
+              <Alert severity="warning" sx={{ mt: 2 }}>
+                Užsakymų, kuriems sąskaitą jau išrašė pati parduotuvė: {preview.shop_invoices}. Sukūrę čia, tam pačiam pardavimui turėsite dvi sąskaitas. Sąskaitų išrašymą parduotuvėje išjunkite
+              </Alert>
+            )}
+            {!recalc && preview?.vat_unexpected > 0 && (
+              <Alert severity="warning" sx={{ mt: 2 }}>
+                Užsakymų, kuriuose parduotuvė paėmė PVM, nors įmonė nurodyta kaip ne PVM mokėtoja: {preview.vat_unexpected}. Sąskaitos bus be PVM visai sumai. Patikrinkite nustatymus čia ir parduotuvėje
+              </Alert>
+            )}
+            {!recalc && preview?.vat_missing > 0 && (
+              <Alert severity="info" sx={{ mt: 2 }}>
+                Užsakymų Lietuvos pirkėjams be PVM: {preview.vat_missing}. Jei prekei nenurodytas 0 %, PVM išskaičiuosime iš sumokėtos sumos
               </Alert>
             )}
             {preview?.history_warning && (
@@ -302,7 +318,7 @@ export default function ShopifySyncDialog({ store, mode = "import", onClose, onD
             ))}
             {sync.details?.length > 5 && (
               <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
-                Dar {sync.details.length - 5}. Visus rasite {etsy ? "istorijoje" : "sinchronizavimo istorijoje"}
+                Dar {sync.details.length - 5}. Visus rasite {store.platform === "shopify" ? "sinchronizavimo istorijoje" : "istorijoje"}
               </Typography>
             )}
           </>

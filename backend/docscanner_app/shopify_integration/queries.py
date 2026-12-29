@@ -130,6 +130,13 @@ def fetch_order(store, order_id):
         if saved is None:
             raise OrderNotFound("Užsakymo duomenų nebėra. Įkelkite jo Etsy failus iš naujo")
         return saved.data
+    if store.is_woo:
+        from .woo import fetch_orders
+
+        order = fetch_orders(store, [order_id]).get(order_id)
+        if order is None:
+            raise OrderNotFound("Užsakymas WooCommerce nerastas")
+        return order
 
     gid = f"gid://shopify/Order/{order_id}"
     order = graphql(store, ORDER_FULL, {"id": gid})["order"]
@@ -149,3 +156,26 @@ def fetch_order(store, order_id):
         refunds.append(refund)
     order["refunds"] = refunds
     return order
+
+
+class OrderLoader:
+    """Užsakymai po vieną, bet iš WooCommerce imami keliasdešimt vienu metu: viena užklausa ten lėta."""
+
+    def __init__(self, store, order_ids):
+        self.store, self.left, self.ready = store, list(dict.fromkeys(order_ids)), {}
+
+    def get(self, order_id):
+        if not self.store.is_woo:
+            return fetch_order(self.store, order_id)
+        if order_id not in self.ready:
+            from .woo import CHUNK, fetch_orders
+
+            if order_id in self.left:
+                start = self.left.index(order_id)
+                part, self.left = self.left[start:start + CHUNK], self.left[start + CHUNK:]
+                self.ready = fetch_orders(self.store, part)
+            else:
+                self.ready.update(fetch_orders(self.store, [order_id]))     # vėlesnis to paties užsakymo grąžinimas
+        if order_id not in self.ready:
+            raise OrderNotFound("Užsakymas WooCommerce nerastas")
+        return self.ready[order_id]

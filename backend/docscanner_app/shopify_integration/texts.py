@@ -26,6 +26,18 @@ TEXTS = {
         "pl": "Stawka VAT 0 % zgodnie z art. 49 litewskiej ustawy o VAT",
         "de": "0 % MwSt. gemäß Artikel 49 des litauischen Mehrwertsteuergesetzes",
     },
+    "eu_service": {
+        "lt": "Atvirkštinis apmokestinimas. PVM įstatymo 13 straipsnis",
+        "en": "Reverse charge. Article 13 of the Lithuanian VAT Law",
+        "pl": "Odwrotne obciążenie. Art. 13 litewskiej ustawy o VAT",
+        "de": "Steuerschuldnerschaft des Leistungsempfängers. Artikel 13 des litauischen Mehrwertsteuergesetzes",
+    },
+    "foreign_service": {
+        "lt": "Ne Lietuvos PVM objektas. PVM įstatymo 13 straipsnis",
+        "en": "Outside the scope of Lithuanian VAT. Article 13 of the Lithuanian VAT Law",
+        "pl": "Nie podlega litewskiemu VAT. Art. 13 litewskiej ustawy o VAT",
+        "de": "In Litauen nicht steuerbar. Artikel 13 des litauischen Mehrwertsteuergesetzes",
+    },
 }
 
 
